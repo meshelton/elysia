@@ -4,19 +4,26 @@
  * cluster entities.
  *
  * Each method only shapes its input into a command. The rules are in
- * `session.ts`, `clip.ts` and `player.ts`.
+ * `session.ts`, `clip.ts`, `player.ts` and `match.ts`.
  */
 import { newId, type Id } from "@smash-clips/core";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { ClipCommands, PlayerCommands, Rejected, SessionCommands, type CommandContext, type CommandError,
+import {
+  ClipCommands,
   MatchCommands,
+  PlayerCommands,
+  Rejected,
+  SessionCommands,
+  type CommandContext,
+  type CommandError,
 } from "../services/Commands.ts";
 import { EventStore, type EventStoreError, type EventStoreShape } from "../services/EventStore.ts";
 import { clipLogic } from "./clip.ts";
 import type { Logic } from "./decision.ts";
-import { execute } from "./execute.ts";
+import { execute, type StreamKindWithLogic } from "./execute.ts";
+import { matchLogic } from "./match.ts";
 import { playerLogic } from "./player.ts";
 import { sessionLogic } from "./session.ts";
 
@@ -30,7 +37,7 @@ const neverNotFound = <A>(effect: Effect.Effect<A, CommandError>): Effect.Effect
 
 /** `execute`, fixed to one store and one kind of stream. */
 const runOn =
-  (store: EventStoreShape, kind: "session" | "clip" | "player") =>
+  (store: EventStoreShape, kind: StreamKindWithLogic) =>
   <State, Command>(id: Id, logic: Logic<State, Command>, command: Command, context: CommandContext) =>
     execute(store, kind, id, logic, command, context);
 
@@ -42,16 +49,16 @@ export const SessionCommandsDirect: Layer.Layer<SessionCommands, never, EventSto
     return {
       start: (input, context) =>
         run(input.sessionId, sessionLogic, { type: "start", ...input }, context).pipe(Effect.asVoid, neverNotFound),
-      // PHASE 3 STUB: replaced by the package that implements this contract.
-      publishFeed: () => Effect.die("SessionCommands.publishFeed is not implemented yet"),
-      recordTrack: (sessionId, input, context) => {
-        // PHASE 3 STUB: replaced by the package that implements this contract. (kind and label taken from the published feed)
-        const { kind, label } = input;
-        if (kind === undefined || label === undefined) {
-          return Effect.fail(new Rejected({ reason: "recordTrack without kind and label is not implemented yet" }));
-        }
-        return run(sessionId, sessionLogic, { type: "recordTrack", ...input, kind, label }, context).pipe(Effect.asVoid);
-      },
+      publishFeed: (sessionId, input, context) =>
+        // The time is read here so that the rules stay free of the clock.
+        Clock.currentTimeMillis.pipe(
+          Effect.flatMap((now) =>
+            run(sessionId, sessionLogic, { type: "publishFeed", ...input, publishedAt: new Date(now) }, context),
+          ),
+          Effect.asVoid,
+        ),
+      recordTrack: (sessionId, input, context) =>
+        run(sessionId, sessionLogic, { type: "recordTrack", ...input }, context).pipe(Effect.asVoid),
       addMarker: (sessionId, input, context) =>
         // A fresh id every call; on a retry the stored marker's id is returned instead.
         run(sessionId, sessionLogic, { type: "addMarker", markerId: newId(), ...input }, context).pipe(
@@ -111,8 +118,15 @@ export const PlayerCommandsDirect: Layer.Layer<PlayerCommands, never, EventStore
   }),
 );
 
-// PHASE 3 STUB: replaced by the package that implements this contract.
-export const MatchCommandsDirect: Layer.Layer<MatchCommands, never, EventStore> = Layer.succeed(MatchCommands, {
-  start: () => Effect.die("MatchCommands.start is not implemented yet"),
-  end: () => Effect.die("MatchCommands.end is not implemented yet"),
-});
+export const MatchCommandsDirect: Layer.Layer<MatchCommands, never, EventStore> = Layer.effect(
+  MatchCommands,
+  Effect.gen(function* () {
+    const store = yield* EventStore;
+    const run = runOn(store, "match");
+    return {
+      start: (input, context) =>
+        run(input.matchId, matchLogic, { type: "start", ...input }, context).pipe(Effect.asVoid, neverNotFound),
+      end: (matchId, input, context) => run(matchId, matchLogic, { type: "end", ...input }, context).pipe(Effect.asVoid),
+    };
+  }),
+);

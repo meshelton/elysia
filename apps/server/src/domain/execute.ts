@@ -21,6 +21,9 @@ import { draftToFact, fold, toNewEvents, type Fact, type Logic } from "./decisio
  */
 export const MAX_ATTEMPTS = 8;
 
+/** The kinds of stream that have logic here. Also the `kind` a `NotFound` carries. */
+export type StreamKindWithLogic = "session" | "clip" | "player" | "match";
+
 /**
  * Run `command` on the stream `<kind>/<id>`.
  *
@@ -30,7 +33,7 @@ export const MAX_ATTEMPTS = 8;
  */
 export const execute = <State, Command>(
   store: EventStoreShape,
-  kind: "session" | "clip" | "player",
+  kind: StreamKindWithLogic,
   id: Id,
   logic: Logic<State, Command>,
   command: Command,

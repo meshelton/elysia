@@ -6,6 +6,7 @@
  * good.
  */
 import {
+  FeedPublished,
   MarkerAdded,
   SessionAssembled,
   SessionDeleted,
@@ -30,17 +31,40 @@ export type SessionState =
       readonly startedAt: Timestamp;
       /** Recorded track id to its file, to recognise the same track reported twice. */
       readonly trackFiles: ReadonlyMap<Id, string>;
+      /**
+       * Published feed id to what a recording of it needs. The recorder only
+       * knows a finished file by its id, so the rest is looked up here.
+       */
+      readonly feeds: ReadonlyMap<Id, PublishedFeed>;
       /** Set once assembled. */
       readonly duration?: number;
     };
 
+/** The part of a published feed that its recording inherits. */
+export interface PublishedFeed {
+  readonly kind: TrackKind;
+  readonly label: string;
+  readonly ownerUserId: string;
+}
+
 export type SessionCommand =
   | { readonly type: "start"; readonly sessionId: Id; readonly title: string; readonly startedAt: Date; readonly moduleId?: string | undefined }
   | {
+      readonly type: "publishFeed";
+      readonly feedId: Id;
+      readonly kind: TrackKind;
+      readonly ownerUserId: string;
+      readonly ownerName: string;
+      readonly label: string;
+      /** The caller's clock, so that deciding stays free of it. */
+      readonly publishedAt: Date;
+    }
+  | {
       readonly type: "recordTrack";
       readonly trackId: Id;
-      readonly kind: TrackKind;
-      readonly label: string;
+      /** `kind`, `label` and `ownerUserId` default to those of the feed published with this `trackId` as its id. */
+      readonly kind?: TrackKind | undefined;
+      readonly label?: string | undefined;
       readonly ownerUserId?: string | undefined;
       readonly startedAt: Date;
       readonly endedAt: Date;
@@ -62,10 +86,16 @@ export const evolve = (state: SessionState, event: Fact): SessionState => {
   if (event.type === "SessionStarted") {
     // A second SessionStarted cannot be written by `decide`; ignore it rather than reset.
     if (state.status !== "absent") return state;
-    return { status: "recording", title: event.payload.title, startedAt: event.payload.startedAt, trackFiles: new Map() };
+    return { status: "recording", title: event.payload.title, startedAt: event.payload.startedAt, trackFiles: new Map(), feeds: new Map() };
   }
   if (state.status === "absent") return state;
   switch (event.type) {
+    case "FeedPublished": {
+      // `decide` never records a feed id twice; if the log has one anyway, the first stands.
+      if (state.feeds.has(event.payload.feedId)) return state;
+      const { feedId, kind, label, ownerUserId } = event.payload;
+      return { ...state, feeds: new Map(state.feeds).set(feedId, { kind, label, ownerUserId }) };
+    }
     case "TrackRecorded":
       return { ...state, trackFiles: new Map(state.trackFiles).set(event.payload.trackId, event.payload.file) };
     case "SessionEnded":
@@ -78,7 +108,7 @@ export const evolve = (state: SessionState, event: Fact): SessionState => {
     case "SessionDeleted":
       return { status: "deleted" };
     default:
-      // Markers, participants and feeds do not affect any decision.
+      // Markers and participants do not affect any decision.
       return state;
   }
 };
@@ -106,12 +136,39 @@ export const decide = (state: SessionState, command: SessionCommand): Decision =
   }
 
   switch (command.type) {
+    case "publishFeed": {
+      // Checked before the session's status: the room may report a feed more
+      // than once, and a late repeat of one already recorded is not an error.
+      if (state.feeds.has(command.feedId)) return nothingToDo;
+      if (state.status !== "recording") return reject("the session has already ended");
+      const publishedAt = toTimestamp(command.publishedAt);
+      if (publishedAt === undefined) return reject("publishedAt is not a valid date");
+      return accept(
+        draft(FeedPublished, {
+          feedId: command.feedId,
+          kind: command.kind,
+          ownerUserId: command.ownerUserId,
+          ownerName: command.ownerName,
+          label: command.label,
+          publishedAt,
+        }),
+      );
+    }
     case "recordTrack": {
+      // Still accepted after the end: recordings finish a few seconds after the room closes.
       if (state.status === "assembled") return reject("the session is already assembled");
       const known = state.trackFiles.get(command.trackId);
       if (known !== undefined) {
         // The recorder may report a finished file more than once.
         return known === command.file ? nothingToDo : reject("the track is already recorded with a different file");
+      }
+      // What the command says wins; the feed fills in what it leaves out.
+      const feed = state.feeds.get(command.trackId);
+      const kind = command.kind ?? feed?.kind;
+      const label = command.label ?? feed?.label;
+      const ownerUserId = command.ownerUserId ?? feed?.ownerUserId;
+      if (kind === undefined || label === undefined) {
+        return reject("the track has no kind or label, and no feed was published with its id to take them from");
       }
       const startedAt = toTimestamp(command.startedAt);
       const endedAt = toTimestamp(command.endedAt);
@@ -120,9 +177,9 @@ export const decide = (state: SessionState, command: SessionCommand): Decision =
       return accept(
         draft(TrackRecorded, {
           trackId: command.trackId,
-          kind: command.kind,
-          ...(command.ownerUserId === undefined ? {} : { ownerUserId: command.ownerUserId }),
-          label: command.label,
+          kind,
+          ...(ownerUserId === undefined ? {} : { ownerUserId }),
+          label,
           startedAt,
           endedAt,
           file: command.file,
