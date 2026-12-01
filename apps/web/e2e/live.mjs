@@ -18,6 +18,8 @@ const email = option("email", "admin@example.com");
 const password = option("password", "dev-admin-password");
 /** How long the night records for, in seconds. */
 const seconds = Number(option("seconds", "40"));
+/** How many game feeds to publish (1 or 2). */
+const feeds = Number(option("feeds", "1"));
 mkdirSync(shots, { recursive: true });
 
 const browser = await chromium.launch({
@@ -77,7 +79,15 @@ try {
   await step("04-add-a-game-feed", async () => {
     await page.getByRole("button", { name: "Add a capture card" }).click();
     await page.getByRole("button", { name: "Add this feed" }).click();
-    await page.getByRole("list", { name: "Feeds you are sharing" }).getByRole("listitem").first().waitFor({ timeout: 20000 });
+    const shared = page.getByRole("list", { name: "Feeds you are sharing" }).getByRole("listitem");
+    await shared.first().waitFor({ timeout: 20000 });
+    // --feeds 2: a second game feed, as in a game where each player has a point of view.
+    if (feeds >= 2) {
+      await page.getByRole("button", { name: "Add a capture card" }).click();
+      await page.getByLabel("Label").fill("Player 2");
+      await page.getByRole("button", { name: "Add this feed" }).click();
+      await shared.nth(1).waitFor({ timeout: 20000 });
+    }
   });
 
   await step("05-recording-starts", async () => {
@@ -179,6 +189,25 @@ try {
     if (result.status !== "ready") throw new Error(JSON.stringify(result));
     return `ready in ${result.seconds.toFixed(1)}s`;
   });
+
+  if (feeds >= 2) {
+    await step("12-side-by-side-from-the-page", async () => {
+      await page.goto(`${site}/sessions/${sessionId}`);
+      await page.getByRole("button", { name: "Side by side" }).click();
+      await page.waitForTimeout(1500);
+      await page.screenshot({ path: `${shots}/12a-side-by-side-stage.png` });
+      await page.keyboard.press("i");
+      for (let i = 0; i < 4; i++) await page.getByRole("button", { name: "Forward 1 second" }).click();
+      await page.keyboard.press("o");
+      await page.getByLabel("Clip title").fill("Both views");
+      await page.getByRole("button", { name: "Make clip" }).last().click();
+      const row = page.locator("li").filter({ hasText: "Both views" }).last();
+      await row.getByText(/ready|download/i).first().waitFor({ timeout: 90000 });
+      const detail = await api(`/api/sessions/${sessionId}`);
+      const clips = await api(`/api/sessions/${sessionId}/clips`);
+      return `tracks ${detail.body.tracks.filter((t) => t.kind === "game" && t.width).length} game feeds; clips ${clips.body?.length ?? "?"}`;
+    });
+  }
 } finally {
   await browser.close();
 }

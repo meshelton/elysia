@@ -245,3 +245,9 @@ Known gaps, none of them hidden:
 - Sync between tracks trusts LiveKit's recorded start times. It has not been measured on real cameras and a real capture card.
 - A capture card's sound is not published; only its picture.
 - The match in progress is found by polling the session, because `LiveStatus` does not carry it.
+
+## D28. Phase 5 as built (decided alone, 2026-12-01)
+
+- **Suggestions are computed, not stored.** `highlightSuggestions` in the core turns a session's markers into clip suggestions (8 seconds before to 3 after), in the browser. A suggestion counts as made when a clip with the same range exists. A game module's highlights go through the same function once a module exists; none does yet.
+- **Multi-feed layouts reuse the clip layout that already existed.** A clip's boxes may now be game feeds as well as cameras, and there may be eight instead of five. Side by side is two to four game feeds as boxes with no main picture; picture in picture is a main picture with the other feeds small in a corner. No new event version was needed.
+- **Not built:** each player's webcam placed on their own view (a track view does not say whose it is), a module's own layouts such as a "kill cam" (the hook is in the module interface, unused), and sound in the side-by-side preview on the page (the clip itself has sound).

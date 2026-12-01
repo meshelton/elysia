@@ -92,11 +92,22 @@ try {
     for (let i = 0; i < 4; i++) await page.getByRole("button", { name: "Forward 1 second" }).click();
     await page.keyboard.press("o");
     await page.getByLabel("Clip title").fill(clipTitle);
-    await page.getByRole("button", { name: /make clip|create clip|request/i }).click();
+    // Suggested clips have a "Make clip" each; the clipper's own comes last.
+    await page.getByRole("button", { name: /make clip|create clip|request/i }).last().click();
     const started = Date.now();
     const row = page.locator("li, tr, article, div").filter({ hasText: clipTitle }).last();
     await row.getByText(/ready|download/i).first().waitFor({ timeout: 60_000 });
     return `clip ready ${((Date.now() - started) / 1000).toFixed(1)}s after the click`;
+  });
+
+  await step("06b-one-click-suggested-clip", async () => {
+    const suggestions = page.locator("section").filter({ has: page.getByRole("heading", { name: "Suggested clips" }) });
+    const offered = await suggestions.getByRole("button", { name: "Make clip" }).count();
+    if (offered === 0) return "skipped (the session has no markers)";
+    const started = Date.now();
+    await suggestions.getByRole("button", { name: "Make clip" }).first().click();
+    await suggestions.getByText(/Clip made/).first().waitFor({ timeout: 60_000 });
+    return `${offered} offered; one made ${((Date.now() - started) / 1000).toFixed(1)}s after the click`;
   });
 
   await step("07-admin-page", async () => {
