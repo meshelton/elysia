@@ -24,6 +24,10 @@ export interface RoomTrack {
   readonly ready: boolean;
 }
 
+/**
+ * Someone in the room, or a feed from OBS, which LiveKit also counts as a
+ * participant (`isFeedIdentity`; `feeds.ts` tells them apart).
+ */
 export interface RoomPerson {
   readonly identity: string;
   readonly name: string;

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { gameTrackName } from "@smash-clips/core";
+import { feedIdentity, gameTrackName, obsFeedKey } from "@smash-clips/core";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { NotFound, ServiceUnavailable } from "effect/http-api/HttpApiError";
@@ -12,7 +12,14 @@ import { FakeMedia, FakeRoom } from "../src/features/live/testing/fakeRoom.ts";
 // The page calls `run((api) => api.live.status())`; here `api` is this object of mocks.
 const api = vi.hoisted(() => ({
   account: { me: vi.fn() },
-  live: { status: vi.fn(), join: vi.fn(), clipThat: vi.fn(), startMatch: vi.fn(), endMatch: vi.fn() },
+  live: {
+    status: vi.fn(),
+    join: vi.fn(),
+    clipThat: vi.fn(),
+    startMatch: vi.fn(),
+    endMatch: vi.fn(),
+    obsFeed: vi.fn(),
+  },
   liveAdmin: { end: vi.fn() },
   sessions: { get: vi.fn() },
 }));
@@ -26,6 +33,8 @@ const match = { id: "5f0c1c5e-0000-4000-8000-0000000000aa", sessionId: session.i
 
 let room: FakeRoom;
 let media: FakeMedia;
+/** The companion links the page opened. */
+let opened: string[];
 /** The page's clock: 1 minute 5 seconds into the match above. */
 let clock: number;
 
@@ -35,6 +44,7 @@ const deps = (more: Partial<LiveDeps> = {}): LiveDeps => ({
   // Long enough that a test only sees a second status check when it asks for one.
   pollMs: 60_000,
   now: () => clock,
+  openLink: (link) => void opened.push(link),
   ...more,
 });
 
@@ -62,6 +72,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   room = new FakeRoom({ identity: "u-kim", name: "Kim" });
   media = new FakeMedia();
+  opened = [];
   clock = Date.parse("2026-12-01T20:11:05.000Z");
   api.account.me.mockResolvedValue(kim);
   api.live.status.mockResolvedValue({ available: true });
@@ -416,6 +427,104 @@ describe("game feeds", () => {
     room.unpublish(card);
     expect(await screen.findByText("No game feeds yet.")).toBeTruthy();
     expect(screen.queryByRole("combobox", { name: "Watch" })).toBeNull();
+  });
+});
+
+describe("Go live with OBS", () => {
+  const link = "smashclips://feed?site=https%3A%2F%2Fclips.example.com&code=abc.def";
+  /** A feed from OBS as LiveKit puts it in the room: a participant of its own, named after its owner. */
+  const obsJoins = (ownerId: string, ownerName: string, label: string) => {
+    const identity = feedIdentity(ownerId, obsFeedKey(label, "a1b2c3"));
+    room.join(identity, ownerName);
+    const audio = room.publish(identity, { source: "microphone", name: "synthesized-microphone" });
+    const video = room.publish(identity, { source: "camera", name: "synthesized-camera" });
+    return { identity, video, audio };
+  };
+
+  it("asks the server for a link with the typed label, opens it, and says what happens next", async () => {
+    api.live.obsFeed.mockResolvedValue({ link, expiresInSeconds: 300 });
+    const { user } = await enter();
+    const button = screen.getByRole("button", { name: "Go live with OBS" });
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    await user.click(button);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+
+    const label = screen.getByRole("textbox", { name: "Label" }) as HTMLInputElement;
+    expect(label.value).toBe("Game");
+    await user.clear(label);
+    await user.type(label, "  Factorio ");
+    await user.click(screen.getByRole("button", { name: "Open OBS" }));
+
+    await waitFor(() => expect(opened).toEqual([link]));
+    expect(api.live.obsFeed).toHaveBeenCalledWith({ payload: { label: "Factorio" } });
+    const note = await screen.findByText(/Opening the companion app.*“Factorio” appears/);
+    expect(note.closest("[role=status]")).toBeTruthy();
+    // If nothing opened, the same link can be tried by hand, and the page says what is missing.
+    const again = screen.getByRole("link", { name: "Open the companion again" });
+    expect(again.getAttribute("href")).toBe(link);
+    // In the hidden frame, never the page's own window: leaving the page would leave the room.
+    expect(again.getAttribute("target")).toBe(document.querySelector("iframe")?.getAttribute("name"));
+    expect(screen.getByText(/companion app is not installed.*5 minutes/)).toBeTruthy();
+    // Nothing was published from the browser.
+    expect(room.callsOf("publishCaptureCard")).toEqual([]);
+    expect(room.callsOf("shareScreen")).toEqual([]);
+  });
+
+  it("says so when the media server is off, and opens nothing", async () => {
+    api.live.obsFeed.mockRejectedValue(new ServiceUnavailable({}));
+    const { user } = await enter();
+    await user.click(screen.getByRole("button", { name: "Go live with OBS" }));
+    await user.click(screen.getByRole("button", { name: "Open OBS" }));
+    expect(await alertText()).toMatch(/The feed could not be set up\. The live room is off/);
+    expect(opened).toEqual([]);
+    expect(screen.queryByRole("link", { name: "Open the companion again" })).toBeNull();
+  });
+
+  it("shows someone else's feed from OBS as a game feed of theirs, not as a person", async () => {
+    const { user } = await enter();
+    room.join("u-sam", "Sam");
+    const feed = obsJoins("u-sam", "Sam", "Factorio");
+
+    const picker = await screen.findByRole("combobox", { name: "Watch" });
+    expect(within(picker).getByRole("option", { name: "Factorio (Sam)" })).toBeTruthy();
+    // One tile for Sam, none for the feed; and nothing of the feed is received yet.
+    const people = within(screen.getByRole("list", { name: "People in the room" }));
+    expect(people.getAllByRole("listitem")).toHaveLength(2);
+    expect(people.getAllByText("Sam")).toHaveLength(1);
+    expect(room.callsOf("setSubscribed")).toEqual([]);
+
+    await user.selectOptions(picker, "Factorio (Sam)");
+    await waitFor(() => expect(room.callsOf("setSubscribed")).toHaveLength(2));
+    expect(new Set(room.callsOf("setSubscribed").map((call) => call.trackSid))).toEqual(new Set([feed.video, feed.audio]));
+    await waitFor(() => expect(room.callsOf("attach").some((call) => call.trackSid === feed.video)).toBe(true));
+    // The game's sound has its own volume, set on the feed's participant.
+    const game = within(screen.getByRole("region", { name: "Game" }));
+    fireEvent.change(game.getByRole("slider", { name: "Game volume" }), { target: { value: "30" } });
+    expect(room.callsOf("setVolume").at(-1)).toEqual({
+      method: "setVolume",
+      identity: feed.identity,
+      what: "game",
+      volume: 0.3,
+    });
+    // It is not ours to stop.
+    expect(screen.queryByRole("list", { name: "Feeds you are sharing" })).toBeNull();
+  });
+
+  it("lists our own feed from OBS as ours, to be stopped in the companion, and plays its picture without its sound", async () => {
+    const { user } = await enter();
+    const feed = obsJoins("u-kim", "Kim", "Factorio");
+
+    const mine = within(await screen.findByRole("list", { name: "Feeds you are sharing" }));
+    expect(mine.getByText("Factorio (yours)")).toBeTruthy();
+    expect(mine.getByText(/from OBS.*companion app/)).toBeTruthy();
+    expect(mine.queryByRole("button", { name: /Stop/ })).toBeNull();
+    // Still just us in the room.
+    expect(within(screen.getByRole("list", { name: "People in the room" })).getAllByRole("listitem")).toHaveLength(1);
+
+    await user.selectOptions(screen.getByRole("combobox", { name: "Watch" }), "Factorio (yours)");
+    await waitFor(() => expect(room.callsOf("setSubscribed")).toHaveLength(1));
+    expect(room.callsOf("setSubscribed")[0]).toMatchObject({ trackSid: feed.video, subscribed: true });
+    expect(screen.queryByRole("slider", { name: "Game volume" })).toBeNull();
   });
 });
 

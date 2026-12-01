@@ -20,6 +20,7 @@ import {
   type TrackPublication,
   type TrackPublishOptions,
 } from "livekit-client";
+import { isFeedIdentity } from "@smash-clips/core";
 import type {
   Device,
   DeviceList,
@@ -272,7 +273,10 @@ export const createLiveKitRoom = (): LiveRoom => {
     setVolume: (identity, what, volume) => {
       const participant = room.getParticipantByIdentity(identity) as RemoteParticipant | undefined;
       if (!participant || participant === (room.localParticipant as Participant)) return;
-      participant.setVolume(volume, what === "voice" ? Track.Source.Microphone : Track.Source.ScreenShareAudio);
+      // A game's sound is a screen share's audio, except from OBS: LiveKit
+      // publishes that stream's sound as a microphone (docs/DECISIONS.md, D29).
+      const voice = what === "voice" || isFeedIdentity(identity);
+      participant.setVolume(volume, voice ? Track.Source.Microphone : Track.Source.ScreenShareAudio);
     },
 
     startAudio: async () => {

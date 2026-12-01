@@ -1,7 +1,16 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { mediaErrorMessage, type MediaThing } from "./errors.ts";
-import { cameraOf, feedPickerLabel, type GameFeed, gameFeeds, microphoneOf, subscriptionChanges } from "./feeds.ts";
+import {
+  cameraOf,
+  feedPickerLabel,
+  type GameFeed,
+  gameFeeds,
+  microphoneOf,
+  peopleIn,
+  subscriptionChanges,
+} from "./feeds.ts";
 import { useRoomState } from "./hooks.ts";
+import { CompanionFrame, ObsFeed } from "./ObsFeed.tsx";
 import type { JoinChoice } from "./PreJoin.tsx";
 import { CAMERA_PUBLISH, captureCardPublish, DEFAULT_GAME_LABEL, SCREEN_PUBLISH } from "./publish.ts";
 import type { DeviceList, LiveRoom, RoomPerson, RoomTrack } from "./room.ts";
@@ -112,7 +121,7 @@ function GameView(props: {
               </option>
             ))}
           </select>
-          {watched?.audio && !watched.isLocal && (
+          {watched?.audio && !watched.mine && (
             <label className="live-row">
               Game volume
               <input
@@ -123,7 +132,7 @@ function GameView(props: {
                 onChange={(event) => {
                   const next = Number(event.target.value);
                   setVolume(next);
-                  room.setVolume(watched.ownerIdentity, "game", next / 100);
+                  room.setVolume(watched.publisherIdentity, "game", next / 100);
                 }}
               />
             </label>
@@ -142,9 +151,12 @@ function ShareControls(props: {
   /** The camera in use as a webcam, so it is not the one offered first as a capture card. */
   webcamId: string | undefined;
   attempt: (thing: MediaThing | "stop", action: () => Promise<void>) => Promise<boolean>;
+  /** Hands a `smashclips://` link to the desktop companion. */
+  openLink: (link: string) => void;
 }) {
-  const { room, devices, myFeeds, webcamId, attempt } = props;
+  const { room, devices, myFeeds, webcamId, attempt, openLink } = props;
   const [adding, setAdding] = useState(false);
+  const [obs, setObs] = useState(false);
   const [picked, setPicked] = useState<string>();
   const [label, setLabel] = useState(DEFAULT_GAME_LABEL);
   const [busy, setBusy] = useState(false);
@@ -177,6 +189,9 @@ function ShareControls(props: {
         </button>
         <button type="button" aria-expanded={adding} onClick={() => setAdding((open) => !open)}>
           Add a capture card
+        </button>
+        <button type="button" aria-expanded={obs} onClick={() => setObs((open) => !open)}>
+          Go live with OBS
         </button>
       </div>
       <p id={echoNote} className="live-muted live-small">
@@ -224,14 +239,22 @@ function ShareControls(props: {
         </form>
       )}
 
+      {obs && <ObsFeed openLink={openLink} />}
+      <CompanionFrame />
+
       {myFeeds.length > 0 && (
         <ul className="live-feeds" aria-label="Feeds you are sharing">
           {myFeeds.map((feed) => (
             <li key={feed.id} className="live-row">
               <span>{feedPickerLabel(feed)}</span>
-              <button type="button" onClick={() => void attempt("stop", () => room.stopFeed(feed.id))}>
-                Stop<span className="live-sr"> sharing {feedPickerLabel(feed)}</span>
-              </button>
+              {feed.isLocal ? (
+                <button type="button" onClick={() => void attempt("stop", () => room.stopFeed(feed.id))}>
+                  Stop<span className="live-sr"> sharing {feedPickerLabel(feed)}</span>
+                </button>
+              ) : (
+                // OBS is sending this one, not the page: it is stopped where it was started.
+                <span className="live-muted">from OBS · stop it in the companion app</span>
+              )}
             </li>
           ))}
         </ul>
@@ -252,6 +275,8 @@ export function RoomView(props: {
   /** Something that went wrong while joining, to show once inside. */
   notice: string | undefined;
   onLeave: () => void;
+  /** Hands a `smashclips://` link to the desktop companion. */
+  openLink: (link: string) => void;
 }) {
   const { room, devices, choice, onLeave } = props;
   const state = useRoomState(room);
@@ -275,7 +300,9 @@ export function RoomView(props: {
     }
   }, [room, state.people, watched?.id]);
 
-  const me = state.people.find((person) => person.isLocal);
+  // A feed from OBS is in the room as a participant, but it is not a person.
+  const people = peopleIn(state.people);
+  const me = people.find((person) => person.isLocal);
   const camera = me && cameraOf(me);
   const microphone = me && microphoneOf(me);
   const cameraOn = camera !== undefined && !camera.muted;
@@ -319,7 +346,7 @@ export function RoomView(props: {
       )}
 
       <GameView room={room} feeds={feeds} watched={watched} onWatch={setWatchedId} />
-      <People room={room} people={state.people} />
+      <People room={room} people={people} />
 
       <section className="live-panel" aria-label="Your microphone and camera">
         <div className="live-row">
@@ -381,9 +408,10 @@ export function RoomView(props: {
       <ShareControls
         room={room}
         devices={devices}
-        myFeeds={feeds.filter((feed) => feed.isLocal)}
+        myFeeds={feeds.filter((feed) => feed.mine)}
         webcamId={cameraOn ? cameraToUse : undefined}
         attempt={attempt}
+        openLink={props.openLink}
       />
     </div>
   );

@@ -1,4 +1,4 @@
-import { gameTrackName } from "@smash-clips/core";
+import { feedIdentity, gameTrackName, obsFeedKey } from "@smash-clips/core";
 import { describe, expect, it } from "vitest";
 import {
   apiErrorMessage,
@@ -14,6 +14,7 @@ import {
   feedPickerLabel,
   gameFeeds,
   microphoneOf,
+  peopleIn,
   subscriptionChanges,
 } from "../src/features/live/feeds.ts";
 import { isClipShortcut, isTyping } from "../src/features/live/keyboard.ts";
@@ -77,6 +78,64 @@ describe("what a published track is", () => {
       ["screen", "screen-audio", "Kim's screen"],
       ["card", undefined, "Game (Kim)"],
     ]);
+  });
+});
+
+describe("a feed from OBS", () => {
+  // As LiveKit publishes a WHIP stream: a participant of its own, named
+  // after the owner, with a camera and a microphone of LiveKit's naming.
+  const obs = (owner: string, ownerName: string, label: string, wanted: string[] = []): RoomPerson => ({
+    identity: feedIdentity(owner, obsFeedKey(label, "a1b2c3")),
+    name: ownerName,
+    isLocal: false,
+    speaking: false,
+    tracks: [
+      track(`${owner}-obs-audio`, "microphone", { name: "synthesized-microphone", wanted: wanted.includes("audio") }),
+      track(`${owner}-obs`, "camera", { name: "synthesized-camera", wanted: wanted.includes("video") }),
+    ],
+  });
+  const everyone = (wanted: string[] = []) => [
+    person("me", [track("my-cam", "camera")], true),
+    person("kim", [track("cam", "camera", { wanted: true }), track("mic", "microphone", { wanted: true })]),
+    obs("kim", "Kim", "Factorio", wanted),
+    obs("me", "Me", "Satisfactory", wanted),
+  ];
+
+  it("is not a person", () => {
+    expect(peopleIn(everyone()).map((one) => one.identity)).toEqual(["me", "kim"]);
+  });
+
+  it("is a game feed with its label and its sound, of the person who started it", () => {
+    const feeds = gameFeeds(everyone());
+    expect(feeds.map((feed) => [feed.id, feed.audio?.sid, feedPickerLabel(feed), feed.mine, feed.isLocal])).toEqual([
+      ["kim-obs", "kim-obs-audio", "Factorio (Kim)", false, false],
+      ["me-obs", "me-obs-audio", "Satisfactory (yours)", true, false],
+    ]);
+    // Its volume is its own participant's.
+    expect(feeds[0]!.publisherIdentity).toBe(feedIdentity("kim", obsFeedKey("Factorio", "a1b2c3")));
+  });
+
+  it("is not a feed before its picture is published", () => {
+    const soundOnly = { ...obs("kim", "Kim", "Factorio"), tracks: [track("a", "microphone")] };
+    expect(gameFeeds([person("me", [], true), soundOnly])).toEqual([]);
+  });
+
+  it("is received only while it is watched, picture and sound", () => {
+    expect(subscriptionChanges(everyone(), undefined)).toEqual([]);
+    expect(subscriptionChanges(everyone(), "kim-obs")).toEqual([
+      { sid: "kim-obs-audio", subscribed: true },
+      { sid: "kim-obs", subscribed: true },
+    ]);
+    expect(subscriptionChanges(everyone(["video", "audio"]), undefined).map((change) => change.subscribed)).toEqual([
+      false,
+      false,
+      false,
+      false,
+    ]);
+  });
+
+  it("can be watched by its owner, but not heard: the game is already playing on that computer", () => {
+    expect(subscriptionChanges(everyone(), "me-obs")).toEqual([{ sid: "me-obs", subscribed: true }]);
   });
 });
 

@@ -25,6 +25,8 @@ export interface LiveDeps {
   /** How often to ask the server whether a session is being recorded. */
   readonly pollMs: number;
   readonly now: () => number;
+  /** Hands a `smashclips://` link to the desktop companion ("Go live with OBS"). */
+  readonly openLink: (link: string) => void;
 }
 
 type Status =
@@ -198,6 +200,7 @@ export function LiveView({ deps }: { deps: LiveDeps }) {
           choice={stage.choice}
           notice={stage.notice}
           onLeave={() => void stage.room.disconnect()}
+          openLink={deps.openLink}
         />
         <LiveControls
           session={session}
