@@ -385,6 +385,8 @@ mod tests {
     }
 
     #[test]
+    // Unix paths: on a Windows host the joined paths get backslashes.
+    #[cfg(not(windows))]
     fn refuses_an_obs_older_than_30() {
         let sys = FakeSystem::new(Os::Linux)
             .with_env("PATH", "/usr/bin")
@@ -397,6 +399,8 @@ mod tests {
     }
 
     #[test]
+    // Unix paths: on a Windows host the joined paths get backslashes.
+    #[cfg(not(windows))]
     fn linux_prefers_a_normal_install_that_has_whip() {
         let sys = FakeSystem::new(Os::Linux)
             .with_env("PATH", "/usr/local/bin:/usr/bin")
@@ -445,6 +449,8 @@ mod tests {
     }
 
     #[test]
+    // Unix paths: on a Windows host the joined paths get backslashes.
+    #[cfg(not(windows))]
     fn macos_from_applications() {
         let sys = FakeSystem::new(Os::MacOs)
             .with_env("HOME", "/Users/sam")
