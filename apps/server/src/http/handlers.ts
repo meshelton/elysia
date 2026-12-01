@@ -1,0 +1,275 @@
+/**
+ * The handlers for every endpoint of the API (`packages/core/src/api.ts`),
+ * one Layer per group.
+ *
+ * Handlers stay thin: they call commands, read the read models and shape the
+ * answer with the plain functions in `views.ts`. Failures are mapped in one
+ * place, `errors.ts`.
+ *
+ * Reading back after a command. Commands return before the projections have
+ * applied their events, and they do not return the log position that
+ * `ReadModels.caughtUpTo` needs, so no handler waits on the read models.
+ * Each endpoint that answers after a command says below how it builds its
+ * answer instead. There are two ways:
+ *
+ * - from the request alone (`addMarker`, `clips.create`);
+ * - by reading the record and writing the change we just made on top of it
+ *   (`setVisibility`, `renameSession`, `renameClip`), so the answer shows the
+ *   change even if the projection is a moment behind.
+ */
+import { Api, CurrentUser, newId, type Cause as EventCause, type Id, type User } from "@smash-clips/core";
+import * as Effect from "effect/Effect";
+import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as Layer from "effect/Layer";
+import { Auth } from "../services/Auth.ts";
+import { ClipRendering } from "../services/Clipper.ts";
+import { ClipCommands, NotFound as CommandNotFound, SessionCommands } from "../services/Commands.ts";
+import { MediaStore, mediaKeys } from "../services/MediaStore.ts";
+import { ReadModels } from "../services/ReadModels.ts";
+import { answering, ApiNotFound, BadRequest, badRequestResponse } from "./errors.ts";
+import {
+  clipSummary,
+  requestedClip,
+  sessionDetail,
+  sessionSummary,
+  storageOverview,
+  totalSize,
+  tracksOutsideSession,
+} from "./views.ts";
+
+/** Every command a person triggers through the API is recorded as caused by them. */
+const causedBy = (user: User): { cause: EventCause } => ({ cause: { _tag: "User", userId: user.id } });
+
+/** Fails with the API's `NotFound` when a read came back empty. */
+const orNotFound = <A>(value: A | undefined): Effect.Effect<A, ApiNotFound> =>
+  value === undefined ? Effect.fail(new ApiNotFound()) : Effect.succeed(value);
+
+export const AccountLive = HttpApiBuilder.group(Api, "account", (handlers) =>
+  handlers.handle("me", () =>
+    Effect.gen(function* () {
+      return yield* CurrentUser;
+    }),
+  ),
+);
+
+export const SessionsLive = HttpApiBuilder.group(Api, "sessions", (handlers) =>
+  Effect.gen(function* () {
+    const readModels = yield* ReadModels;
+    const media = yield* MediaStore;
+    const sessions = yield* SessionCommands;
+    const link = (key: string) => media.urlFor(key);
+
+    return handlers
+      .handle("list", () =>
+        readModels.listSessions.pipe(
+          Effect.map((records) => records.map(sessionSummary)),
+          answering("sessions.list", "none"),
+        ),
+      )
+      .handle("get", ({ params }) =>
+        Effect.gen(function* () {
+          const record = yield* readModels.getSession(params.sessionId).pipe(Effect.flatMap(orNotFound));
+          const clips = yield* readModels.listClips(record.id);
+          return yield* sessionDetail(record, clips, link);
+        }).pipe(answering("sessions.get", "notFound")),
+      )
+      .handle("addMarker", ({ params, payload }) =>
+        // Answer: built from the request and the id the command returns.
+        Effect.gen(function* () {
+          const user = yield* CurrentUser;
+          const marker = { at: payload.at, label: payload.label, source: "user" as const };
+          const markerId = yield* sessions.addMarker(params.sessionId, marker, causedBy(user));
+          return { markerId, ...marker };
+        }).pipe(answering("sessions.addMarker", "change")),
+      );
+  }),
+);
+
+export const ClipsLive = HttpApiBuilder.group(Api, "clips", (handlers) =>
+  Effect.gen(function* () {
+    const readModels = yield* ReadModels;
+    const media = yield* MediaStore;
+    const clips = yield* ClipCommands;
+    const rendering = yield* ClipRendering;
+    const link = (key: string) => media.urlFor(key);
+
+    return handlers
+      .handle("create", ({ params, payload }) =>
+        // Answer: built from the request. Rendering has only just been
+        // started, and the client polls `clips.get` from here.
+        Effect.gen(function* () {
+          const user = yield* CurrentUser;
+          const session = yield* readModels.getSession(params.sessionId).pipe(Effect.flatMap(orNotFound));
+          // Until a session is assembled it has no originals to cut from.
+          if (session.status !== "ready") return yield* Effect.fail(new BadRequest());
+          if (tracksOutsideSession(payload.layout, session.tracks).length > 0) {
+            return yield* Effect.fail(new BadRequest());
+          }
+          const clipId = newId();
+          yield* clips.request(
+            {
+              clipId,
+              sessionId: session.id,
+              title: payload.title,
+              start: payload.start,
+              end: payload.end,
+              layout: payload.layout,
+              requestedByUserId: user.id,
+            },
+            causedBy(user),
+          );
+          // Returns at once; the outcome is recorded by the renderer itself.
+          yield* rendering.start(clipId);
+          return requestedClip({ clipId, sessionId: session.id, request: payload, userId: user.id, now: new Date() });
+        }).pipe(answering("clips.create", "change")),
+      )
+      .handle("get", ({ params }) =>
+        readModels.getClip(params.clipId).pipe(
+          Effect.flatMap(orNotFound),
+          Effect.flatMap((record) => clipSummary(record, link)),
+          answering("clips.get", "notFound"),
+        ),
+      )
+      .handle("setVisibility", ({ params, payload }) =>
+        // Answer: the clip's record with the new visibility written over it.
+        Effect.gen(function* () {
+          const user = yield* CurrentUser;
+          yield* clips.setVisibility(params.clipId, { public: payload.public }, causedBy(user));
+          const record = yield* readModels.getClip(params.clipId).pipe(Effect.flatMap(orNotFound));
+          return yield* clipSummary({ ...record, public: payload.public }, link);
+        }).pipe(answering("clips.setVisibility", "change")),
+      );
+  }),
+);
+
+export const PublicLive = HttpApiBuilder.group(Api, "public", (handlers) =>
+  Effect.gen(function* () {
+    const readModels = yield* ReadModels;
+    const media = yield* MediaStore;
+
+    return handlers.handle("clip", ({ params }) =>
+      readModels.getClip(params.clipId).pipe(
+        // A private clip answers exactly as a missing one does, so a stranger
+        // with an id cannot even learn that the clip exists.
+        Effect.map((record) => (record?.public === true ? record : undefined)),
+        Effect.flatMap(orNotFound),
+        Effect.flatMap((record) => clipSummary(record, (key) => media.urlFor(key))),
+        answering("public.clip", "notFound"),
+      ),
+    );
+  }),
+);
+
+export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
+  Effect.gen(function* () {
+    const readModels = yield* ReadModels;
+    const media = yield* MediaStore;
+    const sessions = yield* SessionCommands;
+    const clips = yield* ClipCommands;
+    const auth = yield* Auth;
+    const link = (key: string) => media.urlFor(key);
+    const sizeOf = (prefix: string) => media.list(prefix).pipe(Effect.map(totalSize));
+
+    /**
+     * Deletes a clip that the read models listed. The log may already hold
+     * its deletion (the projection is a moment behind, or an earlier delete
+     * of the session stopped half way), and that is the outcome we want.
+     */
+    const deleteListedClip = (clipId: Id, user: User) =>
+      clips.delete(clipId, causedBy(user)).pipe(
+        Effect.catchIf(
+          (error) => error instanceof CommandNotFound,
+          () => Effect.void,
+        ),
+      );
+
+    return handlers
+      .handle("overview", () =>
+        Effect.gen(function* () {
+          const records = yield* readModels.listSessions;
+          const measured = yield* Effect.forEach(
+            records,
+            (record) =>
+              Effect.gen(function* () {
+                const clipRecords = yield* readModels.listClips(record.id);
+                return {
+                  record,
+                  sizeBytes: yield* sizeOf(mediaKeys.session(record.id)),
+                  clips: yield* Effect.forEach(
+                    clipRecords,
+                    (clip) => sizeOf(mediaKeys.clipFolder(clip.id)).pipe(Effect.map((sizeBytes) => ({ record: clip, sizeBytes }))),
+                    { concurrency: 4 },
+                  ),
+                };
+              }),
+            { concurrency: 4 },
+          );
+          return storageOverview(measured);
+        }).pipe(answering("admin.overview", "none")),
+      )
+      .handle("renameSession", ({ params, payload }) =>
+        // Answer: the session's record with the new title written over it.
+        Effect.gen(function* () {
+          const user = yield* CurrentUser;
+          yield* sessions.rename(params.sessionId, { title: payload.title }, causedBy(user));
+          const record = yield* readModels.getSession(params.sessionId).pipe(Effect.flatMap(orNotFound));
+          return sessionSummary({ ...record, title: payload.title });
+        }).pipe(answering("admin.renameSession", "change")),
+      )
+      .handle("deleteSession", ({ params }) =>
+        // The log first, the bucket last: once the events are recorded the
+        // session is gone for everyone, and files left behind by a failure
+        // here are only wasted space. The other order could leave a session
+        // that is still listed but has no media.
+        Effect.gen(function* () {
+          const user = yield* CurrentUser;
+          const clipRecords = yield* readModels.listClips(params.sessionId);
+          yield* Effect.forEach(clipRecords, (clip) => deleteListedClip(clip.id, user), { discard: true });
+          yield* sessions.delete(params.sessionId, causedBy(user));
+          yield* Effect.forEach(clipRecords, (clip) => media.deletePrefix(mediaKeys.clipFolder(clip.id)), {
+            discard: true,
+          });
+          yield* media.deletePrefix(mediaKeys.session(params.sessionId));
+        }).pipe(answering("admin.deleteSession", "notFound")),
+      )
+      .handle("renameClip", ({ params, payload }) =>
+        // Answer: the clip's record with the new title written over it.
+        Effect.gen(function* () {
+          const user = yield* CurrentUser;
+          yield* clips.rename(params.clipId, { title: payload.title }, causedBy(user));
+          const record = yield* readModels.getClip(params.clipId).pipe(Effect.flatMap(orNotFound));
+          return yield* clipSummary({ ...record, title: payload.title }, link);
+        }).pipe(answering("admin.renameClip", "change")),
+      )
+      .handle("deleteClip", ({ params }) =>
+        Effect.gen(function* () {
+          const user = yield* CurrentUser;
+          yield* clips.delete(params.clipId, causedBy(user));
+          yield* media.deletePrefix(mediaKeys.clipFolder(params.clipId));
+        }).pipe(answering("admin.deleteClip", "notFound")),
+      )
+      .handle("listUsers", () => auth.listUsers.pipe(answering("admin.listUsers", "none")))
+      .handle("setRole", ({ params, payload }) =>
+        Effect.gen(function* () {
+          const user = yield* CurrentUser;
+          // An admin cannot demote themselves, so the site cannot be left
+          // with no admin by accident. Another admin can still do it.
+          if (params.userId === user.id && payload.role !== "admin") return yield* badRequestResponse;
+          return yield* auth.setRole(params.userId, payload.role);
+        }).pipe(answering("admin.setRole", "notFound")),
+      )
+      .handle("listInvites", () => auth.listInvites.pipe(answering("admin.listInvites", "none")))
+      .handle("createInvite", ({ payload }) =>
+        Effect.gen(function* () {
+          const user = yield* CurrentUser;
+          return yield* auth.createInvite({ role: payload.role, createdByUserId: user.id });
+        }).pipe(answering("admin.createInvite", "none")),
+      )
+      .handle("revokeInvite", ({ params }) =>
+        auth.revokeInvite(params.inviteId).pipe(answering("admin.revokeInvite", "notFound")),
+      );
+  }),
+);
+
+/** Every group's handlers. Needs the services they call and both access checks. */
+export const HandlersLive = Layer.mergeAll(AccountLive, SessionsLive, ClipsLive, PublicLive, AdminLive);
