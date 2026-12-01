@@ -11,6 +11,8 @@ import {
   ClipVisibilityChanged,
   coreEvents,
   MarkerAdded,
+  MatchEnded,
+  MatchStarted,
   newId,
   OnlineNameLinked,
   PlayerMerged,
@@ -59,6 +61,7 @@ const write = (streamId: string, ...events: ReadonlyArray<NewEvent>) =>
 const sessionStream = (id: Id) => `session/${id}`;
 const clipStream = (id: Id) => `clip/${id}`;
 const playerStream = (id: Id) => `player/${id}`;
+const matchStream = (id: Id) => `match/${id}`;
 
 const started = (sessionId: Id, title: string, startedAt: string, moduleId?: string) =>
   coreEvents.make(
@@ -496,12 +499,19 @@ describe("players", () => {
 
 describe("replay and catching up", () => {
   /** Everything the read models can be asked, for comparing two builds of them. */
-  const snapshot = (ids: { sessions: ReadonlyArray<Id>; clips: ReadonlyArray<Id>; users: ReadonlyArray<string> }) =>
+  const snapshot = (ids: {
+    sessions: ReadonlyArray<Id>;
+    clips: ReadonlyArray<Id>;
+    matches: ReadonlyArray<Id>;
+    users: ReadonlyArray<string>;
+  }) =>
     Effect.gen(function* () {
       const read = yield* ReadModels;
       return {
         list: yield* read.listSessions,
+        byStatus: yield* Effect.forEach(["recording", "assembling", "ready"] as const, read.listSessionsWithStatus),
         sessions: yield* Effect.forEach(ids.sessions, read.getSession),
+        matches: yield* Effect.forEach(ids.matches, read.getMatch),
         clipLists: yield* Effect.forEach(ids.sessions, read.listClips),
         clips: yield* Effect.forEach(ids.clips, read.getClip),
         players: yield* Effect.forEach(ids.users, read.getPlayerByUser),
@@ -516,7 +526,22 @@ describe("replay and catching up", () => {
         const [s1, s2, s3] = [newId(), newId(), newId()];
         const [c1, c2, c3, c4] = [newId(), newId(), newId(), newId()];
         const [p1, p2] = [newId(), newId()];
+        const [m1, m2, m3] = [newId(), newId(), newId()];
         const game = newId();
+        const raw = (trackId: Id, label: string, startedAt: string) =>
+          coreEvents.make(
+            TrackRecorded,
+            {
+              trackId,
+              kind: "game",
+              label,
+              startedAt: at(startedAt),
+              endedAt: at("19:30:00"),
+              file: `raw/${label}.mp4`,
+              mimeType: "video/mp4",
+            },
+            { cause },
+          );
         const track: AssembledTrack = {
           trackId: game,
           kind: "game",
@@ -536,6 +561,12 @@ describe("replay and catching up", () => {
           [sessionStream(s1), markerAt(30, "wow")],
           [sessionStream(s2), started(s2, "Two", "20:00:00")],
           [clipStream(c1), requested(c1, s1, "c1", "19:10:00", layout(game, newId()))],
+          // Recordings and matches, written out of start order, with one match left open.
+          [sessionStream(s1), raw(newId(), "late", "19:05:00")],
+          [sessionStream(s1), raw(game, "Switch", "19:00:01")],
+          [matchStream(m2), coreEvents.make(MatchStarted, { matchId: m2, sessionId: s1, startedAt: 600 }, { cause })],
+          [matchStream(m1), coreEvents.make(MatchStarted, { matchId: m1, sessionId: s1, startedAt: 30, mode: "1v1" }, { cause })],
+          [matchStream(m1), coreEvents.make(MatchEnded, { endedAt: 200 }, { cause })],
           [sessionStream(s1), coreEvents.make(SessionEnded, { endedAt: at("19:30:00") }, { cause })],
           [playerStream(p2), coreEvents.make(PlayerRegistered, { playerId: p2, displayName: "Old", userId: "u2" }, { cause })],
           [playerStream(p2), coreEvents.make(OnlineNameLinked, { name: "old", moduleId: "smash" }, { cause })],
@@ -553,12 +584,14 @@ describe("replay and catching up", () => {
           [playerStream(p2), coreEvents.make(PlayerMerged, { intoPlayerId: p1 }, { cause })],
           [sessionStream(s3), started(s3, "Three", "21:00:00")],
           [clipStream(c4), requested(c4, s3, "c4", "21:10:00")],
+          [sessionStream(s3), raw(newId(), "gone", "21:00:01")],
+          [matchStream(m3), coreEvents.make(MatchStarted, { matchId: m3, sessionId: s3, startedAt: 1 }, { cause })],
           [sessionStream(s3), coreEvents.make(SessionDeleted, {}, { cause })],
         ];
         let last = 0;
         for (const [stream, event] of log) last = yield* write(stream, event);
 
-        const ids = { sessions: [s1, s2, s3], clips: [c1, c2, c3, c4], users: ["u1", "u2"] };
+        const ids = { sessions: [s1, s2, s3], clips: [c1, c2, c3, c4], matches: [m1, m2, m3], users: ["u1", "u2"] };
         const incremental = yield* snapshot(ids);
         // Guard against comparing two empty results.
         expect(incremental.list.map((session) => [session.title, session.clipCount])).toEqual([
@@ -566,6 +599,17 @@ describe("replay and catching up", () => {
           ["One!", 2],
         ]);
         expect(incremental.players[0]?.onlineNames).toHaveLength(2);
+        expect(incremental.sessions[0]?.recordedTracks.map((recording) => recording.label)).toEqual(["Switch", "late"]);
+        expect(incremental.sessions[0]?.matches.map((match) => [match.id, match.endedAt])).toEqual([
+          [m1, 200],
+          [m2, undefined],
+        ]);
+        expect(incremental.matches.map((match) => match?.id)).toEqual([m1, m2, undefined]);
+        expect(incremental.byStatus.map((sessions) => sessions.map((session) => session.title))).toEqual([
+          ["Two"],
+          [],
+          ["One!"],
+        ]);
 
         // The same log into a brand-new database, in a few large batches.
         const fromZero = yield* Effect.gen(function* () {

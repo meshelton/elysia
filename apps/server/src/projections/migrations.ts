@@ -113,8 +113,54 @@ const initial = Effect.gen(function* () {
   yield* sql`create index read_player_online_names_player on read_player_online_names (player_id)`;
 });
 
+const recordingsAndMatches = Effect.gen(function* () {
+  const sql = yield* SqlClient;
+
+  // One row per TrackRecorded: the raw files assembly works from.
+  yield* sql`
+    create table read_session_recordings (
+      session_id text not null,
+      track_id text not null,
+      kind text not null,
+      label text not null,
+      owner_user_id text,
+      started_at text not null,
+      ended_at text not null,
+      file text not null,
+      mime_type text not null,
+      seq bigint not null,
+      primary key (session_id, track_id)
+    )`;
+
+  yield* sql`
+    create table read_matches (
+      id text primary key,
+      session_id text not null,
+      -- Seconds on the session's timeline, not clock times.
+      started_at_seconds double precision not null,
+      ended_at_seconds double precision,
+      mode text,
+      seq bigint not null
+    )`;
+  yield* sql`create index read_matches_session on read_matches (session_id)`;
+
+  // The sessions projection has already walked past every TrackRecorded in
+  // the log without keeping it. Send it back to the start, so the runner
+  // refills its tables, recordings included, when it comes up after this
+  // migration. The checkpoint is taken first and the tables second, the same
+  // order as a runner's own transaction, so a runner still going in another
+  // process cannot deadlock with this; it finds its checkpoint moved, drops
+  // its batch and starts over too. (The new `matches` projection has no
+  // checkpoint yet and so starts from the beginning by itself.)
+  yield* sql`update projection_checkpoints set last_seq = 0, updated_at = now() where name = 'sessions'`;
+  yield* sql`truncate table read_sessions, read_session_tracks, read_session_markers`;
+});
+
 /** Bring the read side's tables up to date. Safe to run on every start. */
 export const migrateReadModels = Migrator.make({})({
-  loader: Migrator.fromRecord({ "0001_read_models": initial }),
+  loader: Migrator.fromRecord({
+    "0001_read_models": initial,
+    "0002_recordings_and_matches": recordingsAndMatches,
+  }),
   table: "projection_migrations",
 });

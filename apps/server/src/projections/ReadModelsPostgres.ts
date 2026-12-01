@@ -10,17 +10,24 @@ import type { SqlError } from "effect/sql/SqlError";
 import { EventStore } from "../services/EventStore.ts";
 import { ReadModelError, ReadModels, type ReadModelsShape } from "../services/ReadModels.ts";
 import { clipsProjection, getClip, listClipsWithStatus, listClips } from "./clips.ts";
+import { getMatch, matchesProjection } from "./matches.ts";
 import { migrateReadModels } from "./migrations.ts";
 import { getPlayerByUser, playersProjection } from "./players.ts";
 import type { Projection } from "./Projection.ts";
 import { ProjectionRunner, type ProjectionRunnerOptions } from "./runner.ts";
-import { getSession, listSessions, sessionsProjection } from "./sessions.ts";
+import { getSession, listSessions, listSessionsWithStatus, sessionsProjection } from "./sessions.ts";
 
 /**
- * Three projections rather than one, so that each can be rebuilt on its own
- * and a bad event on one kind of stream does not stop the others.
+ * One projection per kind of stream rather than one for everything, so that
+ * each can be rebuilt on its own and a bad event on one kind of stream does
+ * not stop the others.
  */
-export const readModelProjections: ReadonlyArray<Projection> = [sessionsProjection, clipsProjection, playersProjection];
+export const readModelProjections: ReadonlyArray<Projection> = [
+  sessionsProjection,
+  matchesProjection,
+  clipsProjection,
+  playersProjection,
+];
 
 const readError = <A>(effect: Effect.Effect<A, SqlError>): Effect.Effect<A, ReadModelError> =>
   effect.pipe(Effect.mapError((error) => new ReadModelError({ message: error.message })));
@@ -34,10 +41,8 @@ export const makeReadModels: Effect.Effect<ReadModelsShape, never, SqlClient | P
     return {
       listSessions: readError(listSessions(sql)),
       getSession: (id) => readError(getSession(sql, id)),
-      // PHASE 3 STUB: replaced by the package that implements this contract.
-      listSessionsWithStatus: (status) =>
-        readError(listSessions(sql)).pipe(Effect.map((all) => all.filter((s) => s.status === status).reverse())),
-      getMatch: () => Effect.succeed(undefined),
+      listSessionsWithStatus: (status) => readError(listSessionsWithStatus(sql, status)),
+      getMatch: (id) => readError(getMatch(sql, id)),
       listClips: (sessionId) => readError(listClips(sql, sessionId)),
       getClip: (id) => readError(getClip(sql, id)),
       listClipsWithStatus: (status) => readError(listClipsWithStatus(sql, status)),
