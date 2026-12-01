@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Smash Clips Companion</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Smash Clips</h1>
+      <p id="feed" hidden></p>
+    </header>
+
+    <!-- One section per phase of the status; main.js shows the one that applies. -->
+    <main>
+      <section id="idle">
+        <h2>Waiting for a link</h2>
+        <p>Press <strong>Go live with OBS</strong> on the room page and this window takes it from there.</p>
+        <form id="paste">
+          <label for="link">Or paste the link here</label>
+          <div class="row">
+            <input id="link" type="text" placeholder="smashclips://feed?…" autocomplete="off" spellcheck="false" />
+            <button type="submit">Open</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="confirmSite" hidden>
+        <h2>Send your game to this site?</h2>
+        <p class="host" id="host"></p>
+        <p>A link asked this app to send a game from your computer to the site above. Only say yes if that is the site you play on. You are asked once per site.</p>
+        <div class="row">
+          <button id="yes" class="primary">Yes, I trust this site</button>
+          <button id="no">No</button>
+        </div>
+      </section>
+
+      <section id="working" hidden>
+        <h2 id="step"></h2>
+        <div class="bar"></div>
+      </section>
+
+      <section id="choose" hidden>
+        <h2>Which window is the game?</h2>
+        <p id="none" hidden>No windows found. Start the game, then look again.</p>
+        <ul id="targets"></ul>
+        <label class="check" id="audioRow"><input id="audio" type="checkbox" checked /> Send the game's sound</label>
+        <p class="note" id="audioNote" hidden></p>
+        <div class="row">
+          <button id="refresh">Look again</button>
+          <button id="cancel">Cancel</button>
+        </div>
+      </section>
+
+      <section id="live" hidden>
+        <h2><span class="dot"></span> Live</h2>
+        <p id="liveTarget"></p>
+        <dl>
+          <dt>Connection</dt>
+          <dd id="connection"></dd>
+          <dt>Sending</dt>
+          <dd id="bitrate"></dd>
+          <dt>Dropped frames</dt>
+          <dd id="dropped"></dd>
+          <dt>Time</dt>
+          <dd id="time"></dd>
+        </dl>
+        <button id="stop" class="danger">Stop</button>
+      </section>
+
+      <section id="ended" hidden>
+        <h2>Feed ended</h2>
+        <p id="endedMessage"></p>
+        <button class="again">OK</button>
+      </section>
+
+      <section id="failed" hidden>
+        <h2>That did not work</h2>
+        <p id="failedMessage"></p>
+        <button class="again">OK</button>
+      </section>
+    </main>
+
+    <script src="main.js"></script>
+  </body>
+</html>

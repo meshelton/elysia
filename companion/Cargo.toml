@@ -4,7 +4,7 @@
 #   app/   the Tauri window around it
 [workspace]
 resolver = "2"
-members = ["core"]
+members = ["core", "app"]
 
 [workspace.package]
 version = "0.1.0"
