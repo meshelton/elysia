@@ -2,11 +2,14 @@
 import type { ClipSummary, Id, Marker, SessionDetail, Timestamp, TrackView } from "@smash-clips/core";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { NotFound } from "effect/http-api/HttpApiError";
+import { NotFound, Unauthorized } from "effect/http-api/HttpApiError";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onSignInExpired } from "../src/app/signedIn.ts";
 import { FakePlayer } from "../src/features/viewer/fakePlayer.ts";
 import { SessionPage } from "../src/features/viewer/index.tsx";
 import { SessionView } from "../src/features/viewer/SessionView.tsx";
+import type { ViewerDeps } from "../src/features/viewer/Viewer.tsx";
 import { paths } from "../src/routes.ts";
 
 // The API client is replaced whole: `run` hands the page this fake instead of
@@ -79,22 +82,21 @@ const player = (trackId: string): FakePlayer => {
   return found;
 };
 
-const open = async (detail: SessionDetail = session()) => {
+/** The page's dependencies in tests: fake videos, and a short wait between questions about a clip. */
+const testDeps = (more: Partial<ViewerDeps> = {}): ViewerDeps => ({
+  createPlayer: (video) => {
+    const fake = new FakePlayer(3600);
+    players.set(video.dataset.trackId ?? "", fake);
+    return fake;
+  },
+  pollMs: 5,
+  ...more,
+});
+
+const open = async (detail: SessionDetail = session(), more: Partial<ViewerDeps> = {}) => {
   api.sessions.get.mockResolvedValue(detail);
   const user = userEvent.setup();
-  render(
-    <SessionView
-      sessionId={detail.id}
-      deps={{
-        createPlayer: (video) => {
-          const fake = new FakePlayer(3600);
-          players.set(video.dataset.trackId ?? "", fake);
-          return fake;
-        },
-        pollMs: 5,
-      }}
-    />,
-  );
+  render(<SessionView sessionId={detail.id} deps={testDeps(more)} />);
   await screen.findByRole("heading", { name: detail.title });
   // The page attaches a player to each video just after the videos appear.
   // Wait for that, or a test on a busy machine can ask for a player too early.
@@ -336,13 +338,13 @@ describe("the clipper", () => {
       left: 0, top: 0, right: 1000, bottom: 500, width: 1000, height: 500, x: 0, y: 0, toJSON: () => ({}),
     });
     const camA = document.querySelector<HTMLElement>(`[data-cam="${CAM_A}"]`)!;
-    fireEvent.pointerDown(camA, { clientX: 40, clientY: 40, pointerId: 1 });
-    fireEvent.pointerMove(camA, { clientX: 140, clientY: 90, pointerId: 1 });
+    fireEvent.pointerDown(camA, { clientX: 40, clientY: 40, pointerId: 1, buttons: 1 });
+    fireEvent.pointerMove(camA, { clientX: 140, clientY: 90, pointerId: 1, buttons: 1 });
     fireEvent.pointerUp(camA, { clientX: 140, clientY: 90, pointerId: 1 });
     // Make it wider by its corner: 50 px of a 1000 px frame.
     const corner = camA.querySelector<HTMLElement>("[data-resize]")!;
-    fireEvent.pointerDown(corner, { clientX: 300, clientY: 300, pointerId: 1 });
-    fireEvent.pointerMove(camA, { clientX: 350, clientY: 300, pointerId: 1 });
+    fireEvent.pointerDown(corner, { clientX: 300, clientY: 300, pointerId: 1, buttons: 1 });
+    fireEvent.pointerMove(camA, { clientX: 350, clientY: 300, pointerId: 1, buttons: 1 });
     fireEvent.pointerUp(camA, { clientX: 350, clientY: 300, pointerId: 1 });
 
     // Leave Ben's camera and the mic out.
@@ -564,11 +566,509 @@ describe("the session's clips", () => {
 
   it("leaves the toggle as it was and says so when the change fails", async () => {
     const user = await open(session({ clips: [clip(OLD)] }));
-    api.clips.setVisibility.mockRejectedValue({ _tag: "NotFound" });
+    api.clips.setVisibility.mockRejectedValue({ _tag: "BadRequest" });
     const box = screen.getByRole("checkbox", { name: /^Link works without signing in/ }) as HTMLInputElement;
     await user.click(box);
-    expect((await screen.findByRole("alert")).textContent).toMatch(/no longer exists/);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/refused/);
     expect(box.checked).toBe(false);
+  });
+});
+
+const setRangeWith = async (user: ReturnType<typeof userEvent.setup>, from: number, to: number) => {
+  await seekTo(from);
+  await user.click(screen.getByRole("button", { name: "Set In" }));
+  await seekTo(to);
+  await user.click(screen.getByRole("button", { name: "Set Out" }));
+};
+
+const frameOf1000By500 = () =>
+  vi.spyOn(screen.getByTestId("frame"), "getBoundingClientRect").mockReturnValue({
+    left: 0, top: 0, right: 1000, bottom: 500, width: 1000, height: 500, x: 0, y: 0, toJSON: () => ({}),
+  });
+
+describe("videos whose links expired", () => {
+  const withFreshLinks = (): SessionDetail => {
+    const old = session();
+    return {
+      ...old,
+      tracks: old.tracks.map((t) => (t.previewUrl === undefined ? t : { ...t, previewUrl: `${t.previewUrl}?fresh` })),
+    };
+  };
+  /** What the browser does when a video's link stops working: the element reports an error. */
+  const fail = (...trackIds: string[]) =>
+    act(async () => {
+      for (const trackId of trackIds) {
+        player(trackId).emit("error");
+        fireEvent.error(document.querySelector(`video[data-track-id="${trackId}"]`)!);
+      }
+    });
+
+  it("fetches the session again and carries on at the same time, with In, Out, the title and the layout kept", async () => {
+    const user = await open();
+    await setRangeWith(user, 100, 110);
+    await user.type(screen.getByRole("textbox", { name: "Clip title" }), "Keep me");
+    const camA = () => document.querySelector<HTMLElement>(`[data-cam="${CAM_A}"]`)!;
+    camA().focus();
+    await user.keyboard("{ArrowRight}{ArrowRight}");
+    const left = camA().style.left;
+    await seekTo(120);
+    await user.click(screen.getByRole("button", { name: "▶ Play" }));
+    await act(() => player(GAME).advance(3));
+
+    const old = player(GAME);
+    api.sessions.get.mockResolvedValue(withFreshLinks());
+    // Every link expires together; one fetch serves them all.
+    await fail(GAME, CAM_A);
+    await waitFor(() => expect(player(GAME)).not.toBe(old));
+    expect(api.sessions.get).toHaveBeenCalledTimes(2);
+    expect(screen.getByLabelText("Game video: Switch").getAttribute("src")).toBe(`https://media.test/${GAME}.mp4?fresh`);
+
+    // Same place, still playing, cameras with it.
+    expect(player(GAME).currentTime).toBe(123);
+    expect(player(GAME).isPaused).toBe(false);
+    await waitFor(() => expect(player(CAM_A).currentTime).toBe(122.5));
+    // Nothing the user set was lost.
+    expect(screen.getByRole("button", { name: /^In point/ }).textContent).toBe("1:40.00");
+    expect(screen.getByRole("button", { name: /^Out point/ }).textContent).toBe("1:50.00");
+    expect((screen.getByRole("textbox", { name: "Clip title" }) as HTMLInputElement).value).toBe("Keep me");
+    expect(camA().style.left).toBe(left);
+    expect(screen.queryByText(/could not be loaded/)).toBeNull();
+  });
+
+  it("says so, with a way to retry, when the fresh links fail too", async () => {
+    const user = await open();
+    await seekTo(50);
+    await fail(GAME);
+    await waitFor(() => expect(api.sessions.get).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(player(GAME).currentTime).toBe(50));
+
+    // Straight after fresh links: this is not an expiry, and fetching again would loop.
+    await fail(GAME);
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/The video could not be loaded/);
+    expect(api.sessions.get).toHaveBeenCalledTimes(2);
+
+    await user.click(within(alert).getByRole("button", { name: /^Try again/ }));
+    await waitFor(() => expect(api.sessions.get).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(screen.queryByText(/could not be loaded/)).toBeNull());
+    expect(player(GAME).currentTime).toBe(50);
+  });
+
+  it("says so when the session cannot be fetched again", async () => {
+    await open();
+    api.sessions.get.mockRejectedValue(new Error("Failed to fetch"));
+    await fail(GAME);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/Could not get fresh video links. Failed to fetch/);
+    // The page is still there.
+    expect(screen.getByRole("button", { name: "Make clip" })).toBeTruthy();
+  });
+});
+
+describe("a clip's links", () => {
+  const OLD = id(60);
+  const HOUR_AGO = 46 * 60 * 1000;
+  let now: ReturnType<typeof vi.spyOn> | undefined;
+  /** Let time pass without waiting for it. */
+  const later = (ms: number) => {
+    const then = Date.now() + ms;
+    now = vi.spyOn(Date, "now").mockReturnValue(then);
+  };
+  afterEach(() => now?.mockRestore());
+
+  it("plays straight away while the link is new", async () => {
+    const user = await open(session({ clips: [clip(OLD)] }));
+    await user.click(screen.getByRole("button", { name: /^Play/ }));
+    expect(screen.getByLabelText("Clip: Nice combo").getAttribute("src")).toBe(`https://media.test/clips/${OLD}.mp4`);
+    expect(api.clips.get).not.toHaveBeenCalled();
+  });
+
+  it("gets a fresh link before playing a clip whose link is old", async () => {
+    const user = await open(session({ clips: [clip(OLD)] }));
+    later(HOUR_AGO);
+    api.clips.get.mockResolvedValue(clip(OLD, { url: "https://media.test/clips/fresh.mp4" }));
+    await user.click(screen.getByRole("button", { name: /^Play/ }));
+    expect((await screen.findByLabelText("Clip: Nice combo")).getAttribute("src")).toBe("https://media.test/clips/fresh.mp4");
+    expect(api.clips.get).toHaveBeenCalledExactlyOnceWith({ params: { clipId: OLD } });
+  });
+
+  it("gets a fresh link before downloading through an old one", async () => {
+    const user = await open(session({ clips: [clip(OLD, { downloadUrl: "https://media.test/dl/old" })] }));
+    // What the browser would have followed: clicks that nobody cancelled, and where they led.
+    const followed: string[] = [];
+    const record = (event: MouseEvent) => {
+      const link = (event.target as Element).closest("a");
+      if (link?.hasAttribute("download") && !event.defaultPrevented) followed.push(link.href);
+      event.preventDefault();
+    };
+    document.addEventListener("click", record);
+    try {
+      const link = screen.getByRole("link", { name: /^Download/ });
+      await user.click(link);
+      expect(followed).toEqual(["https://media.test/dl/old"]);
+      expect(api.clips.get).not.toHaveBeenCalled();
+
+      later(HOUR_AGO);
+      api.clips.get.mockResolvedValue(clip(OLD, { downloadUrl: "https://media.test/dl/fresh" }));
+      await user.click(link);
+      await waitFor(() => expect(followed).toEqual(["https://media.test/dl/old", "https://media.test/dl/fresh"]));
+      expect(api.clips.get).toHaveBeenCalledTimes(1);
+    } finally {
+      document.removeEventListener("click", record);
+    }
+  });
+
+  it("gets a fresh link once when the clip's video fails, and says so if that fails as well", async () => {
+    const user = await open(session({ clips: [clip(OLD)] }));
+    await user.click(screen.getByRole("button", { name: /^Play/ }));
+    api.clips.get.mockResolvedValue(clip(OLD, { url: "https://media.test/clips/fresh.mp4" }));
+    fireEvent.error(screen.getByLabelText("Clip: Nice combo"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Clip: Nice combo").getAttribute("src")).toBe("https://media.test/clips/fresh.mp4"),
+    );
+
+    fireEvent.error(screen.getByLabelText("Clip: Nice combo"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/could not be played/);
+    expect(api.clips.get).toHaveBeenCalledTimes(1);
+    await user.click(within(alert).getByRole("button", { name: /^Try again/ }));
+    expect(await screen.findByLabelText("Clip: Nice combo")).toBeTruthy();
+    expect(api.clips.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("takes a clip out of the list when asking for a fresh link shows it was deleted", async () => {
+    const user = await open(session({ clips: [clip(OLD)] }));
+    later(HOUR_AGO);
+    api.clips.get.mockRejectedValue(new NotFound());
+    await user.click(screen.getByRole("button", { name: /^Play/ }));
+    await waitFor(() => expect(screen.queryByRole("listitem", { name: "Nice combo" })).toBeNull());
+    expect(screen.getByText(/"Nice combo" was deleted/)).toBeTruthy();
+  });
+});
+
+describe("dragging cameras", () => {
+  const boxes = () => [...screen.getByTestId("frame").querySelectorAll<HTMLElement>("[data-cam]")];
+
+  it("brings a grabbed camera to the front without moving its element, and clips in that order", async () => {
+    const user = await open();
+    frameOf1000By500();
+    const [camA, camB] = boxes();
+    expect([camA!.dataset.cam, camB!.dataset.cam]).toEqual([CAM_A, CAM_B]);
+    // Ben's camera starts on top.
+    expect(Number(camB!.style.zIndex)).toBeGreaterThan(Number(camA!.style.zIndex));
+
+    fireEvent.pointerDown(camA!, { clientX: 40, clientY: 40, pointerId: 1, buttons: 1 });
+    // The very same elements in the very same order: a moved element loses the pointer.
+    expect(boxes()).toEqual([camA, camB]);
+    expect(Number(camA!.style.zIndex)).toBeGreaterThan(Number(camB!.style.zIndex));
+    fireEvent.pointerMove(camA!, { clientX: 140, clientY: 90, pointerId: 1, buttons: 1 });
+    fireEvent.pointerUp(camA!, { clientX: 140, clientY: 90, pointerId: 1 });
+    expect(Number.parseFloat(camA!.style.left)).toBeCloseTo(12, 8);
+
+    await setRangeWith(user, 5, 10);
+    api.clips.create.mockResolvedValue(clip(id(50)));
+    await user.click(screen.getByRole("button", { name: "Make clip" }));
+    // Drawing order: the last is on top, as on screen.
+    const { cams } = api.clips.create.mock.calls[0]![0].payload.layout;
+    expect(cams.map((cam: { trackId: string }) => cam.trackId)).toEqual([CAM_B, CAM_A]);
+  });
+
+  it("lets go when the pointer moves with no button held", async () => {
+    await open();
+    frameOf1000By500();
+    const camA = boxes()[0]!;
+    fireEvent.pointerDown(camA, { clientX: 40, clientY: 40, pointerId: 1, buttons: 1 });
+    fireEvent.pointerMove(camA, { clientX: 140, clientY: 90, pointerId: 1, buttons: 1 });
+    const left = camA.style.left;
+    expect(camA.classList.contains("dragging")).toBe(true);
+    // The button was released somewhere the page did not see.
+    fireEvent.pointerMove(camA, { clientX: 400, clientY: 300, pointerId: 1, buttons: 0 });
+    expect(camA.style.left).toBe(left);
+    expect(camA.classList.contains("dragging")).toBe(false);
+    fireEvent.pointerMove(camA, { clientX: 500, clientY: 300, pointerId: 1, buttons: 1 });
+    expect(camA.style.left).toBe(left);
+  });
+});
+
+describe("following a rendering clip", () => {
+  const PENDING = id(70);
+  const OTHER = id(71);
+  const pending = clip(PENDING, { title: "Slow one", status: "rendering", url: undefined });
+
+  it("takes a clip that was deleted meanwhile out of the list and says so", async () => {
+    api.clips.get.mockRejectedValue(new NotFound());
+    await open(session({ clips: [pending] }));
+    await waitFor(() => expect(screen.queryByRole("listitem", { name: "Slow one" })).toBeNull());
+    expect(screen.getByText('"Slow one" was deleted, so it is no longer in the list.')).toBeTruthy();
+    // Not treated as a blip to ride out.
+    expect(api.clips.get).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops asking after the time limit, says it is taking long, and checks again when asked", async () => {
+    api.clips.get.mockResolvedValue(pending);
+    const user = await open(session({ clips: [pending] }), { pollLimitMs: 30 });
+    const row = screen.getByRole("listitem", { name: "Slow one" });
+    expect(await within(row).findByText(/taking unusually long/)).toBeTruthy();
+    const asked = api.clips.get.mock.calls.length;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(api.clips.get).toHaveBeenCalledTimes(asked);
+
+    api.clips.get.mockResolvedValue({ ...pending, status: "ready", url: "https://media.test/clips/slow.mp4" });
+    await user.click(within(row).getByRole("button", { name: /^Check again/ }));
+    expect(await within(row).findByText("Ready")).toBeTruthy();
+    expect(within(row).queryByText(/taking unusually long/)).toBeNull();
+  });
+
+  it("does not let a late answer undo a change made after the question was sent", async () => {
+    let answer: (clip: ClipSummary) => void = () => {};
+    api.clips.get
+      .mockReturnValueOnce(new Promise<ClipSummary>((resolve) => (answer = resolve)))
+      .mockResolvedValue({ ...pending, status: "ready", public: true, url: "https://media.test/clips/slow.mp4" });
+    const user = await open(session({ clips: [pending] }));
+    const row = screen.getByRole("listitem", { name: "Slow one" });
+    const box = within(row).getByRole("checkbox", { name: /^Link works without signing in/ }) as HTMLInputElement;
+    await waitFor(() => expect(api.clips.get).toHaveBeenCalledTimes(1));
+
+    api.clips.setVisibility.mockResolvedValue({ ...pending, public: true });
+    await user.click(box);
+    await waitFor(() => expect(box.checked).toBe(true));
+
+    // The answer to the question asked before the change: it still says "not public".
+    await act(async () => answer({ ...pending, status: "ready", public: false, url: "https://media.test/clips/slow.mp4" }));
+    expect(await within(row).findByText("Ready")).toBeTruthy();
+    expect(box.checked).toBe(true);
+    expect(api.clips.get).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks once per clip under StrictMode's double mount, also after the list changes", async () => {
+    // Never answered: every poll that is running asks exactly once and then waits.
+    api.clips.get.mockReturnValue(new Promise<ClipSummary>(() => {}));
+    const detail = session({ clips: [pending, clip(OTHER, { title: "Other", createdAt: at("2026-11-27T10:00:00Z") })] });
+    api.sessions.get.mockResolvedValue(detail);
+    const user = userEvent.setup();
+    render(
+      <StrictMode>
+        <SessionView sessionId={detail.id} deps={testDeps()} />
+      </StrictMode>,
+    );
+    await screen.findByRole("listitem", { name: "Slow one" });
+    await waitFor(() => expect(api.clips.get).toHaveBeenCalledTimes(1));
+
+    // Any change to the list makes the page look again at which clips need following.
+    api.clips.setVisibility.mockResolvedValue(clip(OTHER, { title: "Other", public: true }));
+    const other = screen.getByRole("listitem", { name: "Other" });
+    await user.click(within(other).getByRole("checkbox", { name: /^Link works without signing in/ }));
+    await waitFor(() => expect(within(other).getByRole<HTMLInputElement>("checkbox").checked).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(api.clips.get).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("an ended sign-in", () => {
+  let expired: ReturnType<typeof vi.fn<() => void>>;
+  let stop: () => void;
+  beforeEach(() => {
+    expired = vi.fn<() => void>();
+    stop = onSignInExpired(expired);
+  });
+  afterEach(() => stop());
+
+  it("is reported to the shell when the session cannot be loaded for it", async () => {
+    api.sessions.get.mockRejectedValue(new Unauthorized());
+    render(<SessionPage sessionId={SESSION} />);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/signed out/);
+    expect(expired).toHaveBeenCalled();
+  });
+
+  it("is reported from the page's own actions and from its polls", async () => {
+    const pending = clip(id(72), { status: "rendering", url: undefined });
+    api.clips.get.mockRejectedValue(new Unauthorized());
+    const user = await open(session({ clips: [pending, clip(id(73), { title: "Ready one" })] }));
+    // The poll: reported, and not asked again and again.
+    await waitFor(() => expect(expired).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(api.clips.get).toHaveBeenCalledTimes(1);
+
+    api.sessions.addMarker.mockRejectedValue(new Unauthorized());
+    await user.click(screen.getByRole("button", { name: "Add marker here" }));
+    await waitFor(() => expect(expired).toHaveBeenCalledTimes(2));
+
+    api.clips.setVisibility.mockRejectedValue(new Unauthorized());
+    const ready = screen.getByRole("listitem", { name: "Ready one" });
+    await user.click(within(ready).getByRole("checkbox", { name: /^Link works without signing in/ }));
+    await waitFor(() => expect(expired).toHaveBeenCalledTimes(3));
+
+    await setRangeWith(user, 5, 10);
+    api.clips.create.mockRejectedValue(new Unauthorized());
+    await user.click(screen.getByRole("button", { name: "Make clip" }));
+    await waitFor(() => expect(expired).toHaveBeenCalledTimes(4));
+  });
+
+  it("is not reported for other failures", async () => {
+    api.sessions.get.mockRejectedValue(new NotFound());
+    render(<SessionPage sessionId={SESSION} />);
+    await screen.findByRole("heading", { name: "Session not found" });
+    expect(expired).not.toHaveBeenCalled();
+  });
+});
+
+describe("a session with no game video to show", () => {
+  const GAME_SOUND = id(12);
+  const camerasOnly = () =>
+    session({
+      tracks: [
+        // The game feed's sound, recorded as a track of its own: no picture.
+        track(GAME_SOUND, "game", "Switch", { hasAudio: true, previewUrl: undefined, width: undefined, height: undefined }),
+        track(CAM_A, "camera", "Ana"),
+        track(CAM_B, "camera", "Ben", { offset: 600 }),
+        track(MIC, "mic", "Ana mic", { hasAudio: true }),
+      ],
+    });
+
+  it("shows the cameras on a plain stage, plays them, and cuts cameras-only clips", async () => {
+    const user = await open(camerasOnly());
+    expect(screen.queryByLabelText(/^Game video/)).toBeNull();
+    expect(document.querySelectorAll("[data-cam]")).toHaveLength(2);
+    expect(screen.getByText(/no game video to show/)).toBeTruthy();
+    // Nothing to pick or untick where there is no game picture.
+    expect(screen.queryByRole("combobox", { name: /Game view/ })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: "Game video" })).toBeNull();
+    // The game's sound is still on offer for the mix.
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Switch audio" }).checked).toBe(true);
+
+    // The timeline works without a game video to lead it.
+    await user.click(screen.getByRole("button", { name: "Forward 5 seconds" }));
+    expect(screen.getByTestId("now").textContent).toBe("0:05.00 / 1:00:00");
+    expect(player(CAM_A).currentTime).toBe(5);
+    // Ben joined ten minutes in: a large offset, so no picture yet.
+    expect(player(CAM_B).visible).toBe(false);
+    await user.click(screen.getByRole("button", { name: "▶ Play" }));
+    expect(player(CAM_A).isPaused).toBe(false);
+    expect(screen.getByRole("button", { name: "❚❚ Pause" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "❚❚ Pause" }));
+    expect(player(CAM_A).isPaused).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: "Set In" }));
+    await user.click(screen.getByRole("button", { name: "Forward 5 seconds" }));
+    await user.click(screen.getByRole("button", { name: "Set Out" }));
+    api.clips.create.mockResolvedValue(clip(id(50)));
+    await user.click(screen.getByRole("button", { name: "Make clip" }));
+    const { layout } = api.clips.create.mock.calls[0]![0].payload;
+    expect("gameTrackId" in layout).toBe(false);
+    expect(layout.cams.map((cam: { trackId: string }) => cam.trackId)).toEqual([CAM_A, CAM_B]);
+    expect(layout.audioTrackIds).toEqual([GAME_SOUND, MIC]);
+    expect(screen.getByRole("heading", { name: "Clips from this session" })).toBeTruthy();
+  });
+
+  it("does not offer a game feed's sound-only track as a game view", async () => {
+    await open(
+      session({
+        tracks: [
+          track(GAME, "game", "Switch", { fps: 60 }),
+          track(GAME_SOUND, "game", "Switch sound", { hasAudio: true, previewUrl: undefined, width: undefined, height: undefined }),
+          track(CAM_A, "camera", "Ana"),
+        ],
+      }),
+    );
+    // One game picture, so no picker; the sound is among the audio choices.
+    expect(screen.queryByRole("combobox", { name: /Game view/ })).toBeNull();
+    expect(document.querySelectorAll("video")).toHaveLength(2);
+    expect(screen.getByRole("checkbox", { name: "Switch sound audio" })).toBeTruthy();
+  });
+
+  it("shows a camera that joined late only from its own start, far into the session", async () => {
+    await open(session({ tracks: [track(GAME, "game", "Switch"), track(CAM_A, "camera", "Ana", { offset: 1200 })] }));
+    expect(player(CAM_A).visible).toBe(false);
+    await seekTo(1199);
+    expect(player(CAM_A).visible).toBe(false);
+    await seekTo(1230);
+    expect(player(CAM_A).visible).toBe(true);
+    expect(player(CAM_A).currentTime).toBe(30);
+  });
+});
+
+describe("the timeline", () => {
+  const timeline = () => {
+    const bar = screen.getByTestId("timeline");
+    vi.spyOn(bar, "getBoundingClientRect").mockReturnValue({
+      left: 0, top: 0, right: 1000, bottom: 10, width: 1000, height: 10, x: 0, y: 0, toJSON: () => ({}),
+    });
+    return bar;
+  };
+
+  it("keeps playing after a plain click, and holds still while the pointer is down", async () => {
+    const user = await open();
+    await seekTo(10);
+    await user.click(screen.getByRole("button", { name: "▶ Play" }));
+    const bar = timeline();
+    fireEvent.pointerDown(bar, { clientX: 500, clientY: 5, pointerId: 1, buttons: 1 });
+    expect(player(GAME).currentTime).toBe(1800);
+    expect(player(GAME).isPaused).toBe(true);
+    fireEvent.pointerUp(bar, { clientX: 500, clientY: 5, pointerId: 1 });
+    expect(player(GAME).isPaused).toBe(false);
+  });
+
+  it("stays paused after a click when it was paused", async () => {
+    await open();
+    const bar = timeline();
+    fireEvent.pointerDown(bar, { clientX: 250, clientY: 5, pointerId: 1, buttons: 1 });
+    fireEvent.pointerUp(bar, { clientX: 250, clientY: 5, pointerId: 1 });
+    expect(player(GAME).currentTime).toBe(900);
+    expect(player(GAME).isPaused).toBe(true);
+  });
+
+  it("does not stop a later play at an old Out point", async () => {
+    const user = await open();
+    await setRangeWith(user, 10, 12);
+    await user.click(screen.getByRole("button", { name: "▶ Play In→Out" }));
+    expect(player(GAME).isPaused).toBe(false);
+    // Stopped by hand before Out, then played on from somewhere else.
+    await user.click(screen.getByRole("button", { name: "Back 1 second" }));
+    await user.click(screen.getByRole("button", { name: "▶ Play" }));
+    await act(() => player(GAME).advance(30));
+    expect(player(GAME).isPaused).toBe(false);
+  });
+});
+
+describe("matches", () => {
+  const MATCH_1 = id(80);
+  const MATCH_2 = id(81);
+  const withMatches = () =>
+    session({
+      matches: [
+        { id: MATCH_1, sessionId: SESSION, startedAt: 600, endedAt: 900, mode: "Stock" },
+        { id: MATCH_2, sessionId: SESSION, startedAt: 2700 },
+      ],
+    });
+
+  it("lists each match with its start, length and mode, and jumps to its start", async () => {
+    const user = await open(withMatches());
+    const list = within(screen.getByRole("list", { name: "Matches" }));
+    expect(list.getAllByRole("button").map((button) => button.textContent)).toEqual([
+      "Match 1 · Stock · 10:00 · 5:00",
+      "Match 2 · 45:00 · in progress",
+    ]);
+    await user.click(list.getByRole("button", { name: /^Match 2/ }));
+    expect(player(GAME).currentTime).toBe(2700);
+    await user.click(list.getByRole("button", { name: /^Match 1/ }));
+    expect(player(GAME).currentTime).toBe(600);
+  });
+
+  it("marks them on the timeline as spans; one still in progress runs to the end", async () => {
+    await open(withMatches());
+    const spans = screen.getAllByTestId("timeline-match").map((span) => ({
+      left: Number.parseFloat(span.style.left),
+      width: Number.parseFloat(span.style.width),
+    }));
+    expect(spans[0]!.left).toBeCloseTo((600 / 3600) * 100, 3);
+    expect(spans[0]!.width).toBeCloseTo((300 / 3600) * 100, 3);
+    expect(spans[1]!.left).toBeCloseTo(75, 3);
+    expect(spans[1]!.width).toBeCloseTo(25, 3);
+  });
+
+  it("shows no matches section for a session without any", async () => {
+    await open();
+    expect(screen.queryByRole("heading", { name: "Matches" })).toBeNull();
+    expect(screen.queryAllByTestId("timeline-match")).toHaveLength(0);
   });
 });
 

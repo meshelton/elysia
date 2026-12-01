@@ -1,6 +1,6 @@
 import type { AdminOverview } from "@smash-clips/core";
 import { type ReactNode, useCallback, useEffect, useId, useRef, useState } from "react";
-import { run } from "../../api.ts";
+import { runSignedIn } from "../../app/signedIn.ts";
 import { paths } from "../../routes.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import { checkTitle, errorReason, formatBytes, formatDate, plural, TITLE_MAX } from "./format.ts";
@@ -25,11 +25,12 @@ export function StorageSection() {
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState<PendingDelete>();
   const [deleting, setDeleting] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      setOverview(await run((api) => api.admin.overview()));
+      setOverview(await runSignedIn((api) => api.admin.overview()));
       setError(undefined);
     } catch (cause) {
       setError(`Could not load what is stored. ${errorReason(cause)}`);
@@ -44,14 +45,14 @@ export function StorageSection() {
 
   // Rejections reach the row's editor, which shows them next to the input.
   const renameSession = async (session: OverviewSession, title: string) => {
-    const renamed = await run((api) =>
+    const renamed = await runSignedIn((api) =>
       api.admin.renameSession({ params: { sessionId: session.id }, payload: { title } }),
     );
     setOverview((current) => current && renameSessionIn(current, session.id, renamed.title));
   };
 
   const renameClip = async (clip: OverviewClip, title: string) => {
-    const renamed = await run((api) => api.admin.renameClip({ params: { clipId: clip.id }, payload: { title } }));
+    const renamed = await runSignedIn((api) => api.admin.renameClip({ params: { clipId: clip.id }, payload: { title } }));
     setOverview((current) => current && renameClipIn(current, clip.id, renamed.title));
   };
 
@@ -61,11 +62,11 @@ export function StorageSection() {
     try {
       if (pending.kind === "session") {
         const { id } = pending.session;
-        await run((api) => api.admin.deleteSession({ params: { sessionId: id } }));
+        await runSignedIn((api) => api.admin.deleteSession({ params: { sessionId: id } }));
         setOverview((current) => current && removeSessionFrom(current, id));
       } else {
         const { id } = pending.clip;
-        await run((api) => api.admin.deleteClip({ params: { clipId: id } }));
+        await runSignedIn((api) => api.admin.deleteClip({ params: { clipId: id } }));
         setOverview((current) => current && removeClipFrom(current, id));
       }
       setError(undefined);
@@ -84,7 +85,10 @@ export function StorageSection() {
   return (
     <section className="admin-section" aria-labelledby="admin-storage">
       <div className="admin-heading">
-        <h2 id="admin-storage">Storage</h2>
+        {/* Focusable from code only: where focus lands after a delete removed the row it came from. */}
+        <h2 id="admin-storage" ref={heading} tabIndex={-1}>
+          Storage
+        </h2>
         <button type="button" onClick={() => void load()} disabled={loading}>
           Refresh
         </button>
@@ -129,6 +133,7 @@ export function StorageSection() {
           confirmLabel="Delete session"
           typeToConfirm="DELETE"
           busy={deleting}
+          fallbackFocus={() => heading.current}
           onConfirm={() => void confirmDelete()}
           onCancel={() => setPending(undefined)}
         >
@@ -140,6 +145,7 @@ export function StorageSection() {
           title={`Delete the clip "${pending.clip.title}"?`}
           confirmLabel="Delete clip"
           busy={deleting}
+          fallbackFocus={() => heading.current}
           onConfirm={() => void confirmDelete()}
           onCancel={() => setPending(undefined)}
         >

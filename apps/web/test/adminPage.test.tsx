@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { BadRequest, Forbidden, NotFound } from "effect/http-api/HttpApiError";
+import { BadRequest, Forbidden, NotFound, Unauthorized } from "effect/http-api/HttpApiError";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { onSignInExpired } from "../src/app/signedIn.ts";
 import { AdminPage } from "../src/features/admin/index.tsx";
 import { invites, kim, overview, sam, sessionA, sessionB } from "../src/features/admin/testing/fixtures.ts";
 
@@ -361,5 +362,104 @@ describe("invites", () => {
 
     expect((await region("Invites").findByRole("alert")).textContent).toMatch(/Could not revoke/);
     expect(region("Invites").getAllByRole("row")).toHaveLength(2);
+  });
+});
+
+describe("the confirm dialog's focus", () => {
+  it("moves focus to the section's heading after a delete removed the row it came from", async () => {
+    api.admin.deleteClip.mockResolvedValue(undefined);
+    const { user } = await openPage();
+    // After the delete the server's overview no longer has the clip.
+    api.admin.overview.mockResolvedValue({
+      ...overview,
+      sessions: [{ ...sessionA, clips: sessionA.clips.slice(1) }, sessionB],
+    });
+    await showClips(user);
+
+    await user.click(screen.getByRole("button", { name: "Delete clip Triple kill" }));
+    await user.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete clip" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.queryByRole("link", { name: "Triple kill" })).toBeNull();
+
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Storage" }));
+  });
+
+  it("goes back to the button that opened it when the delete is cancelled", async () => {
+    const { user } = await openPage();
+    await showClips(user);
+    const opener = screen.getByRole("button", { name: "Delete clip Triple kill" });
+    await user.click(opener);
+    await user.keyboard("{Escape}");
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("keeps Tab inside while the delete is under way and its buttons are disabled", async () => {
+    api.admin.deleteClip.mockImplementation(never);
+    const { user } = await openPage();
+    await showClips(user);
+
+    await user.click(screen.getByRole("button", { name: "Delete clip Triple kill" }));
+    const dialog = screen.getByRole("alertdialog");
+    await user.click(within(dialog).getByRole("button", { name: "Delete clip" }));
+    await waitFor(() => expect(within(dialog).getByRole<HTMLButtonElement>("button", { name: "Cancel" }).disabled).toBe(true));
+
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await user.tab();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await user.tab({ shift: true });
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+
+  it("brings Tab from the dialog itself to its fields, never out", async () => {
+    api.admin.deleteSession.mockImplementation(never);
+    const { user } = await openPage();
+    await user.click(screen.getByRole("button", { name: `Delete session ${sessionA.title}` }));
+    const dialog = screen.getByRole("alertdialog");
+    const input = within(dialog).getByRole("textbox", { name: "Type DELETE to confirm" });
+    await user.type(input, "DELETE{Enter}");
+    await waitFor(() => expect(within(dialog).getByRole<HTMLButtonElement>("button", { name: "Cancel" }).disabled).toBe(true));
+    await user.tab();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    await user.tab();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+  });
+});
+
+describe("an ended sign-in", () => {
+  it("is reported to the shell from every section and from a change", async () => {
+    const expired = vi.fn<() => void>();
+    const stop = onSignInExpired(expired);
+    try {
+      api.admin.overview.mockRejectedValue(new Unauthorized());
+      api.admin.listUsers.mockRejectedValue(new Unauthorized());
+      api.admin.listInvites.mockRejectedValue(new Unauthorized());
+      const user = userEvent.setup();
+      render(<AdminPage />);
+      expect((await region("Storage").findByRole("alert")).textContent).toMatch(/signed out/);
+      await region("People").findByRole("alert");
+      await region("Invites").findByRole("alert");
+      // Storage, people and invites each asked and each was refused.
+      expect(expired.mock.calls.length).toBeGreaterThanOrEqual(3);
+
+      expired.mockClear();
+      api.admin.createInvite.mockRejectedValue(new Unauthorized());
+      await user.click(region("Invites").getByRole("button", { name: "Make invite" }));
+      await waitFor(() => expect(expired).toHaveBeenCalledTimes(1));
+    } finally {
+      stop();
+    }
+  });
+
+  it("is not reported for a refusal that is not about the sign-in", async () => {
+    const expired = vi.fn<() => void>();
+    const stop = onSignInExpired(expired);
+    try {
+      api.admin.overview.mockRejectedValue(new Forbidden({}));
+      render(<AdminPage />);
+      await region("Storage").findByRole("alert");
+      expect(expired).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
   });
 });

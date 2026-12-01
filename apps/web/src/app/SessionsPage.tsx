@@ -1,11 +1,10 @@
 import type { SessionSummary } from "@smash-clips/core";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router";
-import { run } from "../api.ts";
 import { paths } from "../routes.ts";
-import { useAuth } from "./auth.tsx";
-import { describeError, isUnauthorized } from "./errors.ts";
+import { describeError } from "./errors.ts";
 import { clipCountLabel, formatDuration, formatStartedAt, statusLabel } from "./format.ts";
+import { runSignedIn } from "./signedIn.ts";
 
 type Load =
   | { readonly status: "loading" }
@@ -31,7 +30,6 @@ function SessionRow({ session }: { session: SessionSummary }) {
 
 /** Every session, newest first: the API already returns them in that order. */
 export function SessionsPage() {
-  const { refresh: refreshAuth } = useAuth();
   const [load, setLoad] = useState<Load>({ status: "loading" });
   // Bumped by "Refresh" and "Try again" to fetch the list again.
   const [attempt, setAttempt] = useState(0);
@@ -41,21 +39,19 @@ export function SessionsPage() {
     // If the page goes away (or reloads) before the answer arrives, drop the answer.
     let current = true;
     setLoad({ status: "loading" });
-    run((api) => api.sessions.list()).then(
+    // `runSignedIn` tells the shell when the sign-in has ended; its guard then sends them to sign in.
+    runSignedIn((api) => api.sessions.list()).then(
       (sessions) => {
         if (current) setLoad({ status: "ready", sessions });
       },
       (error: unknown) => {
-        if (!current) return;
-        setLoad({ status: "error", message: describeError(error) });
-        // The session ended while the page was open: re-check, and the guard sends them to sign in.
-        if (isUnauthorized(error)) void refreshAuth();
+        if (current) setLoad({ status: "error", message: describeError(error) });
       },
     );
     return () => {
       current = false;
     };
-  }, [attempt, refreshAuth]);
+  }, [attempt]);
 
   return (
     <section aria-labelledby="sessions-title">

@@ -1,6 +1,6 @@
 import { Role, type User } from "@smash-clips/core";
 import { useEffect, useId, useState } from "react";
-import { run } from "../../api.ts";
+import { runSignedIn } from "../../app/signedIn.ts";
 import { errorReason } from "./format.ts";
 
 /**
@@ -22,7 +22,7 @@ export function PeopleSection() {
 
   useEffect(() => {
     let current = true;
-    Promise.all([run((api) => api.admin.listUsers()), run((api) => api.account.me())]).then(
+    Promise.all([runSignedIn((api) => api.admin.listUsers()), runSignedIn((api) => api.account.me())]).then(
       ([list, self]) => {
         if (!current) return;
         setUsers(list);
@@ -39,7 +39,7 @@ export function PeopleSection() {
     setSavingId(user.id);
     setError(undefined);
     try {
-      const updated = await run((api) => api.admin.setRole({ params: { userId: user.id }, payload: { role } }));
+      const updated = await runSignedIn((api) => api.admin.setRole({ params: { userId: user.id }, payload: { role } }));
       setUsers((list) => list?.map((each) => (each.id === updated.id ? updated : each)));
     } catch (cause) {
       // The select is driven by `users`, which was not touched, so it shows the old role again.

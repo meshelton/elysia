@@ -1,15 +1,16 @@
-import type { Marker } from "@smash-clips/core";
+import type { Marker, Match } from "@smash-clips/core";
 import { type PointerEvent, useEffect, useRef, useState } from "react";
 import { dragInPoint, dragOutPoint } from "./clip.ts";
 import type { SessionClock } from "./clock.ts";
+import { matchSpan } from "./matches.ts";
 import { formatTime, percentOf } from "./time.ts";
 import { useClock } from "./useClock.ts";
 
 type DragMode = "seek" | "in" | "out" | "pair";
 
 /**
- * The bar under the video: the In to Out range, the playhead and the
- * markers. Click or drag to seek; drag the IN and OUT handles to adjust them
+ * The bar under the video: the matches as spans, the In to Out range, the
+ * playhead and the markers. Click or drag to seek; drag the IN and OUT handles to adjust them
  * (the video follows, so you see the exact frame).
  */
 export function Timeline(props: {
@@ -19,6 +20,7 @@ export function Timeline(props: {
   inPoint: number | null;
   outPoint: number | null;
   markers: ReadonlyArray<Marker>;
+  matches: ReadonlyArray<Match>;
   onRange: (range: { inPoint: number | null; outPoint: number | null }) => void;
 }) {
   const { clock, inPoint, outPoint } = props;
@@ -29,7 +31,7 @@ export function Timeline(props: {
 
   const track = useRef<HTMLDivElement>(null);
   const playhead = useRef<HTMLDivElement>(null);
-  const drag = useRef<{ mode: DragMode; startX: number } | null>(null);
+  const drag = useRef<{ mode: DragMode; startX: number; wasPlaying: boolean } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [hover, setHover] = useState<{ left: number; time: number } | null>(null);
 
@@ -74,7 +76,9 @@ export function Timeline(props: {
       // which one is being dragged (left is In, right is Out).
       if (apart < 16) mode = "pair";
     }
-    drag.current = { mode, startX: event.clientX };
+    // Paused while the pointer is down, so the video shows the exact frame
+    // under it; playing carries on from there when the pointer is let go.
+    drag.current = { mode, startX: event.clientX, wasPlaying: !clock.paused() };
     clock.pause();
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
@@ -99,8 +103,10 @@ export function Timeline(props: {
   };
 
   const end = () => {
+    const d = drag.current;
     drag.current = null;
     setDragging(false);
+    if (d?.wasPlaying) clock.play();
   };
 
   return (
@@ -135,6 +141,18 @@ export function Timeline(props: {
             }}
           />
         )}
+        {props.matches.map((match, index) => {
+          const span = matchSpan(match, total);
+          return (
+            <div
+              key={match.id}
+              className="viewer-tl-match"
+              data-testid="timeline-match"
+              title={`Match ${index + 1}${match.mode ? ` (${match.mode})` : ""}`}
+              style={{ left: `${span.left}%`, width: `${span.width}%` }}
+            />
+          );
+        })}
         {props.markers.map((marker) => (
           <div
             key={marker.markerId}

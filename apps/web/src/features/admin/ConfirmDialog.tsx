@@ -6,7 +6,8 @@ import { type ReactNode, useEffect, useId, useRef, useState } from "react";
  * Built by hand instead of `window.confirm` so it can name what will be lost,
  * style the destructive button, and ask for a typed word. While open it holds
  * keyboard focus: it starts on the safe choice, Escape cancels, Tab stays
- * inside, and focus goes back to the button that opened it on close.
+ * inside, and focus goes back to the button that opened it on close (or to
+ * `fallbackFocus` when that button went away with the thing deleted).
  */
 export function ConfirmDialog(props: {
   title: string;
@@ -16,10 +17,15 @@ export function ConfirmDialog(props: {
   /** When set, the confirm button stays off until this word is typed (any case). */
   typeToConfirm?: string;
   busy: boolean;
+  /** Where focus goes on close when the button that opened the dialog is gone. */
+  fallbackFocus?: () => HTMLElement | null;
   onConfirm: () => void;
   onCancel: () => void;
 }) {
   const { title, children, confirmLabel, typeToConfirm, busy, onConfirm, onCancel } = props;
+  // Read on close, which may be many renders after the one that passed it.
+  const fallbackFocus = useRef(props.fallbackFocus);
+  fallbackFocus.current = props.fallbackFocus;
   const titleId = useId();
   const bodyId = useId();
   const box = useRef<HTMLDivElement>(null);
@@ -30,10 +36,19 @@ export function ConfirmDialog(props: {
     const opener = document.activeElement;
     box.current?.querySelector<HTMLElement>("[data-initial-focus]")?.focus();
     return () => {
-      // The opener is gone when its row was deleted; then there is nothing to return to.
       if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+      // The opener is gone when its row was deleted. Left alone, focus would
+      // fall to the page body and the next Tab would start from the top.
+      else fallbackFocus.current?.()?.focus();
     };
   }, []);
+
+  // While the delete is under way both buttons are disabled, and a disabled
+  // button cannot hold focus. The dialog itself takes it, so the keyboard
+  // stays inside (and Escape and Tab still reach `onKeyDown`).
+  useEffect(() => {
+    if (busy) box.current?.focus();
+  }, [busy]);
 
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (event.key === "Escape" && !busy) {
@@ -47,8 +62,16 @@ export function ConfirmDialog(props: {
     ];
     const first = stops[0];
     const last = stops[stops.length - 1];
-    if (!first || !last) return;
-    if (event.shiftKey && document.activeElement === first) {
+    if (!first || !last) {
+      // Nothing inside can take focus right now (everything is disabled while busy): stay put.
+      event.preventDefault();
+      return;
+    }
+    if (document.activeElement === box.current) {
+      // From the dialog itself, Tab goes to the first or last stop, never out.
+      event.preventDefault();
+      (event.shiftKey ? last : first).focus();
+    } else if (event.shiftKey && document.activeElement === first) {
       event.preventDefault();
       last.focus();
     } else if (!event.shiftKey && document.activeElement === last) {
@@ -64,6 +87,7 @@ export function ConfirmDialog(props: {
         className="admin-dialog"
         role="alertdialog"
         aria-modal="true"
+        tabIndex={-1}
         aria-labelledby={titleId}
         aria-describedby={bodyId}
         onKeyDown={onKeyDown}

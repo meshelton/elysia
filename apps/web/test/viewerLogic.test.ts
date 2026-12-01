@@ -16,6 +16,7 @@ import { SessionClock } from "../src/features/viewer/clock.ts";
 import { errorMessage, isNotFound } from "../src/features/viewer/errors.ts";
 import { FakePlayer } from "../src/features/viewer/fakePlayer.ts";
 import { keyAction } from "../src/features/viewer/keyboard.ts";
+import { matchLines, matchSpan } from "../src/features/viewer/matches.ts";
 import {
   clampPlacement,
   defaultPlacement,
@@ -29,6 +30,7 @@ import {
   resizeCam,
   toSavedLayout,
 } from "../src/features/viewer/placement.ts";
+import { FRESH_LINK_MS, onMediaError } from "../src/features/viewer/recovery.ts";
 import { decideSync, DRIFT_TOLERANCE, mediaTime, sessionTime } from "../src/features/viewer/sync.ts";
 import { formatTime, percentOf } from "../src/features/viewer/time.ts";
 
@@ -238,6 +240,191 @@ describe("SessionClock", () => {
     expect(game.isPaused).toBe(false);
   });
 
+  it("forgets the Out stop when the user seeks, pauses or steps before reaching it", () => {
+    for (const interrupt of [
+      (clock: SessionClock) => clock.seek(10.5),
+      (clock: SessionClock) => clock.pause(),
+      (clock: SessionClock) => clock.step(0.5),
+      // The video's own pause button.
+      (_: SessionClock, game: FakePlayer) => game.pause(),
+    ]) {
+      const { clock, game } = setup();
+      clock.playRange(10, 12);
+      interrupt(clock, game);
+      clock.play();
+      game.advance(5);
+      // Past the old Out point and still playing.
+      expect(game.isPaused).toBe(false);
+    }
+  });
+
+  it("never reports a time before the session's start, even for a game track that begins before it", () => {
+    const clock = new SessionClock();
+    const game = new FakePlayer(600);
+    clock.attachMain(game, -2);
+    expect(clock.time()).toBe(0);
+    // The video's own controls can go to its very start, two seconds before the session's.
+    game.seek(1);
+    expect(clock.time()).toBe(0);
+    game.seek(5);
+    expect(clock.time()).toBe(3);
+  });
+
+  /** A timer the test moves by hand. */
+  const manualTimer = () => {
+    let time = 0;
+    let tick: (() => void) | undefined;
+    return {
+      now: () => time,
+      every: (fn: () => void) => {
+        tick = fn;
+        return () => {
+          tick = undefined;
+        };
+      },
+      pass(ms: number) {
+        time += ms;
+        tick?.();
+      },
+      running: () => tick !== undefined,
+    };
+  };
+
+  it("keeps time itself for a session with no game video, and the cameras follow", () => {
+    const timer = manualTimer();
+    const clock = new SessionClock({ length: 60, now: timer.now, every: timer.every });
+    const cam = new FakePlayer(600);
+    const late = new FakePlayer(600);
+    clock.attachCamera("cam", cam, 0);
+    clock.attachCamera("late", late, 30);
+    expect(clock.duration()).toBe(60);
+    expect(clock.paused()).toBe(true);
+    expect(late.visible).toBe(false);
+
+    clock.seek(10);
+    expect(clock.time()).toBe(10);
+    expect(cam.currentTime).toBe(10);
+
+    clock.play();
+    expect(clock.paused()).toBe(false);
+    expect(cam.isPaused).toBe(false);
+    timer.pass(2000);
+    expect(clock.time()).toBe(12);
+    clock.setRate(2);
+    timer.pass(1000);
+    expect(clock.time()).toBe(14);
+    clock.setRate(1);
+
+    // A camera that joined late has a large offset: hidden until then, shown from then.
+    clock.seek(40);
+    expect(late.visible).toBe(true);
+    expect(late.currentTime).toBe(10);
+
+    clock.pause();
+    expect(cam.isPaused).toBe(true);
+    expect(timer.running()).toBe(false);
+    timer.pass(5000);
+    expect(clock.time()).toBe(40);
+
+    // It stops at the session's end.
+    clock.play();
+    timer.pass(30_000);
+    expect(clock.time()).toBe(60);
+    expect(clock.paused()).toBe(true);
+    expect(timer.running()).toBe(false);
+  });
+
+  it("plays In to Out on its own timer too, and forgets the stop on a pause", () => {
+    const timer = manualTimer();
+    const clock = new SessionClock({ length: 60, now: timer.now, every: timer.every });
+    clock.playRange(10, 12);
+    timer.pass(1000);
+    expect(clock.paused()).toBe(false);
+    timer.pass(1500);
+    expect(clock.paused()).toBe(true);
+
+    clock.playRange(10, 12);
+    clock.pause();
+    clock.play();
+    timer.pass(5000);
+    // Past the old Out point and still playing.
+    expect(clock.paused()).toBe(false);
+    expect(clock.time()).toBe(15);
+    clock.pause();
+  });
+
+  it("starts before a game feed that joined late, and hands over to it when its picture begins", () => {
+    const timer = manualTimer();
+    const clock = new SessionClock({ length: 900, now: timer.now, every: timer.every });
+    const game = new FakePlayer(300);
+    const cam = new FakePlayer(900);
+    clock.attachMain(game, 600);
+    clock.attachCamera("cam", cam, 0);
+    // The session starts at its start, not where the game feed does.
+    expect(clock.time()).toBe(0);
+    expect(game.visible).toBe(false);
+    expect(clock.duration()).toBe(900);
+
+    clock.seek(599);
+    clock.play();
+    expect(game.isPaused).toBe(true);
+    expect(cam.isPaused).toBe(false);
+    timer.pass(1500);
+    // The game video took over at 600.5 and plays; the timer is no longer needed.
+    expect(game.visible).toBe(true);
+    expect(game.currentTime).toBe(0.5);
+    expect(game.isPaused).toBe(false);
+    expect(timer.running()).toBe(false);
+    game.advance(10);
+    expect(clock.time()).toBe(610.5);
+    expect(cam.currentTime).toBeCloseTo(610.5, 5);
+
+    // Back to before it began: the game goes out of the picture and the clock keeps playing.
+    clock.seek(100);
+    expect(game.visible).toBe(false);
+    expect(game.isPaused).toBe(true);
+    expect(clock.time()).toBe(100);
+    expect(clock.paused()).toBe(false);
+    timer.pass(1000);
+    expect(clock.time()).toBe(101);
+    clock.pause();
+  });
+
+  it("plays on past the end of a game video that is shorter than the session", () => {
+    const timer = manualTimer();
+    const clock = new SessionClock({ length: 700, now: timer.now, every: timer.every });
+    const game = new FakePlayer(600);
+    clock.attachMain(game, 0);
+    clock.seek(599);
+    clock.play();
+    game.currentTime = 600;
+    game.isPaused = true;
+    game.emit("ended");
+    expect(clock.paused()).toBe(false);
+    timer.pass(4000);
+    expect(clock.time()).toBeCloseTo(604, 3);
+    clock.pause();
+  });
+
+  it("keeps the place and keeps playing across a game video that failed and was replaced", () => {
+    const { clock, game, early } = setup();
+    clock.seek(120);
+    clock.play();
+    game.advance(3);
+    // Its link expired: the element reports an error and its own time is no longer to be trusted.
+    game.emit("error");
+    game.currentTime = 0;
+    expect(clock.time()).toBe(123);
+    expect(clock.paused()).toBe(true);
+    expect(early.isPaused).toBe(true);
+
+    const reloaded = new FakePlayer(600);
+    clock.attachMain(reloaded, 0);
+    expect(reloaded.currentTime).toBe(123);
+    expect(reloaded.isPaused).toBe(false);
+    expect(early.isPaused).toBe(false);
+  });
+
   it("tells listeners about changes until they unsubscribe", () => {
     const { clock } = setup();
     const listener = vi.fn();
@@ -424,13 +611,13 @@ describe("pollClip", () => {
       .mockResolvedValueOnce(clip("rendering"))
       .mockResolvedValueOnce(clip("rendering"))
       .mockResolvedValueOnce(clip("ready"));
-    expect((await pollClip({ get, intervalMs: 1, signal: signal() }))?.status).toBe("ready");
+    expect(await pollClip({ get, intervalMs: 1, signal: signal() })).toEqual({ kind: "finished", clip: clip("ready") });
     expect(get).toHaveBeenCalledTimes(3);
   });
 
   it("returns a failed clip too", async () => {
     const get = vi.fn<() => Promise<ClipSummary>>().mockResolvedValue(clip("failed"));
-    expect((await pollClip({ get, intervalMs: 1, signal: signal() }))?.status).toBe("failed");
+    expect(await pollClip({ get, intervalMs: 1, signal: signal() })).toEqual({ kind: "finished", clip: clip("failed") });
   });
 
   it("rides out a few failed requests", async () => {
@@ -439,7 +626,7 @@ describe("pollClip", () => {
       .mockRejectedValueOnce(new Error("offline"))
       .mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValueOnce(clip("ready"));
-    expect((await pollClip({ get, intervalMs: 1, signal: signal(), maxErrors: 2 }))?.status).toBe("ready");
+    expect((await pollClip({ get, intervalMs: 1, signal: signal(), maxErrors: 2 })).kind).toBe("finished");
   });
 
   it("gives up after too many failures in a row", async () => {
@@ -453,8 +640,81 @@ describe("pollClip", () => {
     const get = vi.fn<() => Promise<ClipSummary>>().mockResolvedValue(clip("rendering"));
     const result = pollClip({ get, intervalMs: 60_000, signal: controller.signal });
     controller.abort();
-    expect(await result).toBeUndefined();
+    expect(await result).toEqual({ kind: "aborted" });
     expect(get).not.toHaveBeenCalled();
+  });
+
+  it("says the clip was deleted when the API no longer has it, without asking again", async () => {
+    const get = vi.fn<() => Promise<ClipSummary>>().mockResolvedValueOnce(clip("rendering")).mockRejectedValue({ _tag: "NotFound" });
+    expect(await pollClip({ get, intervalMs: 1, signal: signal() })).toEqual({ kind: "deleted" });
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives up on a clip that is still rendering after the time limit", async () => {
+    let time = 0;
+    const get = vi.fn(async () => {
+      time += 400;
+      return clip("rendering");
+    });
+    expect(await pollClip({ get, intervalMs: 1, signal: signal(), limitMs: 1000, now: () => time })).toEqual({
+      kind: "timedOut",
+    });
+    expect(get).toHaveBeenCalledTimes(3);
+  });
+
+  it("stops at once on a failure that asking again cannot fix", async () => {
+    const get = vi.fn<() => Promise<ClipSummary>>().mockRejectedValue({ _tag: "Unauthorized" });
+    await expect(
+      pollClip({ get, intervalMs: 1, signal: signal(), fatal: (error) => (error as { _tag?: string })._tag === "Unauthorized" }),
+    ).rejects.toEqual({ _tag: "Unauthorized" });
+    expect(get).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks again after an answer it was told not to use", async () => {
+    const get = vi
+      .fn<() => Promise<ClipSummary | undefined>>()
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(clip("ready"));
+    expect((await pollClip({ get, intervalMs: 1, signal: signal() })).kind).toBe("finished");
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("matches", () => {
+  const match = (n: number, startedAt: number, endedAt?: number, mode?: string) => ({
+    id: id(n),
+    sessionId: id(1),
+    startedAt,
+    ...(endedAt === undefined ? {} : { endedAt }),
+    ...(mode === undefined ? {} : { mode }),
+  });
+
+  it("numbers them in start order and says start, length and mode", () => {
+    expect(matchLines([match(2, 65, 245.9, "Stock"), match(3, 3700)])).toEqual([
+      { id: id(2), name: "Match 1", startedAt: 65, start: "1:05", length: "3:00", mode: "Stock" },
+      { id: id(3), name: "Match 2", startedAt: 3700, start: "1:01:40", length: "in progress", mode: undefined },
+    ]);
+  });
+
+  it("places a match on the timeline; one without an end runs to the end", () => {
+    expect(matchSpan({ startedAt: 250, endedAt: 500 }, 1000)).toEqual({ left: 25, width: 25 });
+    expect(matchSpan({ startedAt: 900 }, 1000)).toEqual({ left: 90, width: 10 });
+    // Never outside the bar, and nothing when the length is unknown.
+    expect(matchSpan({ startedAt: 900, endedAt: 1500 }, 1000)).toEqual({ left: 90, width: 10 });
+    expect(matchSpan({ startedAt: 10, endedAt: 20 }, 0)).toEqual({ left: 0, width: 0 });
+  });
+});
+
+describe("a failed video", () => {
+  it("is answered with fresh links, once at a time", () => {
+    expect(onMediaError({ kind: "ok" }, 5000)).toBe("refresh");
+    expect(onMediaError({ kind: "refreshing" }, 5000)).toBe("ignore");
+    expect(onMediaError({ kind: "failed", message: "no" }, 5000)).toBe("ignore");
+  });
+
+  it("is given up on when the links are fresh, and refreshed again once they have aged", () => {
+    expect(onMediaError({ kind: "ok", refreshedAt: 1000 }, 1000 + FRESH_LINK_MS - 1)).toBe("giveUp");
+    expect(onMediaError({ kind: "ok", refreshedAt: 1000 }, 1000 + FRESH_LINK_MS)).toBe("refresh");
   });
 });
 

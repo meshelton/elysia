@@ -1,5 +1,6 @@
 /** Building, checking and following a clip request. */
 import type { ClipLayout, ClipRequest, ClipSummary, Id } from "@smash-clips/core";
+import { isNotFound } from "./errors.ts";
 import { MAX_CAMS, type Placement } from "./placement.ts";
 import { formatTime } from "./time.ts";
 
@@ -83,30 +84,54 @@ const wait = (ms: number, signal: AbortSignal): Promise<void> =>
     signal.addEventListener("abort", done);
   });
 
+/** The longest a render is waited for. Generous for the longest clip; past it something is stuck. */
+export const POLL_LIMIT_MS = 20 * 60 * 1000;
+
+export type PollResult =
+  /** The clip is ready or failed. */
+  | { readonly kind: "finished"; readonly clip: ClipSummary }
+  /** The API says the clip does not exist: it was deleted while it rendered. */
+  | { readonly kind: "deleted" }
+  /** Still rendering after `limitMs`. Asking on forever helps nobody. */
+  | { readonly kind: "timedOut" }
+  /** `signal` aborted first. */
+  | { readonly kind: "aborted" };
+
 /**
  * Ask for a clip again and again until it is no longer rendering.
- * Resolves with the finished clip (ready or failed), or undefined when
- * `signal` aborts first. A few failed requests in a row are ridden out (the
- * network blinks); more than `maxErrors` and it rejects with the last error.
+ *
+ * A few failed requests in a row are ridden out (the network blinks); more
+ * than `maxErrors` and it rejects with the last error. Two failures are not
+ * blips and end it at once: "not found" (the clip was deleted) and anything
+ * `fatal` says cannot get better by asking again (a sign-in that ended).
+ *
+ * `get` may resolve with undefined for an answer that should not be used
+ * (the clip was changed here after the question was sent); it is asked again.
  */
 export const pollClip = async (options: {
-  readonly get: () => Promise<ClipSummary>;
+  readonly get: () => Promise<ClipSummary | undefined>;
   readonly intervalMs: number;
   readonly signal: AbortSignal;
   readonly maxErrors?: number;
-}): Promise<ClipSummary | undefined> => {
-  const { get, intervalMs, signal, maxErrors = 5 } = options;
+  readonly limitMs?: number;
+  readonly now?: () => number;
+  readonly fatal?: (error: unknown) => boolean;
+}): Promise<PollResult> => {
+  const { get, intervalMs, signal, maxErrors = 5, limitMs = POLL_LIMIT_MS, now = Date.now, fatal } = options;
+  const startedAt = now();
   let errors = 0;
   for (;;) {
     await wait(intervalMs, signal);
-    if (signal.aborted) return undefined;
+    if (signal.aborted) return { kind: "aborted" };
     try {
       const clip = await get();
       errors = 0;
-      if (clip.status !== "rendering") return clip;
+      if (clip !== undefined && clip.status !== "rendering") return { kind: "finished", clip };
     } catch (error) {
+      if (isNotFound(error)) return { kind: "deleted" };
       errors += 1;
-      if (errors > maxErrors) throw error;
+      if (errors > maxErrors || fatal?.(error) === true) throw error;
     }
+    if (now() - startedAt >= limitMs) return { kind: "timedOut" };
   }
 };

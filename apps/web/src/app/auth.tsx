@@ -9,6 +9,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { run } from "../api.ts";
 import * as authClient from "./authClient.ts";
 import { describeError, isForbidden, isUnauthorized } from "./errors.ts";
+import { onSignInExpired } from "./signedIn.ts";
 
 export type AuthState =
   | { readonly status: "loading" }
@@ -63,6 +64,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Some page's call was refused as signed out: find out for real. When the
+  // sign-in is indeed gone, the guard sends the user to sign in and back.
+  useEffect(() => onSignInExpired(() => void refresh()), [refresh]);
 
   const signOut = useCallback(async () => {
     const result = await authClient.signOut();

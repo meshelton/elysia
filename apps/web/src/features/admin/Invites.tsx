@@ -1,6 +1,6 @@
 import { type Invite, Role } from "@smash-clips/core";
 import { useEffect, useRef, useState } from "react";
-import { run } from "../../api.ts";
+import { runSignedIn } from "../../app/signedIn.ts";
 import { absoluteUrl, errorReason, formatDate, inviteState } from "./format.ts";
 
 /**
@@ -23,7 +23,7 @@ export function InvitesSection() {
 
   useEffect(() => {
     let current = true;
-    run((api) => api.admin.listInvites()).then(
+    runSignedIn((api) => api.admin.listInvites()).then(
       (list) => current && setInvites(list),
       (cause) => current && setError(`Could not load the invites. ${errorReason(cause)}`),
     );
@@ -36,7 +36,7 @@ export function InvitesSection() {
     setCreating(true);
     setError(undefined);
     try {
-      const made = await run((api) => api.admin.createInvite({ payload: { role } }));
+      const made = await runSignedIn((api) => api.admin.createInvite({ payload: { role } }));
       setCreated({ invite: made.invite, url: absoluteUrl(made.url, window.location.origin) });
       setCopied(undefined);
       setInvites((list) => [made.invite, ...(list ?? [])]);
@@ -64,7 +64,7 @@ export function InvitesSection() {
     setRevokingId(invite.id);
     setError(undefined);
     try {
-      await run((api) => api.admin.revokeInvite({ params: { inviteId: invite.id } }));
+      await runSignedIn((api) => api.admin.revokeInvite({ params: { inviteId: invite.id } }));
       setInvites((list) => list?.filter((each) => each.id !== invite.id));
       // A revoked invite's link is dead; do not leave it on screen to be copied.
       setCreated((shown) => (shown?.invite.id === invite.id ? undefined : shown));

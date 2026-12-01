@@ -1,9 +1,10 @@
 import { Id, type SessionDetail } from "@smash-clips/core";
 import * as Schema from "effect/Schema";
-import { useEffect, useState } from "react";
-import { run } from "../../api.ts";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { runSignedIn } from "../../app/signedIn.ts";
 import { paths } from "../../routes.ts";
 import { errorMessage, isNotFound } from "./errors.ts";
+import { type MediaState, onMediaError } from "./recovery.ts";
 import { Viewer, type ViewerDeps } from "./Viewer.tsx";
 import "./viewer.css";
 
@@ -25,6 +26,48 @@ const STATUS_TEXT = {
 export function SessionView({ sessionId, deps }: { sessionId: string; deps: ViewerDeps }) {
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const [attempt, setAttempt] = useState(0);
+  // The videos' links expire. `media` follows the fetching of fresh ones, and
+  // each fresh set bumps `mediaEpoch` so the videos load anew.
+  const [media, setMedia] = useState<MediaState>({ kind: "ok" });
+  const [mediaEpoch, setMediaEpoch] = useState(0);
+  // Also in a ref: several videos fail in the same instant, and the second
+  // must already see that the first started a refresh.
+  const mediaNow = useRef<MediaState>({ kind: "ok" });
+  const alive = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
+
+  const moveMedia = useCallback((next: MediaState) => {
+    mediaNow.current = next;
+    setMedia(next);
+  }, []);
+
+  /** Fetch the session again for fresh links, leaving the page (and everything set on it) as it is. */
+  const refreshLinks = useCallback(async () => {
+    if (!isId(sessionId)) return;
+    moveMedia({ kind: "refreshing" });
+    try {
+      const session = await runSignedIn((api) => api.sessions.get({ params: { sessionId } }));
+      if (!alive.current) return;
+      setLoad({ state: "loaded", session });
+      setMediaEpoch((n) => n + 1);
+      moveMedia({ kind: "ok", refreshedAt: Date.now() });
+    } catch (error) {
+      if (!alive.current) return;
+      if (isNotFound(error)) setLoad({ state: "notFound" });
+      else moveMedia({ kind: "failed", message: `Could not get fresh video links. ${errorMessage(error)}` });
+    }
+  }, [sessionId, moveMedia]);
+
+  const onVideoError = useCallback(() => {
+    const decision = onMediaError(mediaNow.current, Date.now());
+    if (decision === "refresh") void refreshLinks();
+    else if (decision === "giveUp") moveMedia({ kind: "failed", message: "The video could not be loaded." });
+  }, [refreshLinks, moveMedia]);
 
   useEffect(() => {
     // An address that is not an id cannot name a session; no need to ask.
@@ -34,7 +77,7 @@ export function SessionView({ sessionId, deps }: { sessionId: string; deps: View
     }
     let cancelled = false;
     setLoad({ state: "loading" });
-    run((api) => api.sessions.get({ params: { sessionId } })).then(
+    runSignedIn((api) => api.sessions.get({ params: { sessionId } })).then(
       (session) => {
         if (!cancelled) setLoad({ state: "loaded", session });
       },
@@ -95,7 +138,16 @@ export function SessionView({ sessionId, deps }: { sessionId: string; deps: View
       <h2>{session.title}</h2>
       {session.status === "ready" ? (
         // Keyed by session, so going from one session to another starts clean.
-        <Viewer key={session.id} session={session} deps={deps} />
+        // Fresh links for the same session keep the key, and with it In, Out, the title and the layout.
+        <Viewer
+          key={session.id}
+          session={session}
+          deps={deps}
+          media={media}
+          mediaEpoch={mediaEpoch}
+          onVideoError={onVideoError}
+          onRetryMedia={() => void refreshLinks()}
+        />
       ) : (
         <>
           <p role="status">{STATUS_TEXT[session.status]}</p>

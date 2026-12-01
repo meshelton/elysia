@@ -3,7 +3,18 @@
  * videos only through this, so tests can stand in a fake (jsdom's media
  * elements do not play). `domPlayer` is the real one.
  */
-export type PlayerEvent = "play" | "pause" | "seeking" | "seeked" | "timeupdate" | "ratechange" | "loadedmetadata";
+export type PlayerEvent =
+  | "play"
+  | "pause"
+  | "seeking"
+  | "seeked"
+  | "timeupdate"
+  | "ratechange"
+  | "loadedmetadata"
+  /** Played to its end. */
+  | "ended"
+  /** The video could not be loaded or stopped loading: an expired link, or the network. */
+  | "error";
 
 export interface Player {
   /** The video's own playhead, in seconds. */
@@ -32,6 +43,8 @@ const EVENTS: ReadonlyArray<PlayerEvent> = [
   "timeupdate",
   "ratechange",
   "loadedmetadata",
+  "ended",
+  "error",
 ];
 
 export const domPlayer: CreatePlayer = (video) => ({

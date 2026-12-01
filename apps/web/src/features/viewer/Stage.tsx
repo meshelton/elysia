@@ -7,7 +7,15 @@ import type { CreatePlayer } from "./player.ts";
 /** A track's height divided by its width; 16:9 when the size is unknown. */
 const aspectOf = (track: TrackView): number => (track.height ?? 9) / (track.width ?? 16);
 
-function GameVideo(props: { track: TrackView; clock: SessionClock; createPlayer: CreatePlayer }) {
+interface VideoProps {
+  track: TrackView;
+  clock: SessionClock;
+  createPlayer: CreatePlayer;
+  /** The video could not load or stopped loading (its link expired, or the network failed). */
+  onError: () => void;
+}
+
+function GameVideo(props: VideoProps) {
   const { track, clock, createPlayer } = props;
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => {
@@ -24,11 +32,12 @@ function GameVideo(props: { track: TrackView; clock: SessionClock; createPlayer:
       playsInline
       preload="metadata"
       aria-label={`Game video: ${track.label}`}
+      onError={props.onError}
     />
   );
 }
 
-function CamVideo(props: { track: TrackView; clock: SessionClock; createPlayer: CreatePlayer }) {
+function CamVideo(props: VideoProps) {
   const { track, clock, createPlayer } = props;
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => {
@@ -36,7 +45,18 @@ function CamVideo(props: { track: TrackView; clock: SessionClock; createPlayer: 
     return clock.attachCamera(track.trackId, createPlayer(ref.current), track.offset);
   }, [clock, createPlayer, track.trackId, track.offset]);
   // Camera previews are silent; `muted` also lets browsers start them without a click.
-  return <video ref={ref} data-track-id={track.trackId} src={track.previewUrl} muted playsInline preload="auto" tabIndex={-1} />;
+  return (
+    <video
+      ref={ref}
+      data-track-id={track.trackId}
+      src={track.previewUrl}
+      muted
+      playsInline
+      preload="auto"
+      tabIndex={-1}
+      onError={props.onError}
+    />
+  );
 }
 
 interface Drag {
@@ -53,6 +73,9 @@ function CamBox(props: {
   zIndex: number;
   clock: SessionClock;
   createPlayer: CreatePlayer;
+  /** Changes when the videos' links were replaced, so the video loads anew. */
+  epoch: number;
+  onVideoError: () => void;
   frame: () => HTMLElement | null;
   onGrab: () => void;
   onPlace: (placement: Placement) => void;
@@ -83,17 +106,25 @@ function CamBox(props: {
     event.stopPropagation();
   };
 
-  const move = (event: PointerEvent<HTMLDivElement>) => {
-    const d = drag.current;
-    if (!d) return;
-    const dx = event.clientX - d.x;
-    const dy = event.clientY - d.y;
-    onPlace(d.mode === "move" ? moveCam(d.start, dx, dy, d.box, aspect) : resizeCam(d.start, dx, d.box));
-  };
-
   const end = (event: PointerEvent<HTMLDivElement>) => {
     drag.current = null;
     event.currentTarget.classList.remove("dragging");
+  };
+
+  const move = (event: PointerEvent<HTMLDivElement>) => {
+    const d = drag.current;
+    if (!d) return;
+    // No button is down any more, yet no "up" arrived: the pointer was let go
+    // somewhere this element did not hear of (capture was lost, or it was
+    // released outside the window). Without this the camera would stick to
+    // the pointer until the next click.
+    if (event.buttons === 0) {
+      end(event);
+      return;
+    }
+    const dx = event.clientX - d.x;
+    const dy = event.clientY - d.y;
+    onPlace(d.mode === "move" ? moveCam(d.start, dx, dy, d.box, aspect) : resizeCam(d.start, dx, d.box));
   };
 
   // The same moves without a pointer: arrows shift by 1% of the frame, + and - resize.
@@ -137,7 +168,13 @@ function CamBox(props: {
       onPointerCancel={end}
       onKeyDown={key}
     >
-      <CamVideo track={track} clock={props.clock} createPlayer={props.createPlayer} />
+      <CamVideo
+        key={props.epoch}
+        track={track}
+        clock={props.clock}
+        createPlayer={props.createPlayer}
+        onError={props.onVideoError}
+      />
       <span className="viewer-cam-label">{track.label}</span>
       <div className="viewer-cam-resize" data-resize title="Drag to resize" />
     </div>
@@ -147,38 +184,57 @@ function CamBox(props: {
 /**
  * The picture: the game video with the cameras laid over it. The frame has
  * the game video's exact shape, so a camera's position in the frame is its
- * position in the clip.
+ * position in the clip. A session with no game video to show gets a plain
+ * 16:9 frame with only the cameras on it.
  */
 export function Stage(props: {
-  game: TrackView;
+  game: TrackView | undefined;
   /** False shows black where the game is, like a clip without the game video. */
   showGame: boolean;
-  /** Camera tracks by id. */
+  /** Camera tracks by id, in a fixed order (the order their boxes have in the page). */
   tracks: ReadonlyMap<string, TrackView>;
   /** In drawing order; the last is on top. */
   cams: ReadonlyArray<CamState>;
   clock: SessionClock;
   createPlayer: CreatePlayer;
+  /** Changes when the videos' links were replaced, so every video loads anew. */
+  epoch: number;
+  onVideoError: () => void;
   onGrab: (trackId: string) => void;
   onPlace: (trackId: string, placement: Placement) => void;
 }) {
   const { game, cams, clock, createPlayer } = props;
   const frame = useRef<HTMLDivElement>(null);
-  const width = game.width ?? 16;
-  const height = game.height ?? 9;
+  const width = game?.width ?? 16;
+  const height = game?.height ?? 9;
   return (
     <div className="viewer-stage">
       <div
         ref={frame}
-        className={props.showGame ? "viewer-frame" : "viewer-frame no-game"}
+        className={props.showGame && game ? "viewer-frame" : "viewer-frame no-game"}
         data-testid="frame"
         style={{ "--ratio": `${width} / ${height}`, "--r": width / height } as CSSProperties}
       >
         {/* Keyed by track, so choosing another game view swaps the video and the clock carries the time over. */}
-        <GameVideo key={game.trackId} track={game} clock={clock} createPlayer={createPlayer} />
-        {cams.map((cam, index) => {
-          const track = props.tracks.get(cam.trackId);
-          if (!cam.on || !track) return null;
+        {game && (
+          <GameVideo
+            key={`${game.trackId}:${props.epoch}`}
+            track={game}
+            clock={clock}
+            createPlayer={createPlayer}
+            onError={props.onVideoError}
+          />
+        )}
+        {/*
+          The boxes stay in the tracks' order in the page whatever is on top;
+          which is on top is only a stacking number. Grabbing a camera brings
+          it to the front, and if that moved its element in the page the
+          browser would drop the pointer capture and the drag with it.
+        */}
+        {[...props.tracks.values()].map((track) => {
+          const index = cams.findIndex((cam) => cam.trackId === track.trackId);
+          const cam = cams[index];
+          if (!cam?.on) return null;
           return (
             <CamBox
               key={cam.trackId}
@@ -187,6 +243,8 @@ export function Stage(props: {
               zIndex={2 + index}
               clock={clock}
               createPlayer={createPlayer}
+              epoch={props.epoch}
+              onVideoError={props.onVideoError}
               frame={() => frame.current}
               onGrab={() => props.onGrab(cam.trackId)}
               onPlace={(placement) => props.onPlace(cam.trackId, placement)}

@@ -80,7 +80,7 @@ export function errorReason(error: unknown, refused?: string): string {
     case "Forbidden":
       return refused ?? "You are not allowed to do that.";
     case "Unauthorized":
-      return "You are signed out. Sign in again.";
+      return "You are signed out. Sign in again to carry on.";
   }
   // A server may still send words of its own (a transport error does).
   if (error instanceof Error && error.message.trim() !== "") return error.message;

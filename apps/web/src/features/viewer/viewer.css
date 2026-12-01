@@ -73,6 +73,13 @@ button.viewer-link {
   background: color-mix(in srgb, var(--accent) 55%, transparent);
   border-radius: 2px;
 }
+/* A match: a band along the lower half of the bar, so the In to Out range over it stays readable. */
+.viewer-tl-match {
+  position: absolute; top: 50%; bottom: 0; min-width: 2px;
+  background: color-mix(in srgb, var(--success) 60%, transparent);
+  box-shadow: inset 1px 0 0 var(--bg), inset -1px 0 0 var(--bg);
+  pointer-events: none;
+}
 .viewer-tl-playhead {
   position: absolute; top: -6px; bottom: -6px; width: 2px; margin-left: -1px;
   background: var(--text); border-radius: 1px; pointer-events: none;
@@ -108,6 +115,13 @@ button.viewer-link {
 .viewer-markers ul { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; padding: 0; margin: 0 0 8px; }
 .viewer-markers form { display: flex; flex-wrap: wrap; gap: 8px; }
 .viewer-markers input { flex: 0 1 260px; }
+
+/* Matches */
+.viewer-matches { margin-top: 12px; }
+.viewer-matches h3 { margin: 0 0 8px; font-size: 1rem; }
+.viewer-matches ol { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; padding: 0; margin: 0; }
+.viewer-list-note:empty { margin: 0; }
+.viewer-notice { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0 0; }
 
 /* Clipper */
 .viewer-card {
