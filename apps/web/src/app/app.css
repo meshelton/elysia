@@ -1,0 +1,49 @@
+/* The shell's own styles. Colours and base elements come from ../theme.css. */
+
+.muted { color: var(--text-muted); }
+.small { font-size: 13px; }
+.error { color: var(--danger); }
+
+.shell { max-width: 1100px; margin: 0 auto; padding: 0 16px 40px; }
+
+.topbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap) 20px;
+  padding: 12px 0; border-bottom: 1px solid var(--border);
+}
+.brand { color: var(--text); text-decoration: none; font-weight: 800; font-size: 20px; }
+.topbar nav { display: flex; gap: 16px; flex: 1; }
+.topbar nav a { color: var(--text-muted); text-decoration: none; }
+.topbar nav a:hover { color: var(--text); }
+.topbar nav a.active { color: var(--text); font-weight: 600; }
+.account { display: flex; align-items: center; gap: var(--gap); }
+
+.row-between { display: flex; justify-content: space-between; align-items: center; }
+
+.card {
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 16px;
+}
+
+/* Sign-in and sign-up: one card in the middle of the screen. */
+.auth-page { display: grid; place-items: center; min-height: 100vh; padding: 16px; }
+.auth-card { width: min(360px, 100%); display: flex; flex-direction: column; gap: 8px; }
+.auth-card h1 { margin: 0 0 8px; font-size: 22px; }
+.auth-card p { margin: 0; }
+.auth-card button { margin-top: 8px; }
+/* 16px stops iOS from zooming in when a field takes focus. */
+.auth-card input { font-size: 16px; }
+
+.notice { max-width: 480px; margin: 15vh auto 0; padding: 16px; }
+
+.session-list { list-style: none; padding: 0; margin: 0; }
+.session-list li a {
+  display: block; padding: 14px 16px; margin-bottom: 8px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  color: var(--text); text-decoration: none;
+}
+.session-list li a:hover { border-color: var(--text-muted); }
+
+.badge {
+  margin-left: 8px; padding: 2px 8px; border-radius: 999px;
+  border: 1px solid var(--warning); color: var(--warning); font-size: 12px;
+}
