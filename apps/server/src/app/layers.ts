@@ -4,13 +4,17 @@
  */
 import * as PgClient from "@effect/sql-pg/PgClient";
 import { Id } from "@smash-clips/core";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
+import { SessionAssemblyInProcess } from "../assembly/index.ts";
+import { LiveKitLive } from "../livekit/LiveKitLive.ts";
+import { SessionSweepLive } from "../livekit/sweep.ts";
+import { SessionAssembly } from "../services/SessionAssembly.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { AuthLive } from "../auth/index.ts";
 import { ClipperFfmpeg, ClipRenderingInProcess } from "../clipper/index.ts";
-import { ClipCommandsDirect, PlayerCommandsDirect, SessionCommandsDirect } from "../domain/index.ts";
+import { ClipCommandsDirect, MatchCommandsDirect, PlayerCommandsDirect, SessionCommandsDirect } from "../domain/index.ts";
 import { EventStoreMigrations, EventStorePostgres } from "../eventstore/index.ts";
 import { MediaStoreS3 } from "../media/MediaStoreS3.ts";
 import { ModulesLive } from "../modules/index.ts";
@@ -34,7 +38,7 @@ export const playerIdFor = (userId: string): Id => {
 export const writeSide = (config: ServerConfig) => {
   const postgres = PgClient.layer({ url: Redacted.make(config.databaseUrl) });
   const store = EventStorePostgres.pipe(Layer.provideMerge(EventStoreMigrations), Layer.provideMerge(postgres));
-  const commands = Layer.mergeAll(SessionCommandsDirect, ClipCommandsDirect, PlayerCommandsDirect);
+  const commands = Layer.mergeAll(SessionCommandsDirect, ClipCommandsDirect, PlayerCommandsDirect, MatchCommandsDirect);
   return commands.pipe(Layer.provideMerge(store));
 };
 
@@ -82,11 +86,39 @@ const resume = Layer.effectDiscard(
   }),
 );
 
+/**
+ * LiveKit. With no keys configured the live room is simply off: a throwaway
+ * secret is used, so no token is ever handed out (joining needs a host) and
+ * no webhook can pass verification.
+ */
+const liveKit = (config: ServerConfig) =>
+  LiveKitLive(
+    config.liveKit === undefined
+      ? { apiKey: "unconfigured", apiSecret: randomBytes(32).toString("hex") }
+      : { ...config.liveKit, recordings: config.media },
+  );
+
+/** Sessions an earlier run of the server left half assembled are picked up at start-up. */
+const resumeAssembly = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const assembly = yield* SessionAssembly;
+    yield* assembly.resumeUnfinished;
+  }),
+);
+
 /** Every service the HTTP application needs. */
 export const services = (config: ServerConfig) => {
   const rendering = ClipRenderingInProcess.pipe(Layer.provide(ClipperFfmpeg));
   const auth = bootstrap(config).pipe(Layer.provideMerge(accounts(config)));
-  return Layer.mergeAll(resume.pipe(Layer.provideMerge(rendering)), auth, ModulesLive([])).pipe(
+  return Layer.mergeAll(
+    resume.pipe(Layer.provideMerge(rendering)),
+    // The sweep needs assembly and LiveKit; all three are also used by the HTTP handlers.
+    Layer.mergeAll(resumeAssembly, SessionSweepLive()).pipe(
+      Layer.provideMerge(Layer.mergeAll(SessionAssemblyInProcess, liveKit(config))),
+    ),
+    auth,
+    ModulesLive([]),
+  ).pipe(
     Layer.provideMerge(ReadModelsPostgres),
     Layer.provideMerge(mediaStore(config)),
     Layer.provideMerge(writeSide(config)),

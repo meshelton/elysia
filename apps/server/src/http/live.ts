@@ -256,22 +256,8 @@ export const LiveKitWebhookRouteLive = HttpRouter.use((router) =>
  */
 type NotWiredYet = LiveKit | MatchCommands | SessionAssembly;
 
-/**
- * PHASE 3 WIRING: hides `NotWiredYet` from a layer's requirements, so the
- * application still type-checks where it is assembled (`app/main.ts`, the
- * tests of the other endpoints) before those services exist there. Nothing
- * is faked: the services are looked up per request, so until they are
- * provided a live endpoint answers 500 and the rest of the API is untouched.
- *
- * To finish the wiring: provide `LiveKitLive(...)`, `MatchCommands` and
- * `SessionAssembly` in `layers.ts`, then delete this function and its two
- * uses below. The compiler will then name anything still missing.
- */
-const untilWired = <A, E, R>(layer: Layer.Layer<A, E, R>) =>
-  layer as Layer.Layer<A, E, Exclude<R, NotWiredYet | HttpRouter.Request<"Requires", NotWiredYet>>>;
-
 /** Both groups' handlers, as `handlers.ts` mounts them. */
-export const LiveHandlersLive = untilWired(Layer.mergeAll(LiveLive, LiveAdminLive));
+export const LiveHandlersLive = Layer.mergeAll(LiveLive, LiveAdminLive);
 
 /** The webhook route, as `app.ts` mounts it. */
-export const LiveKitWebhookLive = untilWired(LiveKitWebhookRouteLive);
+export const LiveKitWebhookLive = LiveKitWebhookRouteLive;

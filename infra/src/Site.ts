@@ -63,6 +63,8 @@ export const deploySite = Effect.fn(function* (
       BOOTSTRAP_ADMIN_EMAIL: hosts.settings.adminEmail,
       BOOTSTRAP_ADMIN_PASSWORD: adminPassword.text,
       BOOTSTRAP_ADMIN_NAME: "Admin",
+      // A night's title carries its date; without this an evening in New York is dated the next day (UTC).
+      TZ: "America/New_York",
       LIVEKIT_API_KEY: liveKit.pipe(Output.map((keys) => keys.apiKey)),
       LIVEKIT_API_SECRET: liveKit.pipe(Output.map((keys) => Redacted.make(keys.apiSecret))),
       ...(media === undefined

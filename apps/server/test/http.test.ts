@@ -29,6 +29,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { serveHttpApp } from "../src/http/app.ts";
 import { Auth, AuthError, InviteNotFound, UserNotFound, type AuthShape } from "../src/services/Auth.ts";
 import { ClipRendering } from "../src/services/Clipper.ts";
+import { MatchCommands } from "../src/services/Commands.ts";
+import { SessionAssembly } from "../src/services/SessionAssembly.ts";
+import { LiveKitLive } from "../src/livekit/LiveKitLive.ts";
 import {
   ClipCommands,
   NotFound,
@@ -376,6 +379,10 @@ const runtime = ManagedRuntime.make(
       Layer.succeed(ReadModels, readModelsFake),
       Layer.succeed(MediaStore, mediaFake),
       Layer.succeed(ClipRendering, renderingFake),
+      // The live room has its own tests (liveHttp.test.ts); here it is off.
+      LiveKitLive({ apiKey: "unused", apiSecret: "x".repeat(32) }),
+      Layer.succeed(MatchCommands, { start: () => Effect.die("unused"), end: () => Effect.die("unused") }),
+      Layer.succeed(SessionAssembly, { start: () => Effect.void, resumeUnfinished: Effect.void }),
       collectLogs,
     ]),
   ),
