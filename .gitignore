@@ -1,0 +1,13 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.alchemy/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_ed25519*
+target/
+coverage/
+.DS_Store

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Smash Clips recording spike</title>
+    <style>
+      body { margin: 0; font: 16px system-ui, sans-serif; background: #111; color: #eee; }
+      #stamp { display: block; width: 100vw; height: 96px; image-rendering: pixelated; }
+      main { padding: 16px; }
+      button { font: inherit; padding: 8px 16px; margin-right: 8px; }
+      pre { white-space: pre-wrap; }
+    </style>
+  </head>
+  <body>
+    <!-- The time stamp strip is at the very top so a screen share of this tab records it. -->
+    <canvas id="stamp" width="1280" height="96"></canvas>
+    <main>
+      <h1>Recording spike</h1>
+      <p>Joins a LiveKit room and publishes a camera, a microphone and a screen share.</p>
+      <button id="join">Join and publish</button>
+      <button id="leave">Leave</button>
+      <pre id="status">idle</pre>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

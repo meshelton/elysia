@@ -1,0 +1,20 @@
+{
+  "name": "@smash-clips/web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "dev": "vite --port 5173 --strictPort",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "livekit-client": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "playwright-core": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:"
+  }
+}

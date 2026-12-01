@@ -1,0 +1,149 @@
+# Decisions
+
+Every divergence from `docs/DESIGN.md` or `CLAUDE.md`, and every choice they left open, with the reason. Newest last.
+
+## D1. Repo layout (phase 1, scaffold)
+
+The layout suggested in `CLAUDE.md` is used as written, with these details:
+
+- `infra/` is a workspace package and holds the stack at `infra/alchemy.run.ts`. Alchemy's monorepo guide puts `alchemy.run.ts` at the workspace root; we keep it in `infra/` and run `alchemy` from there. Alchemy resolves relative paths from the working directory, so every path in the stack must be anchored with `import.meta.url` or `import.meta.dirname`.
+- `crates/vision/`, `companion/` and `packages/modules/*` are not created yet. They arrive with their phases (6, 4 and 6). The workspace globs already include `packages/modules/*`.
+- `DESIGN.md` moved from the repo root to `docs/DESIGN.md`, where `CLAUDE.md` and `KICKOFF.md` expect it.
+
+## D2. Package manager and pinning
+
+- **pnpm 10.33.2 on Node** (26 locally; Alchemy needs 24.11.1 or newer). Bun is not used. `@effect/platform-bun` is installed only because `@alchemy.run/docker` requires it as a peer.
+- Shared versions are pinned once, in the `catalog:` block of `pnpm-workspace.yaml`. Packages reference them as `catalog:`.
+- `pnpm check:pins` (`scripts/check-pins.mjs`) fails on any version range in the catalog or in a `package.json`.
+
+## D3. Pinned versions (checked 2026-11-30)
+
+| Package | Version | Note |
+| --- | --- | --- |
+| `effect`, `@effect/platform-node`, `@effect/platform-bun`, `@effect/sql-pg`, `@effect/vitest` | 4.1.7 | Stable v4, not a release candidate |
+| `alchemy`, `@alchemy.run/docker`, `@alchemy.run/effect-cluster` | 2.0.0-beta.87 | Requires `effect ^4.1.4`. The three must always share one version |
+| `@distilled.cloud/digitalocean` | 1.0.0-rc.21 | Requires `effect ~4.1.7`, so Effect cannot move past 4.1.x without a new SDK release |
+| `typescript` | 7.0.2 | |
+| `vitest` | 5.1.2 | Required range of `@effect/vitest` 4.1.7 |
+
+The lockfile resolves a single copy of `effect`.
+
+## D4. Effect cluster and workflow modules are no longer under `effect/unstable/*` (divergence from CLAUDE.md)
+
+`CLAUDE.md` and `DESIGN.md` say the cluster, workflow and eventlog modules live under `effect/unstable/*`. In Effect 4.1.7 they are stable subpaths: `effect/cluster/*`, `effect/workflow/*`, `effect/eventlog/*`, `effect/http-api/*`, `effect/rpc/*`, `effect/sql/*`. There is no `effect/unstable` export.
+
+Likewise `@effect/cluster` and `@effect/workflow` on npm are the old v3 packages and are not used.
+
+Effect on the design: none, other than import paths. The risk row "Effect v4 cluster, workflow and RPC modules are still under `effect/unstable`" is now smaller than written. `CLAUDE.md` should be updated to match.
+
+## D5. Alchemy's cluster provider is `@alchemy.run/effect-cluster`
+
+`DESIGN.md` refers to `ClusterDocker` and `SwarmPool` without naming a package. They come from `@alchemy.run/effect-cluster/Docker`, used together with `@alchemy.run/docker`.
+
+## D6. The media server is ephemeral (divergence from DESIGN.md, decided by the user 2026-11-30)
+
+DESIGN.md has two always-on Droplets. The media server now exists only while it is needed.
+
+- `SC_MEDIA=off` on a deploy removes the media Droplet, its firewall, its DNS record, the LiveKit containers and its swarm node. The app server, Postgres and the app pool keep running. Measured: 43 seconds.
+- A normal deploy brings it back. Measured: about 3 minutes until LiveKit and the vision pool are running.
+- The vision pool stays declared while the media server is off, with zero runners. Work sent to it waits in Postgres and runs when the server returns (verified in the infrastructure spike).
+- LiveKit's API key and secret are kept across off and on, because the API signs room tokens with them.
+
+Why: DigitalOcean bills a Droplet for as long as it exists, and the media server is used a few nights a month. Open consequences are listed in `docs/spikes/infrastructure.md`: certificates, the changing address, and where clip renders run when the server is off.
+
+## D7. Three firewall rules beyond DESIGN.md's list
+
+DESIGN.md "Firewall and ports" is implemented as written, plus:
+
+- **22/TCP on both servers.** Alchemy runs Docker on each server over SSH. Key-only login. `SC_SSH_FROM` narrows it to given addresses; it defaults to anywhere.
+- **All TCP and UDP from the VPC's own range.** This is the private network DESIGN.md already assumes for Postgres, cluster and swarm traffic.
+- **7885/UDP on the media server.** LiveKit Ingress needs it for WHIP media (the OBS path in phase 4). LiveKit's docs list it; DESIGN.md does not.
+
+## D8. Media server size: NYC3 has no CPU-Optimized Droplets on this account (divergence, needs a decision)
+
+DESIGN.md calls for a CPU-Optimized Droplet in NYC3. The account's size list offers no dedicated-CPU size there: `c-*` sizes are only in SFO2, and the `-intel` variants only in NYC2 and SFO3.
+
+The spike uses `s-4vcpu-8gb-amd` (shared CPU, $56 a month, $0.083 an hour). Options for the real thing:
+
+1. Stay in NYC3 on shared CPU (`s-8vcpu-16gb`, $0.14 an hour). Simple, but another tenant can take CPU during a night.
+2. Move both Droplets to NYC2 for `c-8-intel` ($0.32 an hour). The bucket stays in NYC3, and the VPC moves with the Droplets.
+
+To be decided after the recording spike measures CPU use.
+
+## D9. Cluster on Docker: both open questions answered "no", with a small fallback
+
+**Does `ClusterDocker` deploy through a remote SSH context?** Partly. `ClusterDocker.Database` takes a `context`. `ClusterDocker.SwarmPool` does not: it deploys to the Docker CLI's current context.
+
+**Can a `SwarmPool` be pinned to a node?** No. It has no placement option. It also builds its image on the manager without pushing it, so no other node could run it, and `ClusterDocker.Database` has no placement either, so Postgres could be scheduled away from its volume.
+
+DESIGN.md's fallbacks (one swarm per Droplet, or plain container runners) were not needed. Instead `infra/src/cluster/Pools.ts` rebuilds the database and the pool, about 100 lines, on the provider's own pool builder with three additions: a Docker context, a placement constraint, and an image pushed to a registry. The result is the design as drawn: one two-node swarm, one cluster, each pool on its server.
+
+What this costs:
+
+- The pool builder is internal to `@alchemy.run/effect-cluster` and its `package.json` blocks the import, so it is imported by file path. It is tied to the pinned version, and an upgrade needs this file re-checked. Worth asking upstream for `context` and `placement` on `SwarmPool`.
+- **A private registry** runs as a swarm service on the app server, published on the swarm's routing mesh, so every node reaches it at `127.0.0.1:5000`. It is not in either firewall.
+- **Joining the swarm** is a custom resource (`Host.SwarmWorker`), since Alchemy has none. Destroying it removes the node from the manager.
+
+## D10. LiveKit containers use host networking (divergence)
+
+DESIGN.md says single-port mode means "a normal container port mapping works". LiveKit server, Egress, Ingress, Redis and the media Caddy run with host networking instead: LiveKit Ingress requires it for WHIP, and it is what LiveKit's own deployment uses. Redis binds to localhost only, and the cloud firewall keeps LiveKit's API port (7880) private.
+
+One side effect: Caddy's HTTP/3 would take 443/UDP, which is LiveKit's TURN port, so HTTP/3 is off on the media server.
+
+## D11. TURN over TLS is not set up (divergence, open)
+
+DESIGN.md puts signalling, WHIP and TURN over TLS on one hostname and says no SNI routing is needed. That does not hold: TURN over TLS is not HTTP, so Caddy cannot share 443/TCP between it and signalling without a layer-4 build and a second hostname, which is how LiveKit's own generator does it.
+
+Today the media server offers UDP on 7882, TURN over UDP on 443, and ICE over TCP on 7881. A friend on a network that only allows 443/TCP could not connect. Adding it means a `turn.` hostname and a Caddy image with the layer-4 module.
+
+## D12. Where cluster code lives
+
+- Entity and workflow declarations and their logic are in `apps/server/src/cluster/`. Declarations use Alchemy's `Cluster.Entity` and `Cluster.Workflow` classes, so `apps/server` depends on `@alchemy.run/effect-cluster`.
+- The files that bind an implementation to a pool are in `infra/src/cluster/` (`ProbeLive.ts`, `CrossPoolCheckLive.ts`), because the pool is an infrastructure Layer. Alchemy generates each pool's entry point, so there are no hand-written app and vision entry points.
+- The spike API is an Alchemy `Docker.Service` whose program Alchemy bundles and runs on Bun. Whether the real API stays on Bun or moves to a Node image is a phase 2 decision (BetterAuth and `@effect/sql-pg` need checking on Bun).
+
+## D13. Spike shortcuts to revisit before real use
+
+- **Alchemy state is local** (`infra/.alchemy/`, not committed). DESIGN.md wants it remote.
+- **Deploys log in as root** with the deployer's own SSH key. Alchemy's docs recommend a dedicated `deploy` user.
+- **Host keys are trusted on first use**, read with `ssh-keyscan` right after a server is created and written to `~/.ssh/known_hosts`.
+- **The existing SSH key is reused.** DigitalOcean rejects a second copy of a public key, so the `SshKey` resource uses the one already in the account and never deletes or renames it.
+
+## D14. Raw recording paths carry the source and the track id
+
+DESIGN.md's layout is `raw/<room>/<participant>/<track>-<start>.<ext>`. Files are written as `raw/<room>/<participant>/<source>-<track id>-<start>.<ext>`, for example `raw/night/sam/camera-TR_VCwokTGobTggKf-2026-12-01T033630.mp4`. The source (`camera`, `microphone`, `screen_share`) makes a listing readable, and the track id keeps a reconnect's new file apart from the old one.
+
+Egress also writes a small manifest (`EG_<id>.json`) next to each file with the egress's start and end times. The assembler can ignore them or use them as a second source for start times.
+
+## D15. Egress settings beyond the defaults
+
+- **`track_cpu_cost: 0.2`.** Egress admits a request only if it has that many cores free, and the default for a track is a whole core. With the default, a room where nine tracks started together had three of them wait 16 seconds before recording began. Measured, a track egress averages 0.02 to 0.08 of a core and peaks at 0.2.
+- **`file_output_max_duration: 8h`**, as DESIGN.md asks (above the longest night).
+
+## D16. Cameras must publish at a fixed resolution (new requirement for phase 3)
+
+Track egress copies video as sent. A browser normally starts a camera small and grows the picture as it learns the bandwidth, and the recording changes size with it: one test file went 320x180, 480x270, 640x360, 960x540, 1280x720 over 15 seconds, and ffmpeg reported decode errors in it. MP4 does not carry a change of size cleanly.
+
+Publishing with `degradationPreference: "maintain-resolution"` fixes it: the recording is one size from the first frame, with no decode errors, and the browser lowers frame rate instead when bandwidth is short. The room page in phase 3 must publish every recorded H.264 track this way. OBS over WHIP already sends a fixed size.
+
+## D17. The recordings bucket
+
+- The stack creates `sc2-<stage>-recordings-<random>` in NYC3. Bucket names are shared across the region, hence the suffix.
+- Two Spaces keys: one with access to all buckets, which DigitalOcean requires to create a bucket and which is used for nothing else, and one limited to this bucket, which Egress uses.
+- **Spike only:** destroying the stack empties and deletes the bucket (`emptyOnDestroy`), so that `alchemy destroy` leaves nothing behind. This must be turned off before real nights are recorded.
+
+## D18. Spike shortcuts in the recording path
+
+- **No accounts yet.** `/token` and `/webhooks` require a random key in an `x-spike-key` header, generated by the stack. BetterAuth replaces it in phase 2.
+- **Webhook idempotency keys are held in memory** in the API process. From phase 2 the Session entity holds them.
+- **The test page is plain TypeScript**, not React. It is a throwaway for driving the spike.
+
+## D19. The backup spike is deferred (decided by the user 2026-11-30)
+
+Phase 1's fourth spike (WAL-G from Postgres to a second provider's bucket, plus one full restore drill) was not done. DESIGN.md's "Done when" for phase 1 lists it, so phase 1 closes with this item open.
+
+Nothing is at risk yet: there is no real data until phase 2. The event log is the source of truth from then on, and it lives on one Droplet's disk, so the backup and a restore drill need to be in place before the group starts using the new site.
+
+## D20. Sign-in starts with email and password (decided by the user 2026-11-30)
+
+DESIGN.md makes Discord OAuth the main way in, with email magic links as a fallback. Phase 2 starts with BetterAuth's email and password instead, because it can be built and tested without a Discord application or any outside service. Invites and roles are built as designed. Discord sign-in is added to the same BetterAuth setup afterwards; the "Done when" for phase 2 (the group logs in with Discord) stays as written.

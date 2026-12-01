@@ -1,0 +1,33 @@
+{
+  "name": "@smash-clips/infra",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "stack:plan": "alchemy deploy --dry-run --stage spike --no-input",
+    "stack:up": "alchemy deploy --stage spike --yes --no-input",
+    "stack:media-off": "SC_MEDIA=off alchemy deploy --stage spike --yes --no-input",
+    "stack:down": "alchemy destroy --stage spike --yes --no-input"
+  },
+  "dependencies": {
+    "@alchemy.run/docker": "catalog:",
+    "@alchemy.run/effect-cluster": "catalog:",
+    "@distilled.cloud/digitalocean": "catalog:",
+    "@distilled.cloud/s3": "catalog:",
+    "@effect/platform-bun": "catalog:",
+    "@effect/platform-node": "catalog:",
+    "@effect/sql-pg": "catalog:",
+    "@smash-clips/server": "workspace:*",
+    "alchemy": "catalog:",
+    "effect": "catalog:",
+    "livekit-server-sdk": "catalog:"
+  },
+  "devDependencies": {
+    "@alchemy.run/test": "catalog:",
+    "@effect/vitest": "catalog:",
+    "@types/node": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}
