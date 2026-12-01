@@ -5,6 +5,11 @@
  * It models the behaviour the resources depend on: Droplets that take a few
  * polls to become active, a VPC that cannot be deleted while it has members,
  * and duplicate SSH keys being rejected.
+ *
+ * MicroVMs behave as the live API did on 2026-12-01: "creating" for a few
+ * polls, then "running" with an endpoint; unique names in a region; only the
+ * listed size pairs; a delete refused while creating; "terminating" for one
+ * read after a delete, then 404; access tokens whose value is shown once.
  */
 import * as DigitalOcean from "@distilled.cloud/digitalocean";
 import * as Effect from "effect/Effect";
@@ -22,6 +27,16 @@ export interface FakeDigitalOcean {
   readonly firewalls: Map<string, Json>;
   readonly droplets: Map<number, Json>;
   readonly records: Map<number, Json>;
+  readonly microvms: Map<string, Json>;
+  /** MicroVM id -> its live access tokens. */
+  readonly microvmTokens: Map<string, Json[]>;
+  /**
+   * The live API answered 405 to every MicroVM update on 2026-12-01, though
+   * the update is documented. Set this to answer the same way.
+   */
+  refuseMicrovmUpdates: boolean;
+  /** MicroVMs created from now on end up "failed" instead of "running". */
+  failMicrovms: boolean;
   /** Tags, which the real API creates when a Droplet is created with one. */
   readonly tags: Set<string>;
   /** Every request so far, as "METHOD /path". */
@@ -40,6 +55,13 @@ export const makeFakeDigitalOcean = (options: { pollsUntilActive?: number } = {}
   const droplets = new Map<number, Json>();
   const records = new Map<number, Json>();
   const tags = new Set<string>();
+  const microvms = new Map<string, Json>();
+  const microvmTokens = new Map<string, Json[]>();
+  const flags = { refuseMicrovmUpdates: false, failMicrovms: false };
+  /** MicroVM id -> GETs left before it leaves "creating". */
+  const microvmPending = new Map<string, number>();
+  /** Deleted MicroVM ids that still answer one GET with "terminating". */
+  const microvmLeaving = new Map<string, Json>();
   const calls: string[] = [];
   /** Droplet id -> GETs left before it reports "active". */
   const pending = new Map<number, number>();
@@ -226,6 +248,126 @@ export const makeFakeDigitalOcean = (options: { pollsUntilActive?: number } = {}
       if (method === "DELETE") return records.delete(record.id), { status: 204, body: undefined };
     }
 
+    // MicroVMs
+    const microvmView = (vm: Json): Json => {
+      const creating = (microvmPending.get(vm.id) ?? 0) > 0;
+      const state = creating ? "creating" : vm._fails ? "failed" : vm._state;
+      const { _fails, _state, _environment, ...shown } = vm;
+      return {
+        ...shown,
+        state,
+        ...(state === "failed" ? { failure_reason: "image pull failed" } : {}),
+        urls: [
+          creating || state === "failed"
+            ? { id: `url-${vm.id}`, port: vm._port, default: true, status: "PENDING" }
+            : { id: `url-${vm.id}`, hostname: `${vm.id}.${vm.region}.microvm.ondigitalocean.com`, port: vm._port, default: true, status: "ACTIVE" },
+        ],
+      };
+    };
+    const microvmError = (status: number, code: string, message: string) => ({ status, body: { code, message } });
+    if (path === "/v2/microvms" && method === "GET") {
+      const tag = query.get("tag_name");
+      const region = query.get("region");
+      const name = query.get("name")?.toLowerCase();
+      const matching = [...microvms.values()].filter(
+        (vm) =>
+          (!tag || vm.tags.includes(tag)) &&
+          (!region || vm.region === region) &&
+          (!name || vm.name.toLowerCase().includes(name)),
+      );
+      return list("microvms", matching.map(microvmView));
+    }
+    if (path === "/v2/microvms" && method === "POST") {
+      const size = body.size ?? {};
+      if (![1, 2, 4, 8, 16].includes(size.cpu) || size.memory !== size.cpu * 2048) {
+        return microvmError(400, "INVALID_SIZE", "no supported size matches the requested resources");
+      }
+      if ([...microvms.values()].some((vm) => vm.name === body.name && vm.region === body.region)) {
+        return microvmError(409, "ALREADY_EXISTS", "already exists");
+      }
+      const id = `mvm-${nextId++}`;
+      const vm = {
+        id,
+        name: body.name,
+        region: body.region,
+        size: { ...size, disk: 50 },
+        source: body.source,
+        networking: "public",
+        auto_pause: { enabled: true, idle_timeout: body.auto_pause?.idle_timeout ?? "5m0s" },
+        auto_resume: true,
+        ports: [body.http_port ?? 8080],
+        tags: body.tags ?? [],
+        created_at: "2026-12-01T00:00:00Z",
+        _port: body.http_port ?? 8080,
+        _state: "running",
+        _fails: flags.failMicrovms,
+        // Kept for assertions; the real API never returns these.
+        _environment: body.environment,
+      };
+      microvms.set(id, vm);
+      microvmTokens.set(id, []);
+      microvmPending.set(id, options.pollsUntilActive ?? 2);
+      return { status: 201, body: { microvm: microvmView(vm) } };
+    }
+    if ((m = path.match(/^\/v2\/microvms\/([^/]+)$/))) {
+      const id = m[1]!;
+      const vm = microvms.get(id);
+      if (!vm) {
+        const leaving = microvmLeaving.get(id);
+        if (leaving && method === "GET") {
+          microvmLeaving.delete(id);
+          return { status: 200, body: { microvm: { ...microvmView(leaving), state: "terminating" } } };
+        }
+        // The live API answers 204 to a second delete.
+        if (method === "DELETE") return { status: 204, body: undefined };
+        return microvmError(404, "NOT_FOUND", "MicroVM not found");
+      }
+      if (method === "GET") {
+        microvmPending.set(id, (microvmPending.get(id) ?? 0) - 1);
+        return { status: 200, body: { microvm: microvmView(vm) } };
+      }
+      if (method === "PATCH") {
+        if (flags.refuseMicrovmUpdates) return { status: 405, body: undefined };
+        const allowed = ["name", "tags", "auto_pause"];
+        if (Object.keys(body).some((key) => !allowed.includes(key))) {
+          return microvmError(400, "INVALID_ARGUMENT", "only name, tags and auto_pause can change");
+        }
+        Object.assign(vm, { name: body.name ?? vm.name, tags: body.tags ?? vm.tags });
+        return { status: 200, body: { microvm: microvmView(vm) } };
+      }
+      if (method === "DELETE") {
+        if ((microvmPending.get(id) ?? 0) > 0) {
+          return microvmError(400, "FAILED_PRECONDITION", "MicroVM is being created");
+        }
+        microvms.delete(id);
+        microvmTokens.delete(id);
+        microvmLeaving.set(id, vm);
+        return { status: 204, body: undefined };
+      }
+    }
+    if ((m = path.match(/^\/v2\/microvms\/([^/]+)\/access_tokens$/))) {
+      const tokens = microvmTokens.get(m[1]!);
+      if (!tokens) return microvmError(404, "NOT_FOUND", "MicroVM not found");
+      if (method === "GET") {
+        return { status: 200, body: { access_tokens: tokens.map(({ token, ...shown }) => shown) } };
+      }
+      if (method === "POST") {
+        if (tokens.some((t) => t.name === body.name)) return microvmError(409, "ALREADY_EXISTS", "already exists");
+        if (tokens.length >= 10) return microvmError(400, "FAILED_PRECONDITION", "too many access tokens");
+        const id = `tok-${nextId++}`;
+        const token = { id, micro_vm_id: m[1]!, name: body.name, created_at: "2026-12-01T00:00:00Z", token: `doo_v1_${id}` };
+        tokens.push(token);
+        return { status: 201, body: { access_token: token } };
+      }
+    }
+    if ((m = path.match(/^\/v2\/microvms\/([^/]+)\/access_tokens\/([^/]+)$/)) && method === "DELETE") {
+      const tokens = microvmTokens.get(m[1]!);
+      const at = tokens?.findIndex((t) => t.id === m![2]) ?? -1;
+      if (!tokens || at < 0) return microvmError(404, "NOT_FOUND", "access token not found");
+      tokens.splice(at, 1);
+      return { status: 204, body: undefined };
+    }
+
     return { status: 501, body: { id: "not_implemented", message: `fake API has no ${method} ${path}` } };
   };
 
@@ -256,6 +398,20 @@ export const makeFakeDigitalOcean = (options: { pollsUntilActive?: number } = {}
     droplets,
     records,
     tags,
+    microvms,
+    microvmTokens,
+    get refuseMicrovmUpdates() {
+      return flags.refuseMicrovmUpdates;
+    },
+    set refuseMicrovmUpdates(value: boolean) {
+      flags.refuseMicrovmUpdates = value;
+    },
+    get failMicrovms() {
+      return flags.failMicrovms;
+    },
+    set failMicrovms(value: boolean) {
+      flags.failMicrovms = value;
+    },
     calls,
     writes: () => calls.filter((c) => !c.startsWith("GET ")),
     clearCalls: () => void (calls.length = 0),
