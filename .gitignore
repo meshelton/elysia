@@ -11,3 +11,4 @@ id_ed25519*
 target/
 coverage/
 .DS_Store
+.claude/worktrees/

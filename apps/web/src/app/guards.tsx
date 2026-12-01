@@ -8,10 +8,10 @@ import { loginPathWithNext } from "./format.ts";
 /** A page-sized message for the moments there is no page to show. */
 export function Notice({ title, children }: { title: string; children?: ReactNode }) {
   return (
-    <main className="notice">
+    <section className="notice">
       <h1>{title}</h1>
       {children}
-    </main>
+    </section>
   );
 }
 

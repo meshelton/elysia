@@ -47,6 +47,7 @@ export function Layout() {
           {signOutError}
         </p>
       )}
+      {/* The one main landmark for pages inside the layout: those pages use a div or section. */}
       <main>
         <Outlet />
       </main>

@@ -13,11 +13,11 @@ import { StorageSection } from "./Storage.tsx";
  */
 export function AdminPage() {
   return (
-    <main className="admin">
+    <div className="admin">
       <h1>Admin</h1>
       <StorageSection />
       <PeopleSection />
       <InvitesSection />
-    </main>
+    </div>
   );
 }

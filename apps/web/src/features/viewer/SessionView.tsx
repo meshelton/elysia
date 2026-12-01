@@ -61,36 +61,36 @@ export function SessionView({ sessionId, deps }: { sessionId: string; deps: View
 
   if (load.state === "loading") {
     return (
-      <main className="viewer-page">
+      <div className="viewer-page">
         <p role="status">Loading session…</p>
-      </main>
+      </div>
     );
   }
   if (load.state === "notFound") {
     return (
-      <main className="viewer-page">
+      <div className="viewer-page">
         {back}
         <h2>Session not found</h2>
         <p className="viewer-muted">It does not exist, or it was deleted.</p>
-      </main>
+      </div>
     );
   }
   if (load.state === "error") {
     return (
-      <main className="viewer-page">
+      <div className="viewer-page">
         {back}
         <h2>Could not load the session</h2>
         <p className="viewer-error" role="alert">
           {load.message}
         </p>
         {retry}
-      </main>
+      </div>
     );
   }
 
   const { session } = load;
   return (
-    <main className="viewer-page">
+    <div className="viewer-page">
       {back}
       <h2>{session.title}</h2>
       {session.status === "ready" ? (
@@ -102,6 +102,6 @@ export function SessionView({ sessionId, deps }: { sessionId: string; deps: View
           {retry}
         </>
       )}
-    </main>
+    </div>
   );
 }
