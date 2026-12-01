@@ -1,0 +1,84 @@
+/*
+ * The site's look, as variables every page uses. The shell imports this file
+ * once; feature styles refer to the variables and never hard-code a colour.
+ * Dark by default, like the current site.
+ */
+:root {
+  --bg: #0f1115;
+  --surface: #181b22;
+  --surface-raised: #20242d;
+  --border: #2c313c;
+  --text: #e8eaf0;
+  --text-muted: #9aa3b2;
+  --accent: #5b9dff;
+  --accent-text: #0b1220;
+  --danger: #ff6b6b;
+  --success: #4cd08a;
+  --warning: #ffc857;
+  --radius: 8px;
+  --gap: 12px;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 15px/1.5 var(--font);
+}
+
+a {
+  color: var(--accent);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 12px;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+button.danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+input,
+select,
+textarea {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 10px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

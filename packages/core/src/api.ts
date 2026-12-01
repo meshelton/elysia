@@ -8,7 +8,7 @@
 import * as Context from "effect/Context";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
-import { Forbidden, NotFound, Unauthorized } from "effect/http-api/HttpApiError";
+import { BadRequest, Forbidden, NotFound, Unauthorized } from "effect/http-api/HttpApiError";
 import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as HttpApiMiddleware from "effect/http-api/HttpApiMiddleware";
 import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
@@ -43,6 +43,21 @@ export class AdminOnly extends HttpApiMiddleware.Service<AdminOnly, { provides: 
   { error: [Unauthorized, Forbidden] },
 ) {}
 
+/**
+ * Sign-up is invite-only. The sign-up request to BetterAuth
+ * (`POST /api/auth/sign-up/email`) must carry the invite's one-time token in
+ * this header; without a valid one it is refused.
+ */
+export const INVITE_HEADER = "x-invite-token";
+
+/**
+ * `NotFound`: the thing does not exist or was deleted. `BadRequest`: the
+ * request is well-formed but makes no sense for the thing's current state
+ * (a marker past the end of the session, a clip whose out point is before
+ * its in point, renaming something already deleted).
+ */
+const changeErrors = [NotFound, BadRequest];
+
 const sessionId = { sessionId: Id };
 const clipId = { clipId: Id };
 
@@ -64,7 +79,7 @@ export const SessionsApi = HttpApiGroup.make("sessions")
       params: sessionId,
       payload: MarkerRequest,
       success: Marker,
-      error: NotFound,
+      error: changeErrors,
     }),
   )
   .middleware(Authenticated);
@@ -76,7 +91,7 @@ export const ClipsApi = HttpApiGroup.make("clips")
       params: sessionId,
       payload: ClipRequest,
       success: ClipSummary,
-      error: NotFound,
+      error: changeErrors,
     }),
   )
   .add(HttpApiEndpoint.get("get", "/api/clips/:clipId", { params: clipId, success: ClipSummary, error: NotFound }))
@@ -85,7 +100,7 @@ export const ClipsApi = HttpApiGroup.make("clips")
       params: clipId,
       payload: Schema.Struct({ public: Schema.Boolean }),
       success: ClipSummary,
-      error: NotFound,
+      error: changeErrors,
     }),
   )
   .middleware(Authenticated);
@@ -104,7 +119,7 @@ export const AdminApi = HttpApiGroup.make("admin")
       params: sessionId,
       payload: rename,
       success: SessionSummary,
-      error: NotFound,
+      error: changeErrors,
     }),
   )
   .add(
@@ -119,7 +134,7 @@ export const AdminApi = HttpApiGroup.make("admin")
       params: clipId,
       payload: rename,
       success: ClipSummary,
-      error: NotFound,
+      error: changeErrors,
     }),
   )
   .add(
