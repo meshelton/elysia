@@ -164,6 +164,9 @@ export const getSession = (sql: SqlClient, id: Id): Effect.Effect<SessionDetailR
         markers: markers.map(
           (row): Marker => ({ markerId: row.marker_id as Id, at: row.at_seconds, label: row.label, source: row.source }),
         ),
+        // PHASE 3 STUB: replaced by the package that implements this contract.
+        matches: [],
+        recordedTracks: [],
       };
     }),
   );

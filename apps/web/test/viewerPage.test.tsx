@@ -45,6 +45,7 @@ const session = (more: Partial<SessionDetail> = {}): SessionDetail => ({
   status: "ready",
   duration: 3600,
   clipCount: 0,
+  matches: [],
   tracks: [
     track(GAME, "game", "Switch", { hasAudio: true, fps: 60 }),
     track(CAM_A, "camera", "Ana", { offset: 0.5 }),

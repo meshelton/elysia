@@ -8,18 +8,20 @@
 import * as Context from "effect/Context";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiEndpoint from "effect/http-api/HttpApiEndpoint";
-import { BadRequest, Forbidden, NotFound, Unauthorized } from "effect/http-api/HttpApiError";
+import { BadRequest, Forbidden, NotFound, ServiceUnavailable, Unauthorized } from "effect/http-api/HttpApiError";
 import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as HttpApiMiddleware from "effect/http-api/HttpApiMiddleware";
 import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
 import * as Schema from "effect/Schema";
 import { Title } from "./events/common.ts";
 import { Id } from "./ids.ts";
+import { LiveJoin, LiveStatus } from "./live.ts";
 import {
   AdminOverview,
   ClipRequest,
   ClipSummary,
   Invite,
+  Match,
   MarkerRequest,
   Marker,
   Role,
@@ -171,9 +173,59 @@ export const AdminApi = HttpApiGroup.make("admin")
   )
   .middleware(AdminOnly);
 
+/**
+ * The live room. `ServiceUnavailable` means the media server is off;
+ * `NotFound` means nothing is being recorded right now.
+ */
+export const LiveApi = HttpApiGroup.make("live")
+  .add(HttpApiEndpoint.get("status", "/api/live", { success: LiveStatus }))
+  .add(
+    // Makes the night's room if there is none yet, and a token for this user in it.
+    HttpApiEndpoint.post("join", "/api/live/join", { success: LiveJoin, error: ServiceUnavailable }),
+  )
+  .add(
+    // "Clip that!": a marker at this moment. The server stamps the time.
+    HttpApiEndpoint.post("clipThat", "/api/live/markers", {
+      payload: Schema.Struct({ label: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(100))) }),
+      success: Marker,
+      error: changeErrors,
+    }),
+  )
+  .add(
+    // "New match": a match that starts now. Ends the match in progress, if any.
+    HttpApiEndpoint.post("startMatch", "/api/live/matches", {
+      payload: Schema.Struct({ mode: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(40))) }),
+      success: Match,
+      error: changeErrors,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("endMatch", "/api/live/matches/:matchId/end", {
+      params: { matchId: Id },
+      success: Match,
+      error: changeErrors,
+    }),
+  )
+  .middleware(Authenticated);
+
+export const LiveAdminApi = HttpApiGroup.make("liveAdmin")
+  .add(
+    // "Stop for the night": ends the session and closes the room for everyone.
+    HttpApiEndpoint.post("end", "/api/live/end", { success: HttpApiSchema.NoContent, error: changeErrors }),
+  )
+  .middleware(AdminOnly);
+
+/**
+ * LiveKit posts its webhooks here. It is not part of the typed API: the
+ * server checks LiveKit's signature over the raw body instead of a session.
+ */
+export const LIVEKIT_WEBHOOK_PATH = "/api/webhooks/livekit";
+
 export const Api = HttpApi.make("SmashClips")
   .add(AccountApi)
   .add(SessionsApi)
   .add(ClipsApi)
   .add(PublicApi)
-  .add(AdminApi);
+  .add(AdminApi)
+  .add(LiveApi)
+  .add(LiveAdminApi);

@@ -18,7 +18,7 @@ import type { EventStoreError } from "./EventStore.ts";
 
 /** The thing does not exist, or has been deleted. */
 export class NotFound extends Schema.TaggedError<NotFound>()("NotFound", {
-  kind: Schema.Literals(["session", "clip", "player"]),
+  kind: Schema.Literals(["session", "clip", "player", "match"]),
   id: Schema.String,
 }) {}
 
@@ -40,12 +40,27 @@ export interface SessionCommandsShape {
     input: { sessionId: Id; title: string; startedAt: Date; moduleId?: string },
     context: CommandContext,
   ) => Effect.Effect<void, Rejected | EventStoreError>;
+  /**
+   * A feed started in the live room. Starts nothing by itself: the session
+   * must exist. Publishing the same feed id again records nothing.
+   */
+  readonly publishFeed: (
+    sessionId: Id,
+    input: { feedId: Id; kind: TrackKind; ownerUserId: string; ownerName: string; label: string },
+    context: CommandContext,
+  ) => Effect.Effect<void, CommandError>;
+  /**
+   * A finished recording. `kind`, `label` and `ownerUserId` may be left out
+   * when a feed was published with `feedId` equal to this `trackId`: they are
+   * then taken from that feed. Without such a feed, leaving out `kind` or
+   * `label` is `Rejected`.
+   */
   readonly recordTrack: (
     sessionId: Id,
     input: {
       trackId: Id;
-      kind: TrackKind;
-      label: string;
+      kind?: TrackKind;
+      label?: string;
       ownerUserId?: string;
       startedAt: Date;
       endedAt: Date;
@@ -104,6 +119,18 @@ export interface ClipCommandsShape {
 }
 
 export class ClipCommands extends Context.Service<ClipCommands, ClipCommandsShape>()("SmashClips.ClipCommands") {}
+
+export interface MatchCommandsShape {
+  /** `startedAt` is seconds on the session's timeline. */
+  readonly start: (
+    input: { matchId: Id; sessionId: Id; startedAt: number; mode?: string },
+    context: CommandContext,
+  ) => Effect.Effect<void, Rejected | EventStoreError>;
+  /** `endedAt` must be after the match's start. Ending an ended match is `Rejected`. */
+  readonly end: (matchId: Id, input: { endedAt: number }, context: CommandContext) => Effect.Effect<void, CommandError>;
+}
+
+export class MatchCommands extends Context.Service<MatchCommands, MatchCommandsShape>()("SmashClips.MatchCommands") {}
 
 export interface PlayerCommandsShape {
   readonly register: (

@@ -48,6 +48,8 @@ const session: SessionDetailRecord = {
   clipCount: 0,
   tracks: [gameTrack, camTrack],
   markers: [],
+  matches: [],
+  recordedTracks: [],
 };
 const clipOf = (overrides: Partial<ClipRecord> = {}): ClipRecord => ({
   id: newId(),
@@ -89,6 +91,8 @@ const readModelsOf = (clips: ReadonlyArray<ClipRecord>, sessions: ReadonlyArray<
   const service: ReadModelsShape = {
     listSessions: unused,
     getSession: (id) => Effect.succeed(sessions.find((candidate) => candidate.id === id)),
+    listSessionsWithStatus: () => unused,
+    getMatch: () => unused,
     listClips: () => unused,
     getClip: (id) =>
       Effect.sync(() => (++lookups.clip <= state.hiddenFor ? undefined : clips.find((candidate) => candidate.id === id))),

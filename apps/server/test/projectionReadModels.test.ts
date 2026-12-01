@@ -118,6 +118,8 @@ describe("sessions", () => {
           clipCount: 0,
           tracks: [],
           markers: [],
+          matches: [],
+          recordedTracks: [],
         });
         expect(yield* read.getSession(newId())).toBeUndefined();
       }),

@@ -136,6 +136,8 @@ const freshWorld = () => {
           clipCount: 3,
           tracks,
           markers,
+          matches: [],
+          recordedTracks: [],
         },
       ],
       [
@@ -148,6 +150,8 @@ const freshWorld = () => {
           clipCount: 0,
           tracks: [],
           markers: [],
+          matches: [],
+          recordedTracks: [],
         },
       ],
     ]),
@@ -256,6 +260,7 @@ const unused = () => Effect.die("not used by the HTTP server");
 
 const sessionCommandsFake: SessionCommandsShape = {
   start: unused,
+  publishFeed: unused,
   recordTrack: unused,
   end: unused,
   assemble: unused,
@@ -318,6 +323,8 @@ const readModelsFake: ReadModelsShape = {
     reading(() => [...world.sessions.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt))),
   ),
   getSession: (id) => reading(() => world.sessions.get(id)),
+  listSessionsWithStatus: () => Effect.succeed([]),
+  getMatch: () => Effect.succeed(undefined),
   listClips: (sessionId) => reading(() => [...world.clips.values()].filter((clip) => clip.sessionId === sessionId)),
   getClip: (id) => reading(() => world.clips.get(id)),
   getPlayerByUser: () => Effect.succeed(undefined),

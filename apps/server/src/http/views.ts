@@ -96,6 +96,13 @@ export const sessionDetail = <E>(
     return {
       ...sessionSummary(record),
       tracks,
+      matches: record.matches.map((match) => ({
+        id: match.id,
+        sessionId: match.sessionId,
+        startedAt: match.startedAt,
+        ...(match.endedAt === undefined ? {} : { endedAt: match.endedAt }),
+        ...(match.mode === undefined ? {} : { mode: match.mode }),
+      })),
       markers: record.markers.map((marker) => ({
         markerId: marker.markerId,
         at: marker.at,

@@ -31,6 +31,7 @@ const recordingCommands = (failOn?: string) => {
       : Effect.sync(() => void calls.push({ command, sessionId, input, context }));
   const commands: SessionCommandsShape = {
     start: (input, context) => note("start", input.sessionId, input, context),
+    publishFeed: (sessionId, input, context) => note("publishFeed", sessionId, input, context),
     recordTrack: (sessionId, input, context) => note("recordTrack", sessionId, input, context),
     addMarker: (sessionId, input, context) => Effect.as(note("addMarker", sessionId, input, context), newId()),
     end: (sessionId, input, context) => note("end", sessionId, input, context),

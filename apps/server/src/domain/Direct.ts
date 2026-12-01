@@ -10,7 +10,9 @@ import { newId, type Id } from "@smash-clips/core";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { ClipCommands, PlayerCommands, Rejected, SessionCommands, type CommandContext, type CommandError } from "../services/Commands.ts";
+import { ClipCommands, PlayerCommands, Rejected, SessionCommands, type CommandContext, type CommandError,
+  MatchCommands,
+} from "../services/Commands.ts";
 import { EventStore, type EventStoreError, type EventStoreShape } from "../services/EventStore.ts";
 import { clipLogic } from "./clip.ts";
 import type { Logic } from "./decision.ts";
@@ -40,8 +42,16 @@ export const SessionCommandsDirect: Layer.Layer<SessionCommands, never, EventSto
     return {
       start: (input, context) =>
         run(input.sessionId, sessionLogic, { type: "start", ...input }, context).pipe(Effect.asVoid, neverNotFound),
-      recordTrack: (sessionId, input, context) =>
-        run(sessionId, sessionLogic, { type: "recordTrack", ...input }, context).pipe(Effect.asVoid),
+      // PHASE 3 STUB: replaced by the package that implements this contract.
+      publishFeed: () => Effect.die("SessionCommands.publishFeed is not implemented yet"),
+      recordTrack: (sessionId, input, context) => {
+        // PHASE 3 STUB: replaced by the package that implements this contract. (kind and label taken from the published feed)
+        const { kind, label } = input;
+        if (kind === undefined || label === undefined) {
+          return Effect.fail(new Rejected({ reason: "recordTrack without kind and label is not implemented yet" }));
+        }
+        return run(sessionId, sessionLogic, { type: "recordTrack", ...input, kind, label }, context).pipe(Effect.asVoid);
+      },
       addMarker: (sessionId, input, context) =>
         // A fresh id every call; on a retry the stored marker's id is returned instead.
         run(sessionId, sessionLogic, { type: "addMarker", markerId: newId(), ...input }, context).pipe(
@@ -100,3 +110,9 @@ export const PlayerCommandsDirect: Layer.Layer<PlayerCommands, never, EventStore
     };
   }),
 );
+
+// PHASE 3 STUB: replaced by the package that implements this contract.
+export const MatchCommandsDirect: Layer.Layer<MatchCommands, never, EventStore> = Layer.succeed(MatchCommands, {
+  start: () => Effect.die("MatchCommands.start is not implemented yet"),
+  end: () => Effect.die("MatchCommands.end is not implemented yet"),
+});

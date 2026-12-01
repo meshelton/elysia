@@ -88,10 +88,24 @@ export const ClipSummary = Schema.Struct({
 });
 export type ClipSummary = typeof ClipSummary.Type;
 
+/** One game within a session. Started by the "new match" button or, later, by a detector. */
+export const Match = Schema.Struct({
+  id: Id,
+  sessionId: Id,
+  /** Seconds on the session's timeline. */
+  startedAt: Seconds,
+  /** Absent while the match is still being played. */
+  endedAt: Schema.optionalKey(Seconds),
+  mode: Schema.optionalKey(Schema.String),
+});
+export type Match = typeof Match.Type;
+
 export const SessionDetail = Schema.Struct({
   ...SessionSummary.fields,
   tracks: Schema.Array(TrackView),
   markers: Schema.Array(Marker),
+  /** In order of start time. */
+  matches: Schema.Array(Match),
   clips: Schema.Array(ClipSummary),
 });
 export type SessionDetail = typeof SessionDetail.Type;

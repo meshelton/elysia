@@ -27,6 +27,7 @@ import { ClipCommands, NotFound as CommandNotFound, SessionCommands } from "../s
 import { MediaStore, mediaKeys, type MediaStoreError } from "../services/MediaStore.ts";
 import { ReadModels } from "../services/ReadModels.ts";
 import { answering, ApiNotFound, BadRequest } from "./errors.ts";
+import { LiveHandlersLive } from "./live.ts";
 import {
   clipSummary,
   requestedClip,
@@ -282,4 +283,4 @@ export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
 );
 
 /** Every group's handlers. Needs the services they call and both access checks. */
-export const HandlersLive = Layer.mergeAll(AccountLive, SessionsLive, ClipsLive, PublicLive, AdminLive);
+export const HandlersLive = Layer.mergeAll(AccountLive, SessionsLive, ClipsLive, PublicLive, AdminLive, LiveHandlersLive);

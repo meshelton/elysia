@@ -34,6 +34,10 @@ export const makeReadModels: Effect.Effect<ReadModelsShape, never, SqlClient | P
     return {
       listSessions: readError(listSessions(sql)),
       getSession: (id) => readError(getSession(sql, id)),
+      // PHASE 3 STUB: replaced by the package that implements this contract.
+      listSessionsWithStatus: (status) =>
+        readError(listSessions(sql)).pipe(Effect.map((all) => all.filter((s) => s.status === status).reverse())),
+      getMatch: () => Effect.succeed(undefined),
       listClips: (sessionId) => readError(listClips(sql, sessionId)),
       getClip: (id) => readError(getClip(sql, id)),
       getPlayerByUser: (userId) => readError(getPlayerByUser(sql, userId)),
