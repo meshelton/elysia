@@ -283,6 +283,22 @@ importers:
         specifier: 'catalog:'
         version: 7.0.2
 
+  packages/modules/stub:
+    dependencies:
+      '@smash-clips/core':
+        specifier: workspace:*
+        version: link:../../core
+      effect:
+        specifier: 'catalog:'
+        version: 4.1.7
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.11
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+
 packages:
 
   '@alchemy.run/docker@2.0.0-beta.87':
