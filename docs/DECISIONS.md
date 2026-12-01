@@ -327,3 +327,20 @@ The companion is in `companion/`: a Rust library with all the logic (`core/`), a
 - Linux: the Flatpak (`flatpak run --socket=x11 --env=QT_QPA_PLATFORM=xcb`), a real Wayland desktop, a real tray (`--minimize-to-tray` had no tray to go to in Docker), and the fallback to the desktop's own "share a window" dialog when OBS has no window list.
 - Any OBS other than 33.0.3. The `global.ini` path for OBS 30.0 and 30.1 is from the source only.
 - An OBS that opens on a dialog (after a crash, or a first start on macOS). The companion then says OBS did not answer and leaves it open.
+
+## D31. Deploy testing of the live room, clips and OBS feeds; Discord sign-in dropped (2026-12-01)
+
+**Discord sign-in is dropped for now** (the user, 2026-12-01: "we can deprio discord sign ups entirely"). Email and password is the way in, as built in phase 2 (D20). Sign-up stays invite-only through an admin's invite link: an open sign-up form would let anyone into the archive. Decided alone; to confirm.
+
+**The media server is `s-4vcpu-8gb-intel`.** NYC3 stopped offering `s-4vcpu-8gb-amd` (D8) on 2026-12-01 and the deploy failed with "Size is not available in this region".
+
+**Checked on the deployed stack** (`clips.elysia.game`, `live.elysia.game`), which until now had only run phase 2:
+
+- `apps/web/e2e/live.mjs --feeds 2`: a whole night with camera, mic and two game feeds; ready 61 s after stopping; a clip in 5 s; a side-by-side clip from the page.
+- `apps/web/e2e/live-two.mjs`: two people, every step.
+- `apps/web/e2e/obs-feed.mjs`: ffmpeg over WHIP through Caddy's `/w`; passed on three of four runs.
+- `companion/docker/run.sh site '<link>'`: the real companion and OBS 33.0.3 (Linux, in Docker) from a link the deployed site handed out: 40 s at 8 Mbit/s, no dropped frames, recorded as a 1920x1080 game track in the assembled session.
+
+**Seen once, not explained:** on the first WHIP stream after the deploy (from ffmpeg) the sound was recorded and the picture never arrived. Four later streams, one of them from OBS, were whole. ffmpeg's WHIP output is new and may be the cause; watch for it with OBS.
+
+**The Windows companion is built by GitHub Actions** (`.github/workflows/companion.yml`), because it cannot be built on Linux. The repository is public, so this costs nothing. The installer is unsigned.

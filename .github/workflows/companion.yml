@@ -1,0 +1,50 @@
+# Builds the capture companion for Windows and runs its tests there.
+# Windows is the companion's main platform and cannot be built on the Linux
+# machine the rest of the project is developed on.
+#
+# The installer is unsigned, so Windows SmartScreen warns on first run.
+name: Companion (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "companion/**"
+      - ".github/workflows/companion.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    defaults:
+      run:
+        working-directory: companion
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal
+          rustup default 1.94.0
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+            companion/target
+          key: companion-windows-${{ hashFiles('companion/Cargo.lock') }}
+      - name: Tests
+        run: cargo test --locked
+      - name: Tauri command line
+        shell: bash
+        run: command -v cargo-tauri || cargo install tauri-cli --version "=2.13.0" --locked
+      - name: Installer
+        working-directory: companion/app
+        run: cargo tauri build --bundles nsis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smash-clips-companion-windows
+          path: companion/target/release/bundle/nsis/*.exe
+          if-no-files-found: error

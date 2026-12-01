@@ -4,6 +4,10 @@
 #   companion/docker/run.sh          OBS sends its offer to a fake WHIP endpoint
 #   companion/docker/run.sh live     OBS goes properly live into a LiveKit
 #                                    Ingress started here, on a private network
+#   companion/docker/run.sh site '<link>' [seconds]
+#                                    the companion and OBS against a real site:
+#                                    the link is what "Go live with OBS" on the
+#                                    room page hands out (smashclips://feed?…)
 #
 # Nothing is installed on this machine and no ports are opened on it. Images
 # and containers are named sc-companion-*; containers and the network are
@@ -34,6 +38,16 @@ echo "building the OBS image"
 $DOCKER build -q -t "$IMAGE" docker >/dev/null
 
 RUN_ARGS=(--rm --name sc-companion-obs-run -v "$BIN:/companion:ro")
+
+if [ "$MODE" = site ]; then
+  [ -n "${2:-}" ] || { echo "usage: $0 site '<link>' [seconds]" >&2; exit 1; }
+  cp docker/real-site.sh "$BIN/" && chmod a+rx "$BIN/real-site.sh"
+  set +e
+  $DOCKER run "${RUN_ARGS[@]}" -e "LINK=$2" -e "FOR=${3:-40}" "$IMAGE" bash /companion/real-site.sh
+  STATUS=$?
+  rm -rf "$BIN"
+  exit $STATUS
+fi
 
 if [ "$MODE" = live ]; then
   # A LiveKit server, Redis and Ingress of our own. Development keys only.
