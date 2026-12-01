@@ -140,8 +140,14 @@ export const makeRegistry = <const Definitions extends ReadonlyArray<EventDefini
         return fail(`written with schema version ${event.meta.schemaVersion}, newer than ${definition.version}`);
       }
       let payload = event.payload;
-      for (let version = event.meta.schemaVersion; version < definition.version; version++) {
-        payload = definition.upcast[version]!(payload);
+      try {
+        for (let version = event.meta.schemaVersion; version < definition.version; version++) {
+          payload = definition.upcast[version]!(payload);
+        }
+      } catch (error) {
+        // An upcaster met an old payload it did not expect. That is a failure
+        // to decode this event, not a crash of whoever is reading the log.
+        return fail(`upcasting failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       return Schema.decodeUnknownEffect(definition.schema)(payload).pipe(
         Effect.map((decoded) => ({ ...event, payload: decoded }) as DecodedEvent<Definitions[number]>),

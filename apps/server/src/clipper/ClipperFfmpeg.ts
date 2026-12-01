@@ -70,6 +70,9 @@ export const runProgram = (command: string, args: ReadonlyArray<string>): Effect
     );
   });
 
+/** Removes the query string, which carries the signature, from every link in a text. */
+export const redactLinks = (text: string): string => text.replace(/(https?:\/\/[^\s?"']+)\?[^\s"']*/gi, "$1?<redacted>");
+
 /** The last line of a log tail that says something, for a one-line error message. */
 export const lastLine = (tail: string): string | undefined =>
   tail
@@ -113,9 +116,12 @@ export const makeClipperFfmpeg = (options: ClipperFfmpegOptions = {}): ClipperSh
         });
         const encode = yield* runProgram(ffmpeg, args);
         if (encode.code !== 0) {
+          // ffmpeg names its inputs when one fails, and the inputs are signed
+          // links to originals. Keep the link's path, drop its signature.
+          const tail = redactLinks(encode.tail);
           return yield* new ClipRenderError({
-            message: `ffmpeg failed: ${lastLine(encode.tail) ?? `exit code ${encode.code}`}`,
-            detail: encode.tail,
+            message: `ffmpeg failed: ${lastLine(tail) ?? `exit code ${encode.code}`}`,
+            detail: tail,
           });
         }
 

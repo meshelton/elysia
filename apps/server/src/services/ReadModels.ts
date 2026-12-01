@@ -95,6 +95,10 @@ export interface ReadModelsShape {
   /** Newest first. */
   readonly listClips: (sessionId: Id) => Effect.Effect<ReadonlyArray<ClipRecord>, ReadModelError>;
   readonly getClip: (id: Id) => Effect.Effect<ClipRecord | undefined, ReadModelError>;
+  /** Clips with this status across all sessions, oldest first. */
+  readonly listClipsWithStatus: (
+    status: ClipRecord["status"],
+  ) => Effect.Effect<ReadonlyArray<ClipRecord>, ReadModelError>;
   readonly getPlayerByUser: (userId: string) => Effect.Effect<PlayerRecord | undefined, ReadModelError>;
   /**
    * Resolves once the projections have applied the log up to `globalSeq`, so

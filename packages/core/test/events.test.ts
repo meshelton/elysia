@@ -138,3 +138,22 @@ describe("upcasting", () => {
     ).toThrow(/no upcaster from 2/);
   });
 });
+
+describe("an upcaster that throws", () => {
+  const Renamed = defineEvent("Renamed", {
+    version: 2,
+    schema: Schema.Struct({ title: Schema.String }),
+    upcast: { 1: (old: { name: string }) => ({ title: old.name.trim() }) },
+  });
+  const registry = makeRegistry([Renamed]);
+
+  it("fails to decode that event instead of crashing the reader", async () => {
+    // A version 1 payload without the field the upcaster reads.
+    const exit = await Effect.runPromiseExit(
+      registry.decode(stored({ type: "Renamed", payload: {}, meta: { schemaVersion: 1, cause: user } })),
+    );
+    expect(exit._tag).toBe("Failure");
+    expect(JSON.stringify(exit)).toContain("EventDecodeError");
+    expect(JSON.stringify(exit)).toContain("upcasting failed");
+  });
+});

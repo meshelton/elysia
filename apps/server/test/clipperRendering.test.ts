@@ -5,6 +5,7 @@
  * and a stand-in where only the bookkeeping is under test.
  */
 import { newId, type AssembledTrack, type Id } from "@smash-clips/core";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -12,12 +13,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  renderTimeLimit,
   chooseTracks,
   fileNameFor,
   makeClipRenderingInProcess,
   toRenderRequest,
 } from "../src/clipper/ClipRenderingInProcess.ts";
-import { makeClipperFfmpeg } from "../src/clipper/ClipperFfmpeg.ts";
+import { buildFfmpegArgs } from "../src/clipper/args.ts";
+import { makeClipperFfmpeg, redactLinks } from "../src/clipper/ClipperFfmpeg.ts";
 import { makeVideo, probe, timelineColours } from "../src/clipper/testing/media.ts";
 import { Clipper, ClipRenderError, ClipRendering, type ClipperShape, type RenderRequest } from "../src/services/Clipper.ts";
 import { ClipCommands, NotFound, type ClipCommandsShape, type CommandContext } from "../src/services/Commands.ts";
@@ -97,6 +100,7 @@ const readModelsOf = (clips: ReadonlyArray<ClipRecord>, sessions: ReadonlyArray<
     getClip: (id) =>
       Effect.sync(() => (++lookups.clip <= state.hiddenFor ? undefined : clips.find((candidate) => candidate.id === id))),
     getPlayerByUser: () => unused,
+    listClipsWithStatus: (status) => Effect.succeed(clips.filter((candidate) => candidate.status === status)),
     caughtUpTo: () => Effect.void,
     caughtUp: Effect.void,
   };
@@ -155,7 +159,10 @@ interface Parts {
  * Builds the rendering layer over the given parts and runs `body` with it.
  * The layer (and with it any render still running) is shut down when `body` ends.
  */
-const withRendering = <A>(parts: Parts, body: (start: (clipId: string) => Promise<void>, tempRoot: string) => Promise<A>) => {
+const withRendering = <A>(
+  parts: Parts,
+  body: (start: (clipId: string) => Promise<void>, tempRoot: string, resume: () => Promise<void>) => Promise<A>,
+) => {
   const tempRoot = mkdtempSync(join(dir, "tmp-"));
   const layer = makeClipRenderingInProcess({ tempRoot, lookupAttempts: 3, lookupDelay: "5 millis" }).pipe(
     Layer.provide(
@@ -170,7 +177,13 @@ const withRendering = <A>(parts: Parts, body: (start: (clipId: string) => Promis
   return Effect.runPromise(
     Effect.gen(function* () {
       const rendering = yield* ClipRendering;
-      return yield* Effect.promise(() => body((clipId) => Effect.runPromise(rendering.start(clipId)), tempRoot));
+      return yield* Effect.promise(() =>
+        body(
+          (clipId) => Effect.runPromise(rendering.start(clipId)),
+          tempRoot,
+          () => Effect.runPromise(rendering.resumeUnfinished),
+        ),
+      );
     }).pipe(Effect.provide(layer)),
   );
 };
@@ -284,7 +297,7 @@ describe("ClipRenderingInProcess", () => {
     expect(clipper.requests).toEqual([]);
   });
 
-  it("fails with ffmpeg's reason when ffmpeg fails, and removes the temporary file", async () => {
+  it("fails without ffmpeg's own words when ffmpeg fails, and removes the temporary file", async () => {
     // A session whose game original is not a video at all.
     const broken = track("game", { width: 320, height: 180 });
     writeFileSync(join(dir, "broken.mp4"), "this is not a video");
@@ -293,7 +306,8 @@ describe("ClipRenderingInProcess", () => {
     const readModels = readModelsOf([clip], [{ ...session, tracks: [broken] }]);
     const { outcome, left } = await renderOne(clip, { clipper: makeClipperFfmpeg(), readModels: readModels.service });
     expect(outcome.kind).toBe("fail");
-    expect(outcome.input).toMatchObject({ reason: expect.stringMatching(/^ffmpeg failed: .*Invalid data/) });
+    // The reason is shown to members and on public links, so it is ours, not ffmpeg's.
+    expect(outcome.input).toEqual({ reason: "the video could not be encoded" });
     expect(left).toEqual([]);
     expect(await Effect.runPromise(store.list(mediaKeys.clipFolder(clip.id)))).toEqual([]);
   });
@@ -308,14 +322,21 @@ describe("ClipRenderingInProcess", () => {
   it("fails when the upload fails, and removes the temporary file", async () => {
     const media: MediaStoreShape = { ...store, putFile: () => Effect.fail(new MediaStoreError({ message: "bucket is full" })) };
     const { outcome, left } = await renderOne(clipOf(), { clipper: clipperFake().service, media });
-    expect(outcome).toMatchObject({ kind: "fail", input: { reason: "storage failed: bucket is full" } });
+    // The store's own message ("bucket is full") stays in the server log.
+    expect(outcome).toMatchObject({
+      kind: "fail",
+      input: { reason: "a recording could not be read from, or the clip could not be saved to, storage" },
+    });
     expect(left).toEqual([]);
   });
 
   it("fails when an original cannot be linked to", async () => {
     const media: MediaStoreShape = { ...store, urlFor: () => Effect.fail(new MediaStoreError({ message: "no such key" })) };
     const { outcome } = await renderOne(clipOf(), { clipper: clipperFake().service, media });
-    expect(outcome).toMatchObject({ kind: "fail", input: { reason: "storage failed: no such key" } });
+    expect(outcome).toMatchObject({
+      kind: "fail",
+      input: { reason: "a recording could not be read from, or the clip could not be saved to, storage" },
+    });
   });
 
   it("fails when the finished clip cannot be recorded", async () => {
@@ -325,7 +346,7 @@ describe("ClipRenderingInProcess", () => {
       { readModels: readModelsOf([clip]).service, commands: commands.service, clipper: clipperFake().service },
       async (start) => (await start(clip.id), commands.first),
     );
-    expect(outcome).toMatchObject({ kind: "fail", input: { reason: "could not record the finished clip: clip not found" } });
+    expect(outcome).toMatchObject({ kind: "fail", input: { reason: "the clip was deleted while it was rendering" } });
   });
 
   it("fails rather than crashes when the clipper itself breaks", async () => {
@@ -418,5 +439,96 @@ describe("choosing tracks and naming the file", () => {
       canvas: { width: 320, height: 180, fps: 30 },
       outputPath: "/tmp/x.mp4",
     });
+  });
+});
+
+describe("after the review: renders that go wrong in ways a user would otherwise be stuck with", () => {
+  it("removes the uploaded file when the clip was deleted while it rendered", async () => {
+    const clip = clipOf();
+    const commands = commandsFake({ failToRecord: true });
+    await withRendering(
+      { readModels: readModelsOf([clip]).service, commands: commands.service, clipper: clipperFake().service },
+      async (start) => {
+        await start(clip.id);
+        await commands.first;
+      },
+    );
+    // Nothing will ever point at the file, so it must not stay in the bucket.
+    expect(await Effect.runPromise(store.list(mediaKeys.clipFolder(clip.id)))).toEqual([]);
+  });
+
+  it("renders again, at start-up, every clip a crash left rendering, and no others", async () => {
+    const stuck = clipOf({ status: "rendering" });
+    const done = clipOf({ status: "ready" });
+    const commands = commandsFake();
+    const clipper = clipperFake();
+    await withRendering(
+      { readModels: readModelsOf([stuck, done]).service, commands: commands.service, clipper: clipper.service },
+      async (_start, _tempRoot, resume) => {
+        await resume();
+        await commands.first;
+      },
+    );
+    expect(commands.outcomes.map((outcome) => `${outcome.kind} ${outcome.clipId}`)).toEqual([`complete ${stuck.id}`]);
+    expect(clipper.requests).toHaveLength(1);
+  });
+
+  it("gives up on a render that never finishes, so later clips are not blocked for ever", () => {
+    // Never less than five minutes, and thirty times the clip's length beyond that.
+    expect(Duration.toSeconds(renderTimeLimit(5))).toBe(300);
+    expect(Duration.toSeconds(renderTimeLimit(30))).toBe(900);
+    expect(Duration.toSeconds(renderTimeLimit(600))).toBe(18000);
+  });
+
+  it("makes its links only once the clip's turn has come", async () => {
+    const order: Array<string> = [];
+    const media: MediaStoreShape = {
+      ...store,
+      urlFor: (key, options) => Effect.sync(() => void order.push("link")).pipe(Effect.andThen(store.urlFor(key, options))),
+    };
+    const clipper: ClipperShape = {
+      render: (request) =>
+        Effect.sync(() => {
+          order.push("render");
+          writeFileSync(request.outputPath, "clip");
+          return { duration: 1, width: 320, height: 180, sizeBytes: 4 };
+        }),
+    };
+    const first = clipOf();
+    const second = clipOf();
+    const commands = commandsFake();
+    await withRendering(
+      { readModels: readModelsOf([first, second]).service, commands: commands.service, clipper, media },
+      async (start) => {
+        await start(first.id);
+        await start(second.id);
+        for (let i = 0; i < 200 && commands.outcomes.length < 2; i++) await new Promise((resolve) => setTimeout(resolve, 10));
+      },
+    );
+    expect(commands.outcomes).toHaveLength(2);
+    // One clip at a time: the second clip's links come after the first clip's render, not before.
+    const firstRender = order.indexOf("render");
+    expect(order.slice(firstRender + 1)).toContain("link");
+    expect(order.at(-1)).toBe("render");
+  });
+});
+
+describe("ffmpeg arguments and output, after the review", () => {
+  it("puts a read timeout on sources read over the network, and not on local files", () => {
+    const base = { start: 0, end: 1, cams: [], audio: [], outputPath: "/tmp/out.mp4" };
+    const remote = buildFfmpegArgs({ ...base, game: { source: "https://bucket.test/a.mp4?sig=1", offset: 0, width: 320, height: 180 } });
+    const local = buildFfmpegArgs({ ...base, game: { source: "/tmp/a.mp4", offset: 0, width: 320, height: 180 } });
+    expect(remote[remote.indexOf("-rw_timeout") + 1]).toBe("30000000");
+    expect(remote.indexOf("-rw_timeout")).toBeLessThan(remote.indexOf("-i"));
+    expect(local).not.toContain("-rw_timeout");
+  });
+
+  it("takes signatures out of links before ffmpeg's output is logged or stored", () => {
+    const tail = "https://nyc3.example.com/bucket/sessions/a/original/t.mp4?X-Amz-Signature=abc&X-Amz-Credential=KEY: Server returned 403 Forbidden";
+    const redacted = redactLinks(tail);
+    expect(redacted).toBe("https://nyc3.example.com/bucket/sessions/a/original/t.mp4?<redacted> Server returned 403 Forbidden");
+    expect(redacted).not.toContain("abc");
+    expect(redacted).not.toContain("KEY");
+    expect(redactLinks("no links here")).toBe("no links here");
   });
 });

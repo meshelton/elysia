@@ -327,6 +327,7 @@ const readModelsFake: ReadModelsShape = {
   getMatch: () => Effect.succeed(undefined),
   listClips: (sessionId) => reading(() => [...world.clips.values()].filter((clip) => clip.sessionId === sessionId)),
   getClip: (id) => reading(() => world.clips.get(id)),
+  listClipsWithStatus: () => Effect.succeed([]),
   getPlayerByUser: () => Effect.succeed(undefined),
   caughtUpTo: () => Effect.void,
   caughtUp: Effect.void,
@@ -353,6 +354,7 @@ const mediaFake: MediaStoreShape = {
 /** Rendering that starts and then never finishes on its own, like a long ffmpeg run. */
 const renderingFake = {
   start: (clipId: string) => Effect.sync(() => void world.renderingStarted.push(clipId)),
+  resumeUnfinished: Effect.void,
 };
 
 /** What the server logged, so tests can check a failure was recorded there and only there. */
@@ -681,8 +683,14 @@ describe("public clip links", () => {
     const response = await raw("nobody", "GET", `/api/public/clips/${ids.publicClip}`);
     expect(response.status).toBe(200);
     const clip = await json(response);
-    expect(clip).toMatchObject({ id: ids.publicClip, title: "Spike", public: true });
-    expect(clip.url).toBe(linkTo(`clips/${ids.publicClip}/triple-ko.mp4`));
+    // Enough to watch and download it, and nothing about who or where it came from.
+    expect(clip).toEqual({
+      id: ids.publicClip,
+      title: "Spike",
+      status: "ready",
+      url: linkTo(`clips/${ids.publicClip}/triple-ko.mp4`),
+      downloadUrl: linkTo(`clips/${ids.publicClip}/triple-ko.mp4`, "Spike.mp4"),
+    });
     expect(leaksBucketKeys(clip)).toBe(false);
 
     const typed = await call("nobody", (client) => client.public.clip({ params: { clipId: ids.publicClip } }));
@@ -827,29 +835,31 @@ describe("admin", () => {
     expect(world.log).toEqual([]);
   });
 
-  it("deletes a session's clips, then the session, then their media", async () => {
+  it("deletes a session's clip files, clips, media and then the session, each step safe to repeat", async () => {
     const response = await raw("admin", "DELETE", `/api/admin/sessions/${ids.ready}`);
     expect(response.status).toBe(204);
     expect(await response.text()).toBe("");
 
+    // Files go while the clips are still listed, and the session's own
+    // record goes last, so a failure part-way can always be retried.
     expect(world.log).toEqual([
-      `delete clip ${ids.privateClip}`,
-      `delete clip ${ids.publicClip}`,
-      `delete clip ${ids.renderingClip}`,
-      `delete session ${ids.ready}`,
       `delete media clips/${ids.privateClip}/`,
       `delete media clips/${ids.publicClip}/`,
       `delete media clips/${ids.renderingClip}/`,
+      `delete clip ${ids.privateClip}`,
+      `delete clip ${ids.publicClip}`,
+      `delete clip ${ids.renderingClip}`,
       `delete media sessions/${ids.ready}/`,
+      `delete session ${ids.ready}`,
     ]);
     expect(world.contexts).toEqual(Array.from({ length: 4 }, () => ({ cause: { _tag: "User", userId: "u-admin" } })));
     // The other session's media is untouched.
     expect([...world.media.keys()]).toEqual([`sessions/${ids.recording}/original/x.mp4`]);
   });
 
-  it("deletes a clip, then its media", async () => {
+  it("deletes a clip's file, then the clip", async () => {
     await call("admin", (client) => client.admin.deleteClip({ params: { clipId: ids.publicClip } }));
-    expect(world.log).toEqual([`delete clip ${ids.publicClip}`, `delete media clips/${ids.publicClip}/`]);
+    expect(world.log).toEqual([`delete media clips/${ids.publicClip}/`, `delete clip ${ids.publicClip}`]);
     expect(world.media.has(`clips/${ids.publicClip}/spike.mp4`)).toBe(false);
     expect(world.media.has(`clips/${ids.privateClip}/triple-ko.mp4`)).toBe(true);
   });
@@ -1008,5 +1018,26 @@ describe("changes the contract now declares", () => {
     expect(downloadName('a/b\\c: "quoted"\n<x>')).toBe("a b c quoted x.mp4");
     expect(downloadName("???")).toBe("clip.mp4");
     expect(downloadName("x".repeat(200))).toHaveLength(84);
+  });
+});
+
+describe("after the review", () => {
+  it("refuses a clip that runs past the end of the session", async () => {
+    const layout = { cams: [], audioTrackIds: [] };
+    const tag = await failure("member", (client) =>
+      client.clips.create({
+        params: { sessionId: ids.ready },
+        // The session is 3600 seconds long.
+        payload: { title: "Too late", start: 3590, end: 3601, layout },
+      }),
+    );
+    expect(tag).toBe("BadRequest");
+    expect(world.renderingStarted).toEqual([]);
+  });
+
+  it("answers 404 for deleting a session that does not exist, and touches nothing", async () => {
+    const tag = await failure("admin", (client) => client.admin.deleteSession({ params: { sessionId: newId() } }));
+    expect(tag).toBe("NotFound");
+    expect(world.log).toEqual([]);
   });
 });

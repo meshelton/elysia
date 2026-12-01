@@ -59,6 +59,11 @@ export class Clipper extends Context.Service<Clipper, ClipperShape>()("SmashClip
  */
 export interface ClipRenderingShape {
   readonly start: (clipId: string) => Effect.Effect<void>;
+  /**
+   * Start again every clip that is still "rendering": after a crash or a
+   * hard stop nothing else would ever finish or fail them. Run at start-up.
+   */
+  readonly resumeUnfinished: Effect.Effect<void>;
 }
 
 export class ClipRendering extends Context.Service<ClipRendering, ClipRenderingShape>()(

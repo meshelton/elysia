@@ -29,6 +29,7 @@ import { ReadModels } from "../services/ReadModels.ts";
 import { answering, ApiNotFound, BadRequest } from "./errors.ts";
 import { LiveHandlersLive } from "./live.ts";
 import {
+  publicClip,
   clipSummary,
   requestedClip,
   sessionDetail,
@@ -108,6 +109,10 @@ export const ClipsLive = HttpApiBuilder.group(Api, "clips", (handlers) =>
           if (tracksOutsideSession(payload.layout, session.tracks).length > 0) {
             return yield* Effect.fail(new BadRequest());
           }
+          // A clip cannot run past the end of what was recorded.
+          if (session.duration !== undefined && payload.end > session.duration) {
+            return yield* Effect.fail(new BadRequest());
+          }
           const clipId = newId();
           yield* clips.request(
             {
@@ -159,7 +164,9 @@ export const PublicLive = HttpApiBuilder.group(Api, "public", (handlers) =>
         // with an id cannot even learn that the clip exists.
         Effect.map((record) => (record?.public === true ? record : undefined)),
         Effect.flatMap(orNotFound),
-        Effect.flatMap((record) => clipSummary(record, (key) => media.urlFor(key))),
+        Effect.flatMap((record) => clipSummary(record, (key, options) => media.urlFor(key, options))),
+        // A stranger gets what is needed to watch the clip and nothing else.
+        Effect.map(publicClip),
         answering("public.clip", "notFound"),
       ),
     );
@@ -230,15 +237,22 @@ export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
         // that is still listed but has no media.
         Effect.gen(function* () {
           const user = yield* CurrentUser;
+          // 404 for a session that does not exist, before anything is touched.
+          yield* readModels.getSession(params.sessionId).pipe(Effect.flatMap(orNotFound));
           const clipRecords = yield* readModels.listClips(params.sessionId);
-          yield* Effect.forEach(clipRecords, (clip) => deleteListedClip(clip.id, user), { discard: true });
-          yield* sessions.delete(params.sessionId, causedBy(user));
-          // The admin page reloads its overview right after this answer.
-          yield* readModels.caughtUp;
+          // Clip files go first, while the clips are still listed. If any
+          // step below fails, asking again repeats every step, each of which
+          // is harmless to repeat, so a retry always finishes the job. The
+          // other order could record the deletes and then lose track of
+          // which clip folders were left in the bucket.
           yield* Effect.forEach(clipRecords, (clip) => media.deletePrefix(mediaKeys.clipFolder(clip.id)), {
             discard: true,
           });
+          yield* Effect.forEach(clipRecords, (clip) => deleteListedClip(clip.id, user), { discard: true });
           yield* media.deletePrefix(mediaKeys.session(params.sessionId));
+          yield* sessions.delete(params.sessionId, causedBy(user));
+          // The admin page reloads its overview right after this answer.
+          yield* readModels.caughtUp;
         }).pipe(answering("admin.deleteSession", "change")),
       )
       .handle("renameClip", ({ params, payload }) =>
@@ -254,9 +268,12 @@ export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
       .handle("deleteClip", ({ params }) =>
         Effect.gen(function* () {
           const user = yield* CurrentUser;
+          yield* readModels.getClip(params.clipId).pipe(Effect.flatMap(orNotFound));
+          // The file first, then the record, so a failure in between leaves
+          // a clip that is still listed and can be deleted again.
+          yield* media.deletePrefix(mediaKeys.clipFolder(params.clipId));
           yield* clips.delete(params.clipId, causedBy(user));
           yield* readModels.caughtUp;
-          yield* media.deletePrefix(mediaKeys.clipFolder(params.clipId));
         }).pipe(answering("admin.deleteClip", "change")),
       )
       .handle("listUsers", () => auth.listUsers.pipe(answering("admin.listUsers", "none")))

@@ -76,12 +76,39 @@ export const toTimestamp = (date: Date): Timestamp | undefined => {
  * characters, a negative time) comes back as a reason, so the caller can
  * reject the command instead of crashing.
  */
+/** Why a payload's text cannot be stored, or undefined when it can. Looks at every string in it, keys included. */
+export const unstorableText = (payload: unknown): string | undefined => {
+  if (typeof payload === "string") {
+    if (payload.includes("\0")) return "text may not contain the NUL character";
+    if (!payload.isWellFormed()) return "text contains half of a character pair (a lone surrogate)";
+    return undefined;
+  }
+  if (Array.isArray(payload)) {
+    for (const item of payload) {
+      const found = unstorableText(item);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  if (typeof payload === "object" && payload !== null) {
+    for (const [key, value] of Object.entries(payload)) {
+      const found = unstorableText(key) ?? unstorableText(value);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+};
+
 export const toNewEvents = (
   drafts: ReadonlyArray<Draft>,
   meta: { readonly cause: Cause; readonly idempotencyKey?: string | undefined },
 ): { readonly ok: true; readonly events: ReadonlyArray<NewEvent> } | { readonly ok: false; readonly reason: string } => {
   const events: NewEvent[] = [];
   for (const d of drafts) {
+    // Postgres cannot store these in JSON. Refuse them here as the caller's
+    // mistake, rather than let the append fail as if the database were down.
+    const unstorable = unstorableText(d.payload);
+    if (unstorable !== undefined) return { ok: false, reason: `${d.definition.type} is not valid: ${unstorable}` };
     try {
       events.push(
         coreEvents.make(d.definition as never, d.payload as never, {

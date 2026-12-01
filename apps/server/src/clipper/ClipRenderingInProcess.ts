@@ -108,35 +108,49 @@ class CannotRender extends Schema.TaggedError<CannotRender>()("CannotRender", { 
 
 const MAX_REASON = 300;
 
-/** The short reason recorded on the clip for whatever ended the render. */
+/**
+ * The short reason recorded on the clip for whatever ended the render.
+ *
+ * It is shown to members, and to anyone with the link when the clip is
+ * public, so it never carries an underlying error's own text: those can hold
+ * bucket keys, signed links, SQL or host names. The detail is in the server
+ * log, next to the clip's id.
+ */
 export const failureReason = (cause: Cause.Cause<unknown>): string => {
-  const reason = (() => {
-    if (Cause.hasInterruptsOnly(cause)) return "rendering was interrupted";
-    const error = Option.getOrUndefined(Cause.findErrorOption(cause)) as
-      | { readonly _tag?: string; readonly message?: unknown; readonly reason?: unknown; readonly kind?: unknown }
-      | undefined;
-    switch (error?._tag) {
-      case "CannotRender":
-        return String(error.reason);
-      case "ClipRenderError":
-        return String(error.message);
-      case "MediaStoreError":
-        return `storage failed: ${String(error.message)}`;
-      case "ReadModelError":
-        return `could not load the clip: ${String(error.message)}`;
-      // The three ways `ClipCommands.complete` can fail.
-      case "NotFound":
-        return `could not record the finished clip: ${String(error.kind)} not found`;
-      case "Rejected":
-        return `could not record the finished clip: ${String(error.reason)}`;
-      case "EventStoreError":
-        return `could not record the finished clip: ${String(error.message)}`;
-      default:
-        return "unexpected error while rendering";
+  if (Cause.hasInterruptsOnly(cause)) return "rendering was interrupted";
+  const error = Option.getOrUndefined(Cause.findErrorOption(cause)) as
+    | { readonly _tag?: string; readonly reason?: unknown }
+    | undefined;
+  switch (error?._tag) {
+    // Our own wording, written to be shown.
+    case "CannotRender": {
+      const reason = String(error.reason);
+      return reason.length > MAX_REASON ? `${reason.slice(0, MAX_REASON - 1)}…` : reason;
     }
-  })();
-  return reason.length > MAX_REASON ? `${reason.slice(0, MAX_REASON - 1)}…` : reason;
+    case "ClipRenderError":
+      return "the video could not be encoded";
+    case "MediaStoreError":
+      return "a recording could not be read from, or the clip could not be saved to, storage";
+    case "ReadModelError":
+      return "the clip's details could not be loaded";
+    // The three ways `ClipCommands.complete` can fail.
+    case "NotFound":
+      return "the clip was deleted while it was rendering";
+    case "Rejected":
+    case "EventStoreError":
+      return "the finished clip could not be recorded";
+    default:
+      return "unexpected error while rendering";
+  }
 };
+
+/**
+ * The longest a render and its upload may take before it is given up on:
+ * generous for the slowest server, but finite, so one stuck render cannot
+ * hold up every clip after it.
+ */
+export const renderTimeLimit = (clipSeconds: number): Duration.Duration =>
+  Duration.seconds(Math.max(300, clipSeconds * 30));
 
 // ---------------------------------------------------------------------------
 // Wiring
@@ -201,14 +215,16 @@ export const makeClipRenderingInProcess = (
           if (typeof chosen === "string") return yield* new CannotRender({ reason: chosen });
 
           const used = new Set([...(chosen.game ? [chosen.game] : []), ...chosen.cams.map((cam) => cam.track), ...chosen.audio]);
-          const sources = new Map<string, string>();
-          for (const track of used) sources.set(track.trackId, yield* media.urlFor(track.original));
 
           const key = mediaKeys.clip(clipId, fileNameFor(clip.title));
           const rendered = yield* Effect.acquireUseRelease(
             Effect.promise(() => mkdtemp(join(tempRoot, "clip-"))),
             (directory) =>
               Effect.gen(function* () {
+                // Links are made here, once it is this clip's turn: they
+                // expire, and a clip can wait a long time in the queue.
+                const sources = new Map<string, string>();
+                for (const track of used) sources.set(track.trackId, yield* media.urlFor(track.original));
                 const outputPath = join(directory, "clip.mp4");
                 const request = toRenderRequest(clip, chosen, (track) => sources.get(track.trackId)!, outputPath);
                 const result = yield* clipper.render(request);
@@ -217,7 +233,13 @@ export const makeClipRenderingInProcess = (
               }),
             // Whatever happened, the temporary file goes.
             (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
-          ).pipe(Semaphore.withPermit(slots));
+          ).pipe(
+            Effect.timeoutOrElse({
+              duration: renderTimeLimit(clip.end - clip.start),
+              orElse: () => Effect.fail(new CannotRender({ reason: "rendering took too long and was stopped" })),
+            }),
+            Semaphore.withPermit(slots),
+          );
 
           yield* commands.complete(
             clipId,
@@ -229,6 +251,10 @@ export const makeClipRenderingInProcess = (
               height: rendered.height,
             },
             system(clipId, "complete"),
+          ).pipe(
+            // The clip was deleted while it rendered, or could not be
+            // recorded: nothing will ever point at the file just uploaded.
+            Effect.tapError(() => Effect.ignore(media.deletePrefix(mediaKeys.clipFolder(clipId)))),
           );
         });
 
@@ -249,6 +275,16 @@ export const makeClipRenderingInProcess = (
         );
 
       return {
+        // After a crash or a hard stop, clips whose render died with the
+        // process are still "rendering". Render them again: the outcome is
+        // recorded under the same key, so one that had in fact finished is
+        // left as it is.
+        resumeUnfinished: readModels.listClipsWithStatus("rendering").pipe(
+          Effect.flatMap((clips) =>
+            Effect.forEach(clips, (clip) => Effect.forkIn(job(clip.id), scope), { discard: true }),
+          ),
+          Effect.catchCause((cause) => Effect.logError("could not look for unfinished clips", cause)),
+        ),
         start: (clipId) =>
           // The contract takes any string, but only a real id names a clip
           // whose outcome can be recorded. Anything else is a caller's bug.

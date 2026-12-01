@@ -24,6 +24,7 @@ import {
   Match,
   MarkerRequest,
   Marker,
+  PublicClip,
   Role,
   SessionDetail,
   SessionSummary,
@@ -109,7 +110,7 @@ export const ClipsApi = HttpApiGroup.make("clips")
 
 /** No sign-in: only clips whose share link was made public. Anything else is "not found". */
 export const PublicApi = HttpApiGroup.make("public").add(
-  HttpApiEndpoint.get("clip", "/api/public/clips/:clipId", { params: clipId, success: ClipSummary, error: NotFound }),
+  HttpApiEndpoint.get("clip", "/api/public/clips/:clipId", { params: clipId, success: PublicClip, error: NotFound }),
 );
 
 const rename = Schema.Struct({ title: Title });

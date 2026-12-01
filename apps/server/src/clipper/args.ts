@@ -32,6 +32,9 @@ export const defaultEncodeSettings: EncodeSettings = { preset: "veryfast", crf: 
  * cameras-only clip), and the frame rate of the black background whenever
  * one is needed. `RenderRequest` carries no size or rate for these cases.
  */
+/** How long ffmpeg waits on a network source that has stopped sending. */
+export const NETWORK_READ_TIMEOUT_SECONDS = 30;
+
 export const fallbackCanvas = { width: 1920, height: 1080, fps: 30 } as const;
 
 /** Thrown by `buildFfmpegArgs` for a request no ffmpeg command can satisfy. */
@@ -115,6 +118,9 @@ export const buildFfmpegArgs = (
     if (index === undefined) {
       index = inputIndex.size;
       inputIndex.set(key, index);
+      // A source read over the network must not stall the render for ever:
+      // give up on a read that has had no data for this long.
+      if (/^https?:/i.test(track.source)) inputArgs.push("-rw_timeout", String(NETWORK_READ_TIMEOUT_SECONDS * 1_000_000));
       // -ss before -i: jump close to the In point first, then decode precisely from there.
       inputArgs.push("-ss", seconds(seek), "-i", track.source);
     }

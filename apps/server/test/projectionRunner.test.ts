@@ -13,7 +13,7 @@ import { SqlClient } from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { describe, expect, it } from "vitest";
 import { migrateReadModels } from "../src/projections/migrations.ts";
-import { defineProjection, ProjectionHandlerError } from "../src/projections/Projection.ts";
+import { defineProjection, ProjectionHandlerError, type Projection } from "../src/projections/Projection.ts";
 import { makeProjectionRunner, ProjectionRunner } from "../src/projections/runner.ts";
 import { appendTo, runWithLogAndDatabase } from "../src/projections/testSupport.ts";
 import { EventStore } from "../src/services/EventStore.ts";
@@ -303,10 +303,19 @@ describe("projection runner", () => {
 
   describe("the background loop", () => {
     /** Build the runner layer in a scope of its own, so the test can stop it. */
-    const startRunner = (options: { readonly pollInterval: Duration.Input; readonly store?: EventStore["Service"] }) =>
+    const startRunner = (options: {
+      readonly pollInterval: Duration.Input;
+      readonly store?: EventStore["Service"];
+      readonly projections?: ReadonlyArray<Projection>;
+      readonly maxRetries?: number;
+    }) =>
       Effect.gen(function* () {
         const scope = yield* Scope.make();
-        const layer = ProjectionRunner.layer({ projections: [titles], pollInterval: options.pollInterval });
+        const layer = ProjectionRunner.layer({
+          projections: options.projections ?? [titles],
+          pollInterval: options.pollInterval,
+          ...(options.maxRetries === undefined ? {} : { maxRetries: options.maxRetries }),
+        });
         const context = yield* Layer.buildWithScope(
           options.store ? layer.pipe(Layer.provide(Layer.succeed(EventStore, options.store))) : layer,
           scope,
@@ -335,6 +344,67 @@ describe("projection runner", () => {
           const seq = yield* appendTo(stream(), renamed("x"));
           expect(yield* waitForPosition(runner, seq)).toBe(true);
           expect(yield* counts).toEqual({ x: 1 });
+          yield* stop;
+        }),
+      ));
+
+    /** Throws on a title of "boom", as buggy handler code would. */
+    const fragile = defineProjection(coreEvents, {
+      name: "fragile",
+      tables: ["toy_seen"],
+      handlers: {
+        SessionRenamed: (event) =>
+          Effect.gen(function* () {
+            if (event.payload.title === "boom") throw new Error("handler bug");
+            const sql = yield* SqlClient;
+            yield* sql`insert into toy_seen (seq) values (${event.globalSeq})`;
+          }),
+      },
+    });
+
+    const waitForFailure = (runner: ProjectionRunner["Service"], name: string) =>
+      Effect.gen(function* () {
+        for (let i = 0; i < 150; i++) {
+          const status = yield* position(runner, name);
+          if (status.failure) return status;
+          yield* Effect.sleep("20 millis");
+        }
+        return yield* position(runner, name);
+      });
+
+    it("a handler that throws stops only its own projection, and says so", () =>
+      runWithLogAndDatabase(
+        Effect.gen(function* () {
+          yield* setUp;
+          const { runner, stop } = yield* startRunner({ projections: [fragile, markers], pollInterval: "50 millis" });
+          const a = stream();
+          yield* appendTo(a, renamed("fine"), renamed("boom"));
+          const failed = yield* waitForFailure(runner, "fragile");
+          expect(failed.failure?.message).toContain("handler bug");
+          // The other projection in the same runner keeps applying events.
+          const later = yield* appendTo(stream(), marker());
+          for (let i = 0; i < 100 && (yield* position(runner, "markers")).position < later; i++) {
+            yield* Effect.sleep("20 millis");
+          }
+          expect((yield* position(runner, "markers")).position).toBe(later);
+          expect(yield* markerSeqs).toEqual([later]);
+          yield* stop;
+        }),
+      ));
+
+    it("an error that keeps coming back stops the projection after a bounded number of tries", () =>
+      runWithLogAndDatabase(
+        Effect.gen(function* () {
+          yield* setUp;
+          const sql = yield* SqlClient;
+          yield* appendTo(stream(), renamed("y"));
+          // Every attempt to count "y" fails in the database.
+          yield* sql`alter table toy_titles add constraint no_y check (title <> 'y')`;
+          const { runner, stop } = yield* startRunner({ pollInterval: "20 millis", maxRetries: 3 });
+          const failed = yield* waitForFailure(runner, "titles");
+          expect(failed.failure?.message).toMatch(/gave up after 3 failed attempts/);
+          expect(failed.position).toBe(0);
+          expect(yield* seen).toEqual([]);
           yield* stop;
         }),
       ));

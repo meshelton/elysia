@@ -151,6 +151,21 @@ describe("sign-up is invite-only", () => {
     expect(error).toMatchObject({ _tag: "InviteNotFound", inviteId: "no-such-invite" });
   });
 
+  it("frees an invite whose sign-up never finished, so it can be used or revoked again", async () => {
+    const t = await start();
+    const { token, invite } = await t.invite();
+    // As if the server had stopped between taking the invite and creating the user.
+    await t.db.query("update invite set claimed_at = now() where id = $1", [invite.id]);
+    // Still held for a while: a sign-up may be in progress.
+    expect((await t.signUp("early@example.com", token)).status).toBe(403);
+    await t.db.query("update invite set claimed_at = now() - interval '11 minutes' where id = $1", [invite.id]);
+    expect((await t.signUp("late@example.com", token)).status).toBe(200);
+    // Used for real now: it stays used.
+    await t.db.query("update invite set claimed_at = now() - interval '11 minutes' where id = $1", [invite.id]);
+    expect((await t.signUp("third@example.com", token)).status).toBe(403);
+    expect(await t.emails()).toEqual(["late@example.com"]);
+  });
+
   it("keeps the invite usable when the sign-up it was claimed for fails", async () => {
     const t = await start();
     // Make Postgres reject one particular user, after the invite was claimed.

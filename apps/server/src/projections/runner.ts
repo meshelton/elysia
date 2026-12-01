@@ -27,6 +27,7 @@
  *   database error rolls the batch back, and the next wake-up tries again.
  */
 import type { StoredEvent } from "@smash-clips/core";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -68,6 +69,12 @@ export interface ProjectionRunnerOptions {
   readonly batchSize?: number;
   /** How long to wait for an `appended` signal before looking anyway. */
   readonly pollInterval?: Duration.Input;
+  /**
+   * How many times in a row a batch may fail with a database or log error
+   * before its projection is stopped and reported. Default 30, which at the
+   * default poll interval rides out half a minute of database trouble.
+   */
+  readonly maxRetries?: number;
 }
 
 export interface ProjectionRunnerShape {
@@ -119,6 +126,7 @@ export const makeProjectionRunner = (
     const store = yield* EventStore;
     const batchSize = options.batchSize ?? 200;
     const pollInterval = options.pollInterval ?? "1 second";
+    const maxRetries = options.maxRetries ?? 30;
 
     const names = new Set<string>();
     for (const { name } of options.projections) {
@@ -269,16 +277,57 @@ export const makeProjectionRunner = (
 
     const wakeAll = Effect.forEach(entries, (entry) => Queue.offer(entry.wake, undefined), { discard: true });
 
-    const loop = (entry: Entry) =>
-      Effect.gen(function* () {
-        yield* catchUpOne(entry).pipe(
-          Effect.catch((error) =>
-            Effect.logWarning(`projection ${entry.projection.name} will retry: ${error.message}`),
+    /**
+     * Stop a projection for a reason that is not one event's fault to name:
+     * code that threw, or an error that kept coming back.
+     */
+    const stopForCause = (entry: Entry, message: string) =>
+      SubscriptionRef.get(entry.state).pipe(
+        Effect.flatMap((state) =>
+          stop(
+            entry,
+            new ProjectionFailure({
+              projection: entry.projection.name,
+              // The first event of the batch that could not be applied.
+              globalSeq: state.position + 1,
+              eventType: "unknown",
+              streamId: "unknown",
+              message,
+            }),
           ),
+        ),
+      );
+
+    const describeCause = (cause: Cause.Cause<unknown>): string => {
+      const squashed = Cause.squash(cause);
+      return squashed instanceof Error ? squashed.message : String((squashed as { message?: unknown })?.message ?? squashed);
+    };
+
+    const loop = (entry: Entry) => {
+      // Failed attempts in a row at the same batch. A connection blip clears
+      // in a try or two; an error that survives this many is not going away.
+      let failedInARow = 0;
+      return Effect.gen(function* () {
+        yield* catchUpOne(entry).pipe(
+          Effect.tap(() => Effect.sync(() => void (failedInARow = 0))),
+          Effect.catchCause((cause) => {
+            // Shutting down: let it through.
+            if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+            const message = describeCause(cause);
+            // Code that threw (a handler, an upcaster) will throw again. Stop
+            // this projection and say so; the others carry on.
+            if (Cause.hasDies(cause)) return stopForCause(entry, `unexpected error: ${message}`);
+            failedInARow += 1;
+            if (failedInARow >= maxRetries) {
+              return stopForCause(entry, `gave up after ${failedInARow} failed attempts: ${message}`);
+            }
+            return Effect.logWarning(`projection ${entry.projection.name} will retry: ${message}`);
+          }),
         );
         // The signal is only a hint and can be missed, so never wait on it alone.
         yield* Queue.take(entry.wake).pipe(Effect.timeoutOption(pollInterval));
       }).pipe(Effect.forever);
+    };
 
     const run = Effect.forEach(
       [Stream.runForEach(store.appended, () => wakeAll), ...entries.map(loop)],

@@ -9,7 +9,7 @@ import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import { EventStore } from "../services/EventStore.ts";
 import { ReadModelError, ReadModels, type ReadModelsShape } from "../services/ReadModels.ts";
-import { clipsProjection, getClip, listClips } from "./clips.ts";
+import { clipsProjection, getClip, listClipsWithStatus, listClips } from "./clips.ts";
 import { migrateReadModels } from "./migrations.ts";
 import { getPlayerByUser, playersProjection } from "./players.ts";
 import type { Projection } from "./Projection.ts";
@@ -40,6 +40,7 @@ export const makeReadModels: Effect.Effect<ReadModelsShape, never, SqlClient | P
       getMatch: () => Effect.succeed(undefined),
       listClips: (sessionId) => readError(listClips(sql, sessionId)),
       getClip: (id) => readError(getClip(sql, id)),
+      listClipsWithStatus: (status) => readError(listClipsWithStatus(sql, status)),
       getPlayerByUser: (userId) => readError(getPlayerByUser(sql, userId)),
       caughtUpTo: (globalSeq) => Effect.asVoid(runner.caughtUpTo(globalSeq, "2 seconds")),
       // If the log cannot be read there is nothing to wait for; the read that

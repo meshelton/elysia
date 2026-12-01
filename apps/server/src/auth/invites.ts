@@ -86,8 +86,16 @@ export const insertInvite = async (
 };
 
 /**
+ * An invite is free to take when nobody has claimed it, or when a claim was
+ * abandoned: taken for a sign-up that never finished (the server stopped in
+ * between) and still has no user after a while. Without the second case such
+ * an invite could never be used or revoked again.
+ */
+const UNCLAIMED = "(claimed_at is null or (used_by_user_id is null and claimed_at < now() - interval '10 minutes'))";
+
+/**
  * Takes the invite for one sign-up. A single UPDATE, so of two sign-ups racing
- * with the same token Postgres lets exactly one see `claimed_at is null`.
+ * with the same token Postgres lets exactly one find it free.
  * Returns undefined when the token is unknown, used, expired or revoked.
  */
 export const claimInvite = async (
@@ -96,7 +104,7 @@ export const claimInvite = async (
 ): Promise<{ inviteId: string; role: Role } | undefined> => {
   const result = await pool.query<{ id: string; role: string }>(
     `update invite set claimed_at = now()
-     where token_hash = $1 and claimed_at is null and revoked_at is null and expires_at > now()
+     where token_hash = $1 and ${UNCLAIMED} and revoked_at is null and expires_at > now()
      returning id, role`,
     [hashInviteToken(token)],
   );
@@ -131,7 +139,7 @@ export const selectInvites = async (pool: pg.Pool): Promise<ReadonlyArray<Invite
  */
 export const revokeInvite = async (pool: pg.Pool, inviteId: string): Promise<boolean> => {
   const result = await pool.query(
-    "update invite set revoked_at = now() where id = $1 and revoked_at is null and claimed_at is null",
+    `update invite set revoked_at = now() where id = $1 and revoked_at is null and ${UNCLAIMED}`,
     [inviteId],
   );
   return (result.rowCount ?? 0) > 0;

@@ -103,16 +103,32 @@ const toClip = (row: ClipRow): ClipRecord => ({
  * join, because the two tables belong to different projections and the clip
  * may be applied a moment before its session.
  */
-const selectClips = (sql: SqlClient, where: { readonly sessionId: Id } | { readonly id: Id }) => sql<ClipRow>`
+const selectClips = (
+  sql: SqlClient,
+  where: { readonly sessionId: Id } | { readonly id: Id } | { readonly status: ClipRecord["status"] },
+) => sql<ClipRow>`
   select c.id, c.session_id, c.title, c.status, c.start_seconds, c.end_seconds, c.layout, c.public,
          c.created_at, c.created_by_user_id, c.file, c.size_bytes::float8 as size_bytes, c.failure
   from read_clips c
-  where ${"id" in where ? sql`c.id = ${where.id}` : sql`c.session_id = ${where.sessionId}`}
+  where ${
+    "id" in where
+      ? sql`c.id = ${where.id}`
+      : "status" in where
+        ? sql`c.status = ${where.status}`
+        : sql`c.session_id = ${where.sessionId}`
+  }
     and not exists (select 1 from read_sessions s where s.id = c.session_id and s.deleted)
   order by c.created_at::timestamptz desc, c.seq desc`;
 
 export const listClips = (sql: SqlClient, sessionId: Id): Effect.Effect<ReadonlyArray<ClipRecord>, SqlError> =>
   selectClips(sql, { sessionId }).pipe(Effect.map((rows) => rows.map(toClip)));
+
+/** Oldest first: the order they were asked for. */
+export const listClipsWithStatus = (
+  sql: SqlClient,
+  status: ClipRecord["status"],
+): Effect.Effect<ReadonlyArray<ClipRecord>, SqlError> =>
+  selectClips(sql, { status }).pipe(Effect.map((rows) => rows.map(toClip).reverse()));
 
 export const getClip = (sql: SqlClient, id: Id): Effect.Effect<ClipRecord | undefined, SqlError> =>
   selectClips(sql, { id }).pipe(Effect.map((rows) => (rows[0] ? toClip(rows[0]) : undefined)));

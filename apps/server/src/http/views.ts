@@ -16,6 +16,7 @@ import {
   type ClipLayout,
   type ClipRequest,
   type ClipSummary,
+  type PublicClip,
   type Id,
   type SessionDetail,
   type SessionSummary,
@@ -84,6 +85,19 @@ export const clipSummary = <E>(record: ClipRecord, link: Link<E>): Effect.Effect
       ...(record.failure === undefined ? {} : { failure: record.failure }),
     };
   });
+
+/**
+ * A clip as someone with only its share link sees it: enough to watch and
+ * download it. Who made it, which session it is from and why a render failed
+ * are for members.
+ */
+export const publicClip = (clip: ClipSummary): PublicClip => ({
+  id: clip.id,
+  title: clip.title,
+  status: clip.status,
+  ...(clip.url === undefined ? {} : { url: clip.url }),
+  ...(clip.downloadUrl === undefined ? {} : { downloadUrl: clip.downloadUrl }),
+});
 
 export const sessionDetail = <E>(
   record: SessionDetailRecord,

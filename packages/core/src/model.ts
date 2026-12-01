@@ -100,6 +100,16 @@ export const Match = Schema.Struct({
 });
 export type Match = typeof Match.Type;
 
+/** What the public share page gets: enough to watch a clip, and nothing about who or where it came from. */
+export const PublicClip = Schema.Struct({
+  id: Id,
+  title: Title,
+  status: ClipStatus,
+  url: Schema.optionalKey(Schema.String),
+  downloadUrl: Schema.optionalKey(Schema.String),
+});
+export type PublicClip = typeof PublicClip.Type;
+
 export const SessionDetail = Schema.Struct({
   ...SessionSummary.fields,
   tracks: Schema.Array(TrackView),
