@@ -127,10 +127,19 @@ try {
 
   await step("10-watch-it", async () => {
     await page.goto(`${site}/sessions/${sessionId}`);
-    await page.locator("video").first().waitFor({ timeout: 30000 });
-    await page.waitForFunction(() => [...document.querySelectorAll("video")].some((v) => v.readyState >= 2), null, {
-      timeout: 30000,
-    });
+    // Nothing was recorded in the first second, so at 0:00 every video is
+    // hidden. Play, and check the pictures show up and move.
+    await page.locator("video").first().waitFor({ state: "attached", timeout: 30000 });
+    await page.getByRole("group", { name: "Playback" }).waitFor();
+    await page.keyboard.press("Space");
+    await page.waitForFunction(
+      () => [...document.querySelectorAll("video")].filter((v) => v.currentTime > 1 && v.videoWidth > 0).length >= 2,
+      null,
+      { timeout: 30000 },
+    );
+    return page.evaluate(() =>
+      [...document.querySelectorAll("video")].map((v) => `${v.videoWidth}x${v.videoHeight}@${v.currentTime.toFixed(1)}s`).join(", "),
+    );
   });
 } finally {
   await browser.close();

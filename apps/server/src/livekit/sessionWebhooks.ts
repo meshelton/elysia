@@ -267,6 +267,25 @@ export interface HandleOptions {
 
 export const DEFAULT_SETTLE_MS = 5000;
 
+/** The event with this name for its participant, when it came without one. */
+export const withOwnerName = (event: LiveKitEvent, name: string | undefined): LiveKitEvent =>
+  event.participant === undefined || event.participant.name !== "" || !name
+    ? event
+    : { ...event, participant: { ...event.participant, name } };
+
+/**
+ * LiveKit's `track_published` webhook names the participant by identity only
+ * (seen on a real server: the name is empty). The identity is the user's id,
+ * so the name comes from that user's player.
+ */
+const named = (event: LiveKitEvent) =>
+  Effect.gen(function* () {
+    if (event.kind !== "track_published" || event.participant === undefined || event.participant.name !== "") return event;
+    const readModels = yield* ReadModels;
+    const player = yield* readModels.getPlayerByUser(event.participant.identity);
+    return withOwnerName(event, player?.displayName);
+  });
+
 /**
  * Handles one verified webhook: looks up what `commandsFor` needs and sends
  * what it decides. Safe to run twice for the same event.
@@ -280,7 +299,7 @@ export const handleLiveKitEvent = (
     const closing = event.kind === "egress_ended" || event.kind === "room_finished";
     if (sessionId === undefined || !(closing || event.kind === "track_published")) return;
 
-    const commands = commandsFor(event, {
+    const commands = commandsFor(yield* named(event), {
       session: yield* sessionOf(sessionId),
       activeRecordings: closing ? yield* activeRecordingsIn(event.room) : 0,
       nowMs: yield* Clock.currentTimeMillis,

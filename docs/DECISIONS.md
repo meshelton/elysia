@@ -218,3 +218,20 @@ DESIGN.md describes the pipeline but leaves these open. All were chosen for phas
 - **Guests cannot enter the live room yet.** Members and admins only.
 - **The media server is started by hand** (`pnpm stack:up` in `infra/`) before a night and stopped after (`pnpm stack:media-off`). While it is off the live page says so.
 
+
+## D27. Phase 3 as built, where it differs from the plan (decided alone, 2026-12-01)
+
+- **The viewer's clock no longer needs a game video to lead it.** The game video still leads wherever it has a picture. Elsewhere (before a late game feed starts, or in a session with cameras only) the clock keeps time on a timer and hands over when the game's range begins. Live recordings made this necessary: nothing is recorded in a night's first second, and a camera-only night is valid.
+- **A sweep finishes nights the webhooks missed.** Once a minute, every ended and unassembled session is looked at: assembled if it has recordings and nothing is still recording, deleted on the second look if it has none, and left alone with an error in the log if the bucket holds recordings the log never heard of.
+- **A feed owner's name comes from the user's player.** LiveKit's `track_published` webhook carries the identity but an empty name (seen on a real server).
+- **The live page does not use LiveKit's React components.** It talks to `livekit-client` through a small interface of its own, so the page can be tested without WebRTC. `@livekit/components-react` and `-styles` are pinned but unused; remove them if that stays true.
+- **The webhook route answers 500 when our own storage fails**, so LiveKit delivers the event again. A bad signature is 401; everything else is 200.
+- **Rooms close by themselves:** 10 minutes after creation if nobody joins, 5 minutes after the last person leaves. That ends a night nobody stopped by hand.
+- **Local development has a real LiveKit.** `scripts/dev-services.sh live` starts LiveKit, Egress and Redis in Docker, recording to the local bucket. `apps/web/e2e/live.mjs` runs a whole night against it in Chromium with fake devices.
+
+Known gaps, none of them hidden:
+
+- A recording that finishes after assembly has read the session is not in the session. The 5-second settling wait and the sweep make this unlikely, not impossible.
+- Sync between tracks trusts LiveKit's recorded start times. It has not been measured on real cameras and a real capture card.
+- A capture card's sound is not published; only its picture.
+- The match in progress is found by polling the session, because `LiveStatus` does not carry it.
