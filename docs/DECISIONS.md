@@ -186,4 +186,35 @@ The spike API (`/token`, `/webhooks/livekit`, `/cross-pool`) was a throwaway. Th
 - **Database:** the event log, read models and accounts share the cluster's Postgres database for now.
 - **Media:** the bucket the recording spike created is the site's media bucket.
 
-LiveKit is still deployed when the media server is on, and still posts webhooks to `/webhooks/livekit`, which nothing answers until phase 3 adds room tokens and webhooks to the real API.
+LiveKit is deployed when the media server is on. From phase 3 it posts webhooks to `/api/webhooks/livekit` on the real server (D26).
+
+## D25. Fixes from the phase 2 code review (decided alone, 2026-12-01)
+
+Three independent reviewers read the phase 2 code. None found an access bypass or an injection. The fixes that changed behaviour someone could rely on:
+
+- **A failed clip's reason is ours, not the underlying error's.** Members and public share links see a short fixed phrase ("the video could not be encoded"); ffmpeg's and the store's own words stay in the server log, with signatures removed from links.
+- **The public clip endpoint returns less.** `PublicClip` has the id, title, status and the two links. Who made the clip, its session and its failure reason are for members.
+- **A render has a time limit**: thirty times the clip's length, and never under five minutes. A stalled network read ends after 30 seconds.
+- **Clips left "rendering" by a crash are rendered again at start-up.**
+- **Deletes remove files before records**, so a delete that fails half way can be asked for again and finishes.
+- **A projection whose code throws stops alone and reports it**; one that keeps failing stops after 30 tries. Before, either froze every read model silently.
+- **A user's player id is derived from the user id**, so retrying registration cannot make a second player.
+- **An invite claimed by a sign-up that never finished is free again after 10 minutes.**
+
+Left open from the review, for a later pass: a merged player is not followed by `getPlayerByUser`; two players can be merged into each other; `getSession` reads its parts in separate statements; two admins can demote each other at the same moment and leave no admin.
+
+## D26. How a live night becomes a session (decided alone, 2026-12-01; to confirm)
+
+DESIGN.md describes the pipeline but leaves these open. All were chosen for phase 3 while the user was away, and are cheap to change.
+
+- **The room's name is the session's id.** Raw recordings therefore sit under `raw/<session id>/`.
+- **A session starts on the first published track, not the first join.** An empty room leaves nothing behind. LiveKit is the record of a room nobody has published in yet.
+- **Time zero is `SessionStarted.startedAt`.** A track's `offset` is where its first frame sits, in seconds after that. A camera that joined an hour in has an offset of 3600.
+- **A night ends when an admin presses "Stop for the night"**, or when LiveKit closes the empty room. Assembly starts once the room's recordings have all finished.
+- **A night with no recordings is deleted**, not kept as an empty session.
+- **Assembly runs in the API process**, one session at a time, and resumes at start-up. DESIGN.md makes it a cluster workflow on the vision pool; that waits on the same thing as D23. The logic is plain functions either way.
+- **One recording, one track.** A person who reconnects appears as two tracks. DESIGN.md's joining of pieces with gaps filled is not built yet.
+- **Originals are the raw recordings.** Nothing is copied; only previews are encoded.
+- **Guests cannot enter the live room yet.** Members and admins only.
+- **The media server is started by hand** (`pnpm stack:up` in `infra/`) before a night and stopped after (`pnpm stack:media-off`). While it is off the live page says so.
+
