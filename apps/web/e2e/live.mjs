@@ -65,8 +65,8 @@ try {
   await step("02-live-page-is-on", async () => {
     await page.getByRole("link", { name: "Live" }).click();
     await page.getByRole("button", { name: "Join" }).waitFor({ timeout: 30000 });
-    const status = await api("/api/live/status");
-    if (!status.body?.available) throw new Error("the live room reports itself off");
+    const status = await api("/api/live");
+    if (!status.body?.available) throw new Error(`the live room reports itself off: ${JSON.stringify(status)}`);
   });
 
   await step("03-join", async () => {
@@ -82,7 +82,7 @@ try {
 
   await step("05-recording-starts", async () => {
     await page.getByText("Recording", { exact: true }).waitFor({ timeout: 45000 });
-    const status = await api("/api/live/status");
+    const status = await api("/api/live");
     sessionId = status.body.session.id;
     return `session ${sessionId}`;
   });
@@ -106,7 +106,7 @@ try {
 
   await step("08-stop-for-the-night", async () => {
     await page.getByRole("button", { name: "Stop for the night" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Stop for the night" }).click();
+    await page.locator('[role=dialog], [role=alertdialog]').getByRole("button", { name: "Stop for the night" }).click();
     await page.getByText(/being put together/).waitFor({ timeout: 30000 });
   });
 
