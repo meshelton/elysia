@@ -1,0 +1,23 @@
+# The API server: Node, ffmpeg for clip rendering, and the workspace's server
+# package with its dependencies. Node runs the TypeScript sources directly.
+FROM node:26-slim
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ffmpeg \
+  && rm -rf /var/lib/apt/lists/* \
+  && npm install -g pnpm@10.33.2
+WORKDIR /app
+# Manifests first, so the install layer is reused until a dependency changes.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY packages/core/package.json packages/core/
+COPY packages/modules/stub/package.json packages/modules/stub/
+COPY apps/server/package.json apps/server/
+COPY apps/web/package.json apps/web/
+COPY infra/package.json infra/
+RUN pnpm install --frozen-lockfile --filter "@smash-clips/server..."
+COPY tsconfig.base.json ./
+COPY packages packages
+COPY apps/server apps/server
+ENV NODE_ENV=production
+USER node
+EXPOSE 3000
+CMD ["node", "apps/server/src/app/main.ts"]

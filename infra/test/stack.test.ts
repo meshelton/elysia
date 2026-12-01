@@ -99,8 +99,11 @@ describe("Caddy configuration", () => {
     expect(file).toContain("protocols h1 h2");
   });
 
-  it("app: one site proxied to the API", () => {
-    expect(appCaddyfile("clips.example.com", "api:3000")).toBe("clips.example.com {\n\treverse_proxy api:3000\n}\n");
+  it("app: /api to the API server, everything else the site, with pages falling back to index.html", () => {
+    const file = appCaddyfile("clips.example.com", "api:3000");
+    expect(file).toContain("clips.example.com {");
+    expect(file).toMatch(/handle \/api\/\* \{\s+reverse_proxy api:3000/);
+    expect(file).toMatch(/handle \{\s+root \* \/srv\s+try_files \{path\} \/index\.html\s+file_server/);
   });
 });
 

@@ -114,9 +114,26 @@ export const mediaCaddyfile = (hostname: string): string =>
     ``,
   ].join("\n");
 
-/** Caddy on the app server: everything to the API. */
+/**
+ * Caddy on the app server: `/api` goes to the API server, everything else is
+ * the site's static files. A path that is not a file is a page inside the
+ * app (e.g. `/sessions/<id>`), so it gets `index.html` and the app's own
+ * router takes over.
+ */
 export const appCaddyfile = (hostname: string, upstream: string): string =>
-  [`${hostname} {`, `\treverse_proxy ${upstream}`, `}`, ``].join("\n");
+  [
+    `${hostname} {`,
+    `\thandle /api/* {`,
+    `\t\treverse_proxy ${upstream}`,
+    `\t}`,
+    `\thandle {`,
+    `\t\troot * /srv`,
+    `\t\ttry_files {path} /index.html`,
+    `\t\tfile_server`,
+    `\t}`,
+    `}`,
+    ``,
+  ].join("\n");
 
 /** Write the Caddyfile from the environment, then run Caddy. Avoids a host file mount. */
 export const CADDY_COMMAND = [

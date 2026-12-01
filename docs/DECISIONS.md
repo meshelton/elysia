@@ -166,3 +166,24 @@ Clip rendering goes to a DigitalOcean MicroVM: a container with ffmpeg and the c
 Known limits: MicroVMs are a public preview, exist only in the MKC1 region (originals are read from Spaces in NYC3 over the internet), and have no UDP or public address, so they can never host LiveKit. Resume time and ffmpeg speed there are unmeasured until the proof in `docs/spikes/microvm-renderer.md`.
 
 Options considered and set aside: starting the media server on demand from the app (the app would hold cloud credentials and create servers), rendering only on the app server (slow, competes with the site), queueing until the next game night, and Cloudflare Containers (a second provider).
+
+## D23. The API writes to the event log directly; cluster entities for commands are deferred (divergence, to confirm)
+
+DESIGN.md has a cluster entity own each session, clip and player stream, handling one command at a time. In phase 2 the API server calls the command logic directly on the event store instead (`apps/server/src/domain/Direct.ts`).
+
+This is correct without entities: every append checks the stream's version, and a command that loses a race reloads and decides again (tested with concurrent commands on one stream). What entities would add is doing that without the retries, and a home for the long-lived state that phase 3's live Session needs.
+
+Why deferred: an entity-backed API has to run inside Alchemy's own service runtime (Bun) to get entity clients, and BetterAuth, the Postgres client and ffmpeg are all unproven there. The logic is the same plain functions either way (`decide` and `evolve`), so moving a stream behind an entity later changes the wiring, not the rules. The natural point is phase 3, with the Session entity.
+
+The cluster itself stays deployed: both pools, with the trivial entity and workflow from the infrastructure spike.
+
+## D24. The recording spike's API is gone from the stack
+
+The spike API (`/token`, `/webhooks/livekit`, `/cross-pool`) was a throwaway. The stack now deploys the real server and site in its place:
+
+- **API:** the server as a Docker image (Node, ffmpeg, the server package), run as a swarm service on the app server.
+- **Site:** the web app built to static files in a Caddy image; Caddy serves them, passes `/api` to the API and terminates HTTPS.
+- **Database:** the event log, read models and accounts share the cluster's Postgres database for now.
+- **Media:** the bucket the recording spike created is the site's media bucket.
+
+LiveKit is still deployed when the media server is on, and still posts webhooks to `/webhooks/livekit`, which nothing answers until phase 3 adds room tokens and webhooks to the real API.

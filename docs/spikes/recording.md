@@ -72,10 +72,4 @@ In `docs/DECISIONS.md`: D14 (file paths), D15 (Egress settings), D16 (fixed-reso
 
 ## How to rerun
 
-```sh
-cd infra && pnpm stack:up
-source infra/scripts/spike-env.sh        # from the repo root; loads secrets without printing them
-node apps/web/spike/drive.mjs --room night1 --seconds 50 --out /tmp/drive.json \
-  sam:devices alex:clock:fixed rita:clock:fixed:relay
-node apps/web/spike/verify.mjs --room night1 --dir /tmp/night1 --drive /tmp/drive.json
-```
+Not as written any more. The spike's token and webhook endpoints lived in a throwaway API that phase 2 replaced with the real server (`docs/DECISIONS.md`, D24), and `infra/scripts/spike-env.sh` went with it. The page and the two scripts are still in `apps/web/spike/`; they need a token endpoint again, which phase 3 adds to the real API, before they can run.

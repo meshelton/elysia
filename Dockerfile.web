@@ -1,0 +1,19 @@
+# The site: the React app built to static files, served by Caddy, which also
+# passes /api to the API server and terminates HTTPS.
+FROM node:26-slim AS build
+RUN npm install -g pnpm@10.33.2
+WORKDIR /app
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY packages/core/package.json packages/core/
+COPY packages/modules/stub/package.json packages/modules/stub/
+COPY apps/server/package.json apps/server/
+COPY apps/web/package.json apps/web/
+COPY infra/package.json infra/
+RUN pnpm install --frozen-lockfile --filter "@smash-clips/web..."
+COPY tsconfig.base.json ./
+COPY packages packages
+COPY apps/web apps/web
+RUN pnpm --filter @smash-clips/web build
+
+FROM caddy:2.11.9
+COPY --from=build /app/apps/web/dist /srv

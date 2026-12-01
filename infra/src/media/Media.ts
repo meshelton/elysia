@@ -14,7 +14,6 @@ import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import type { HostsShape, Server } from "../Hosts.ts";
 import {
-  appCaddyfile,
   CADDY_COMMAND,
   egressConfig,
   IMAGES,
@@ -106,24 +105,4 @@ export const deployMedia = Effect.fn(function* (
   });
 
   return { keys, livekit, egress, ingress, caddy, url: `wss://${media.hostname}` };
-});
-
-/** Caddy on the app server, on the cluster's network so it can reach the API by name. */
-export const deployAppCaddy = Effect.fn(function* (hosts: HostsShape, network: string, upstream: string) {
-  const data = yield* Docker.Volume("AppCaddyData", { context: hosts.app.context });
-  return yield* Docker.Container("AppCaddy", {
-    context: hosts.app.context,
-    name: `${hosts.prefix}-app-caddy`,
-    image: IMAGES.caddy,
-    command: CADDY_COMMAND,
-    environment: { CADDYFILE: appCaddyfile(hosts.app.hostname, upstream) },
-    volumes: [{ hostPath: data.name as unknown as string, containerPath: "/data" }],
-    networks: [{ name: network }],
-    ports: [
-      { external: 80, internal: 80 },
-      { external: 443, internal: 443 },
-    ],
-    restart: "unless-stopped",
-    start: true,
-  });
 });
