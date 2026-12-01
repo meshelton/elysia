@@ -204,8 +204,11 @@ impl ObsClient {
 /// Say goodbye properly, so OBS's log shows a client leaving, not vanishing.
 impl Drop for ObsClient {
     fn drop(&mut self) {
-        let _ = self.socket.close(None);
-        let _ = self.socket.flush();
+        let _ = self.socket.get_ref().set_read_timeout(Some(Duration::from_millis(500)));
+        if self.socket.close(None).is_ok() {
+            // The close is done when OBS has answered it.
+            while self.socket.read().is_ok() {}
+        }
     }
 }
 

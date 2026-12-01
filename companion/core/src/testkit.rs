@@ -214,6 +214,11 @@ impl FakeSite {
         self.state.lock().unwrap().media_off = off;
     }
 
+    /// The key OBS must present, when a real media server issued it.
+    pub fn set_stream_key(&self, key: &str) {
+        self.state.lock().unwrap().stream_key = key.into();
+    }
+
     pub fn set_whip_url(&self, url: &str) {
         self.state.lock().unwrap().whip_url = Some(url.into());
     }

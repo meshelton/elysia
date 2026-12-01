@@ -3,13 +3,13 @@
 //! endpoint that notes what OBS sends. Used by `docker/run.sh`.
 //!
 //! ```text
-//! fake_site PORT [--whip URL]
+//! fake_site PORT [--whip URL --key STREAM_KEY]
 //! ```
 //!
 //! Prints the link to open, then one line per thing that happens. With
-//! `--whip`, the feed points OBS at that address (a real media server)
-//! instead of this program's own endpoint. Type `end` and Enter to end the
-//! night.
+//! `--whip` and `--key`, the feed points OBS at that address (a real media
+//! server) with that key, instead of at this program's own endpoint. Type
+//! `end` and Enter to end the night.
 
 use companion_core::testkit::FakeSite;
 use std::io::BufRead;
@@ -17,10 +17,15 @@ use std::time::Duration;
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let port: u16 = args.next().and_then(|p| p.parse().ok()).expect("usage: fake_site PORT [--whip URL]");
+    let port: u16 = args.next().and_then(|p| p.parse().ok()).expect("usage: fake_site PORT [--whip URL --key STREAM_KEY]");
     let site = FakeSite::start_on(port);
-    if args.next().as_deref() == Some("--whip") {
-        site.set_whip_url(&args.next().expect("--whip needs an address"));
+    while let Some(arg) = args.next() {
+        let value = args.next().unwrap_or_else(|| panic!("{arg} needs a value"));
+        match arg.as_str() {
+            "--whip" => site.set_whip_url(&value),
+            "--key" => site.set_stream_key(&value),
+            other => panic!("unknown argument {other}"),
+        }
     }
     println!("link: {}", site.link());
 

@@ -23,5 +23,13 @@ serde_json = "=1.0.154"
 sha2 = "=0.11.1"
 # No TLS: OBS's WebSocket server is plain ws:// on this machine.
 tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
-ureq = { version = "=3.5.2", features = ["json"] }
+ureq = { version = "=3.5.2", default-features = false, features = ["json", "gzip"] }
 url = "=2.5.9"
+
+# `tls` is always on in a real build: without it https sites cannot be
+# reached. It is a feature only so the Windows code can be type-checked on a
+# machine with no Windows C compiler (the TLS library has C in it):
+#   cargo check --target x86_64-pc-windows-gnu -p smashclips-companion-core --no-default-features
+[features]
+default = ["tls"]
+tls = ["ureq/rustls"]

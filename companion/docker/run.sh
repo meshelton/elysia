@@ -15,6 +15,7 @@ MODE=${1:-offer}
 DOCKER="docker --context default"
 IMAGE=sc-companion-obs
 NET=sc-companion-net
+LK_CLI=livekit/livekit-cli:v2.20.1
 
 cleanup() {
   $DOCKER rm -f sc-companion-obs-run sc-companion-livekit sc-companion-ingress sc-companion-redis >/dev/null 2>&1 || true
@@ -39,34 +40,50 @@ if [ "$MODE" = live ]; then
   KEY=devkey
   SECRET=sc-companion-test-secret-0123456789abcdef
   $DOCKER network create "$NET" >/dev/null
-  $DOCKER run -d --name sc-companion-redis --network "$NET" redis:7-alpine >/dev/null
+  $DOCKER run -d --name sc-companion-redis --network "$NET" redis:8.8.4 >/dev/null
   $DOCKER run -d --name sc-companion-livekit --network "$NET" \
     -e LIVEKIT_CONFIG="$(printf 'port: 7880\nrtc:\n  tcp_port: 7881\n  udp_port: 7882\n  use_external_ip: false\nredis:\n  address: sc-companion-redis:6379\nkeys:\n  %s: %s\ningress:\n  whip_base_url: http://sc-companion-ingress:8080/w\n' "$KEY" "$SECRET")" \
     livekit/livekit-server:v1.13.11 >/dev/null
   $DOCKER run -d --name sc-companion-ingress --network "$NET" \
     -e INGRESS_CONFIG_BODY="$(printf 'api_key: %s\napi_secret: %s\nws_url: ws://sc-companion-livekit:7880\nredis:\n  address: sc-companion-redis:6379\nwhip_port: 8080\nrtc_config:\n  udp_port: 7885\n  use_external_ip: false\nlogging:\n  level: info\n' "$KEY" "$SECRET")" \
-    livekit/ingress:v1.4.3 >/dev/null
+    livekit/ingress:v1.6.0 >/dev/null
   sleep 5
   # Ask LiveKit for a WHIP ingress, as the site's server will.
-  CREATED=$($DOCKER run --rm --network "$NET" livekit/livekit-cli:latest ingress create \
-    --url http://sc-companion-livekit:7880 --api-key "$KEY" --api-secret "$SECRET" \
-    --request '{"input_type":"WHIP_INPUT","name":"companion-test","room_name":"companion-test","participant_identity":"feed:test:game","enable_transcoding":false}' 2>&1) || { echo "$CREATED"; exit 1; }
+  echo '{"input_type":"WHIP_INPUT","name":"companion-test","room_name":"companion-test","participant_identity":"feed:test:game","participant_name":"Test Game"}' >"$BIN/ingress.json"
+  CREATED=$($DOCKER run --rm --network "$NET" -v "$BIN:/request:ro" "$LK_CLI" ingress create \
+    --url http://sc-companion-livekit:7880 --api-key "$KEY" --api-secret "$SECRET" /request/ingress.json 2>&1) || { echo "$CREATED"; exit 1; }
   STREAM_KEY=$(echo "$CREATED" | sed -n 's/.*[Ss]tream[ _]*[Kk]ey[": ]*\([A-Za-z0-9]*\).*/\1/p' | head -1)
   [ -n "$STREAM_KEY" ] || { echo "could not read the stream key from: $CREATED"; exit 1; }
   RUN_ARGS+=(--network "$NET" -e "WHIP_URL=http://sc-companion-ingress:8080/w" -e "WHIP_KEY=$STREAM_KEY")
 fi
 
-set +e
-$DOCKER run "${RUN_ARGS[@]}" "$IMAGE"
-STATUS=$?
-set -e
+LK() { $DOCKER run --rm --network "$NET" "$LK_CLI" "$@" --url http://sc-companion-livekit:7880 --api-key "$KEY" --api-secret "$SECRET" 2>&1; }
 
+set +e
 if [ "$MODE" = live ]; then
+  $DOCKER run "${RUN_ARGS[@]}" "$IMAGE" &
+  # While OBS is live, ask LiveKit who is in the room and what they publish.
+  SEEN=""
+  for _ in $(seq 30); do
+    sleep 2
+    SEEN=$(LK room participants list companion-test)
+    echo "$SEEN" | grep -q 'feed:test:game' && break
+  done
+  sleep 4
+  SEEN=$(LK room participants get --room companion-test feed:test:game)
+  wait %1
+  STATUS=$?
   echo
-  echo "=== what LiveKit saw"
-  $DOCKER run --rm --network "$NET" livekit/livekit-cli:latest room participants list companion-test \
-    --url http://sc-companion-livekit:7880 --api-key "$KEY" --api-secret "$SECRET" 2>&1 | tail -20 || true
-  $DOCKER logs sc-companion-ingress 2>&1 | grep -iE 'whip|track|publish|error' | cut -c1-220 | tail -25 || true
+  echo "=== what LiveKit saw while OBS was live"
+  echo "$SEEN" | cut -c1-200 | head -60
+  echo
+  echo "=== the Ingress's log"
+  $DOCKER logs sc-companion-ingress 2>&1 | grep -iE 'whip|track|publish|error|session' \
+    | sed -E 's/("streamKey": ")[^"]*/\1…/; s/(stream_key:\\?")[^"\\]*/\1…/' | cut -c1-200 | tail -20
+else
+  $DOCKER run "${RUN_ARGS[@]}" "$IMAGE"
+  STATUS=$?
 fi
+set -e
 rm -rf "$BIN"
 exit $STATUS

@@ -44,3 +44,32 @@ The stack is in `infra/`. It costs money while it is up, so nothing here runs by
 5. `pnpm stack:media-off` removes the media server and keeps the site. `pnpm stack:down` removes everything, including the recordings bucket (D17).
 
 Wait for the session to show as ready before step 5: the sweep (D27) finishes a night whose media server has gone, but only from recordings that were already uploaded.
+
+## The capture companion
+
+The desktop app that puts a game on air through OBS (D30) is in `companion/`. It is Rust, built with cargo, and separate from the pnpm workspace. Building the window needs Rust 1.92 or newer and, on Linux, `webkit2gtk-4.1`.
+
+```sh
+cd companion
+cargo test                                   # everything, against a fake site and a fake OBS
+cargo build                                  # the library, companion-cli and the window
+target/debug/companion-cli find-obs          # what it can see of OBS; changes nothing
+target/debug/companion-cli go-live --link 'smashclips://feed?…' --window Factorio
+target/debug/smashclips-companion 'smashclips://feed?…'    # the window
+docker/run.sh                                # a real OBS in Docker, to a fake WHIP endpoint
+docker/run.sh live                           # the same, properly live into a LiveKit Ingress
+```
+
+- `SMASHCLIPS_COMPANION_TRACE=1` prints each request to OBS (names only, never keys).
+- `smashclips-companion --register` makes this copy the handler for `smashclips://` links without installing it.
+- `target/debug/examples/fake_site 18080` (after `cargo build --examples`) is a stand-in site that prints a link to try.
+
+**An installer.** On the system the installer is for: install Rust, then
+
+```sh
+cargo install tauri-cli --version '=2.13.0' --locked
+cd companion/app
+cargo tauri build
+```
+
+On Windows this makes an NSIS `.exe` (and an `.msi`) under `companion/target/release/bundle/`, and the installer registers the `smashclips://` scheme. It is not code-signed, so Windows shows a SmartScreen warning. On Linux it makes a `.deb`, `.rpm` and AppImage. None of the Windows or macOS side has been run yet; D30 lists what is untested.

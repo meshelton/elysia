@@ -287,3 +287,43 @@ The desktop companion itself is in `companion/`. This is everything else: the li
 - The production path through Caddy (`/w`) and the public address. `infra/src/media/` already has Ingress, `ingress.whip_base_url` and the `/w` route, and was not changed.
 - A member can make any number of feeds; there is no limit per person or per night.
 - The page cannot stop a feed from OBS; only the companion can.
+
+## D30. The capture companion as built (decided alone, 2026-12-01; to confirm)
+
+The companion is in `companion/`: a Rust library with all the logic (`core/`), a command line over it (`companion-cli`), and a thin Tauri 2 window (`app/`). It is built with cargo and is not part of the pnpm workspace. It follows the contract in `packages/core/src/companion.ts` unchanged.
+
+**Where it differs from DESIGN.md, on purpose**
+
+- **OBS is not started with `--startstreaming`** (DESIGN.md step 3). OBS starts on the companion's profile with an empty scene, and the stream is started over the WebSocket (`StartStream`) once the person has picked a window. An empty scene is never sent.
+- **The profile is written to disk; the capture is not.** The capture inputs are created over the WebSocket after OBS starts, from the input kinds that OBS reports, so no source JSON is hand-written per platform. The scene collection on disk holds one empty scene and no "Desktop Audio" or "Mic/Aux".
+- **Window capture on every platform, not game capture.** Windows uses `window_capture` with Windows Graphics Capture. Game capture (hooking) is not offered; exclusive-fullscreen games may need it later.
+
+**Choices DESIGN.md leaves open**
+
+- **The companion's OBS things are all named "Smash Clips"** (profile, scene collection). The person's own profiles and scenes are never opened. If OBS is already open on the person's own scenes, the companion says "close OBS" and does nothing; it only reuses a running OBS that is already on its own profile.
+- **When the feed ends the companion puts OBS back:** it selects the profile and scene collection the person had before, and asks OBS to close politely (SIGTERM, or `taskkill` without `/F`). Killing OBS would leave its "did not shut down properly" dialog for the next start.
+- **OBS's WebSocket server is switched on in OBS's settings before OBS starts.** The `--websocket_port` and `--websocket_password` flags only override values; they do not enable the server. A port and password the person already set are kept. The settings are in `plugin_config/obs-websocket/config.json` from OBS 30.2, and in `global.ini` before.
+- **Encoder: x264, CBR at the site's bitrate, a keyframe every second, no B-frames, `zerolatency`, Opus audio, 1920x1080.** One second because OBS's WHIP output does not answer keyframe requests, so a viewer who joins waits for the next keyframe. Hardware encoders are not chosen yet: the WebSocket API cannot list them, and their ids differ between OBS versions. x264 at 1080p60 costs CPU while a game runs; this is the first thing to revisit.
+- **Sound is the game's only, or none.** Windows: a `wasapi_process_output_capture` input for the same window. macOS 13+: the window capture's own sound. Linux: none, because OBS 33 has no built-in per-application capture. Whole-system sound is never used.
+- **On Linux OBS is started with `QT_QPA_PLATFORM=xcb`**, because OBS only lists windows (`xcomposite_input`) under X11. On a Wayland desktop this reaches games through XWayland.
+- **A site is approved once.** The first link for a site shows its host and asks. Only https, or http for `localhost` and `127.0.0.1`. Nothing is sent to a site before the answer.
+- **The app registers the `smashclips://` scheme through its installer.** Run without installing, `smashclips-companion --register` does it for the user.
+- **Tauri 2.13.0** (released three days before this was written) with the deep-link and single-instance plugins, all pinned exactly; `Cargo.lock` is committed.
+
+**A bug in OBS worth knowing.** Asking OBS over the WebSocket for a list (`GetInputPropertiesListPropertyItems`) crashes OBS 33.0.3 when the list has an item whose value is a null string. Seen for real on Linux with `xcomposite_input` before a window is set. The macOS application list has such an item always (read in the source, not run). So Linux gives the capture a placeholder window first, and macOS uses window mode and never asks for the application list.
+
+**What was tested, and how**
+
+- 98 unit and integration tests (`cargo test` in `companion/`), including the whole feed against a fake site and a fake OBS inside the test suite.
+- `companion/docker/run.sh`: OBS 33.0.3 (Arch Linux package) with no screen in Docker. Found, version read, files written, started, WebSocket connected with a password, window listed and captured, `StartStream` made OBS POST its SDP offer with the stream key as bearer token, stop made it send DELETE, OBS closed cleanly.
+- `companion/docker/run.sh live`: the same into a LiveKit server and Ingress on a private Docker network. The feed went live at 8000 kbit/s and LiveKit showed H.264 and Opus tracks from the feed's participant.
+- The Tauri window was started on a virtual screen with a link as its argument and showed the "trust this site?" question; a second copy handed its link to the first and exited. `cargo tauri build` made a `.deb` whose desktop entry claims `x-scheme-handler/smashclips`.
+- The library, command line and tests type-check for Windows (`cargo check --target x86_64-pc-windows-gnu --no-default-features`).
+
+**Not tested: everything that needs a real Windows or macOS machine, and some Linux cases**
+
+- Windows: finding OBS through the registry and the usual folders; the working folder OBS needs; `window_capture` and `wasapi_process_output_capture` settings; `tasklist` and `taskkill`; the Tauri window, the NSIS installer and its scheme registration. The registry keys were read from the OBS 27 installer script; the current installer's script was not found.
+- macOS: finding `OBS.app`; starting it through `open -a … --args`; window capture and its sound (believed to be the owning application's only; not run); screen recording permission prompts, which the person must answer in OBS; `pkill`; the link arriving as an event.
+- Linux: the Flatpak (`flatpak run --socket=x11 --env=QT_QPA_PLATFORM=xcb`), a real Wayland desktop, a real tray (`--minimize-to-tray` had no tray to go to in Docker), and the fallback to the desktop's own "share a window" dialog when OBS has no window list.
+- Any OBS other than 33.0.3. The `global.ini` path for OBS 30.0 and 30.1 is from the source only.
+- An OBS that opens on a dialog (after a crash, or a first start on macOS). The companion then says OBS did not answer and leaves it open.
