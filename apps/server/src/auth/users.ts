@@ -36,11 +36,41 @@ export const countUsers = async (pool: pg.Pool): Promise<number> => {
  * Sets a user's role. Undefined when there is no such user. The id is compared
  * as text so that an id that is not even a UUID is "not found", not an error.
  */
-export const updateRole = async (pool: pg.Pool, userId: string, role: Role): Promise<User | undefined> => {
-  const result = await pool.query(
-    'update "user" set role = $2, "updatedAt" = now() where id::text = $1 returning id, name, email, role',
-    [userId, role],
-  );
-  const row = result.rows[0];
-  return row ? toUser(row) : undefined;
+/**
+ * Changes a role. Returns undefined for an unknown user, and "last-admin"
+ * when the change would leave no admin.
+ *
+ * The admins' rows are locked first, so of two admins demoting each other at
+ * the same moment the second waits, sees it is now the only one left, and is
+ * refused.
+ */
+export const updateRole = async (
+  pool: pg.Pool,
+  userId: string,
+  role: Role,
+): Promise<User | "last-admin" | undefined> => {
+  const client = await pool.connect();
+  try {
+    await client.query("begin");
+    const admins = await client.query<{ id: string }>(
+      `select id::text as id from "user" where role = 'admin' order by id for update`,
+    );
+    const others = admins.rows.filter((row) => row.id !== userId).length;
+    if (role !== "admin" && others === 0 && admins.rows.length > 0) {
+      await client.query("rollback");
+      return "last-admin";
+    }
+    const result = await client.query(
+      'update "user" set role = $2, "updatedAt" = now() where id::text = $1 returning id, name, email, role',
+      [userId, role],
+    );
+    await client.query("commit");
+    const row = result.rows[0];
+    return row ? toUser(row) : undefined;
+  } catch (error) {
+    await client.query("rollback").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
 };

@@ -17,7 +17,7 @@ import * as Exit from "effect/Exit";
 import { BadRequest, Forbidden, NotFound as ApiNotFound, Unauthorized } from "effect/http-api/HttpApiError";
 import * as HttpServerRespondable from "effect/http/HttpServerRespondable";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import { InviteNotFound, UserNotFound } from "../services/Auth.ts";
+import { InviteNotFound, LastAdmin, UserNotFound } from "../services/Auth.ts";
 import { NotFound as CommandNotFound, Rejected } from "../services/Commands.ts";
 
 /** Which of the API's errors an endpoint declares, and so may answer with. */
@@ -41,7 +41,12 @@ export const toApiFailure = (failure: unknown, declared: Declared): ApiFailure |
   ) {
     return new ApiNotFound();
   }
-  if (declared === "change" && (failure instanceof BadRequest || failure instanceof Rejected)) return new BadRequest();
+  if (
+    declared === "change" &&
+    (failure instanceof BadRequest || failure instanceof Rejected || failure instanceof LastAdmin)
+  ) {
+    return new BadRequest();
+  }
   return undefined;
 };
 

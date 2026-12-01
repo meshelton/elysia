@@ -22,6 +22,11 @@ export class UserNotFound extends Schema.TaggedError<UserNotFound>()("UserNotFou
   userId: Schema.String,
 }) {}
 
+/** The change would leave the site with no admin at all. */
+export class LastAdmin extends Schema.TaggedError<LastAdmin>()("LastAdmin", {
+  userId: Schema.String,
+}) {}
+
 export class InviteNotFound extends Schema.TaggedError<InviteNotFound>()("InviteNotFound", {
   inviteId: Schema.String,
 }) {}
@@ -32,7 +37,7 @@ export interface AuthShape {
   /** The signed-in user for a request's headers (its session cookie), if any. */
   readonly userFromHeaders: (headers: Headers) => Effect.Effect<User | undefined, AuthError>;
   readonly listUsers: Effect.Effect<ReadonlyArray<User>, AuthError>;
-  readonly setRole: (userId: string, role: Role) => Effect.Effect<User, UserNotFound | AuthError>;
+  readonly setRole: (userId: string, role: Role) => Effect.Effect<User, UserNotFound | LastAdmin | AuthError>;
   readonly listInvites: Effect.Effect<ReadonlyArray<Invite>, AuthError>;
   /** Makes an invite and the sign-up link that carries its one-time token. */
   readonly createInvite: (input: {

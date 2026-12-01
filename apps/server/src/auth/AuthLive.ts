@@ -11,7 +11,7 @@ import { getMigrations } from "better-auth/db/migration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import pg from "pg";
-import { Auth, AuthError, InviteNotFound, UserNotFound } from "../services/Auth.ts";
+import { Auth, AuthError, InviteNotFound, LastAdmin, UserNotFound } from "../services/Auth.ts";
 import { makeBetterAuth } from "./betterAuth.ts";
 import { ensureInviteTable, insertInvite, inviteUrl, revokeInvite, selectInvites } from "./invites.ts";
 import { settleSignUp, type SignUpScope } from "./signUp.ts";
@@ -130,7 +130,14 @@ export const AuthLive = (options: AuthOptions): Layer.Layer<Auth, AuthError> =>
 
         setRole: (userId, role) =>
           attempt("setting a role", () => updateRole(pool, userId, role)).pipe(
-            Effect.flatMap((user) => (user ? Effect.succeed(user) : Effect.fail(new UserNotFound({ userId })))),
+            Effect.flatMap(
+              (user): Effect.Effect<User, UserNotFound | LastAdmin> =>
+                user === undefined
+                  ? Effect.fail(new UserNotFound({ userId }))
+                  : user === "last-admin"
+                    ? Effect.fail(new LastAdmin({ userId }))
+                    : Effect.succeed(user),
+            ),
           ),
 
         listInvites: attempt("listing invites", () => selectInvites(pool)),

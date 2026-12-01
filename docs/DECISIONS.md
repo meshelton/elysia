@@ -201,7 +201,7 @@ Three independent reviewers read the phase 2 code. None found an access bypass o
 - **A user's player id is derived from the user id**, so retrying registration cannot make a second player.
 - **An invite claimed by a sign-up that never finished is free again after 10 minutes.**
 
-Left open from the review, for a later pass: a merged player is not followed by `getPlayerByUser`; two players can be merged into each other; `getSession` reads its parts in separate statements; two admins can demote each other at the same moment and leave no admin.
+Left open from the review, for a later pass: a merged player is not followed by `getPlayerByUser`; two players can be merged into each other; `getSession` reads its parts in separate statements. (Two admins demoting each other at once is fixed: a role change that would leave no admin is refused.)
 
 ## D26. How a live night becomes a session (decided alone, 2026-12-01; to confirm)
 

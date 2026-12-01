@@ -268,6 +268,27 @@ describe("roles", () => {
     expect(await t.run((service) => service.listUsers)).toEqual([{ ...before, role: "admin" }]);
   });
 
+  it("never leaves the site without an admin, even when two admins demote each other at once", async () => {
+    const t = await start();
+    const ids: Array<string> = [];
+    for (const email of ["a@example.com", "b@example.com"]) {
+      const { token } = await t.invite("admin");
+      ids.push((await t.currentUser(cookieOf(await t.signUp(email, token))))!.id);
+    }
+    const [a, b] = ids as [string, string];
+    const results = await Promise.all([
+      t.run((service) => Effect.result(service.setRole(a, "member"))),
+      t.run((service) => Effect.result(service.setRole(b, "member"))),
+    ]);
+    const roles = (await t.run((service) => service.listUsers)).map((user) => user.role).sort();
+    expect(roles).toEqual(["admin", "member"]);
+    expect(results.filter((result) => result._tag === "Failure")).toHaveLength(1);
+
+    // And the one admin left cannot be demoted at all.
+    const last = (await t.run((service) => service.listUsers)).find((user) => user.role === "admin")!;
+    expect(await t.run((service) => Effect.flip(service.setRole(last.id, "guest")))).toMatchObject({ _tag: "LastAdmin" });
+  });
+
   it("setRole fails with UserNotFound for an unknown id", async () => {
     const t = await start();
     for (const userId of ["no-such-user", "00000000-0000-4000-8000-000000000000"]) {
