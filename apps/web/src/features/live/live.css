@@ -1,0 +1,92 @@
+/*
+ * The live room. Colours come from theme.css. The ones below are not in the
+ * theme: video is letterboxed on true black whatever the page colour, and
+ * the dialog's backdrop is a scrim.
+ */
+.live-page {
+  --live-black: #000;
+  --live-scrim: rgb(0 0 0 / 0.6);
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 0 16px 48px;
+}
+.live-page h2 { margin: 12px 0; }
+.live-page h3 { margin: 0 0 8px; font-size: 15px; }
+.live-page button, .live-page select, .live-page input[type="text"] { min-height: 40px; touch-action: manipulation; }
+.live-page button:hover:not(:disabled) { border-color: var(--text-muted); }
+.live-muted { color: var(--text-muted); }
+.live-small { font-size: 13px; margin: 8px 0 0; }
+.live-error { color: var(--danger); }
+.live-error p { margin: 0 0 4px; }
+.live-done { color: var(--success); min-height: 1.5em; margin: 8px 0 0; }
+.live-sr {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
+.live-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--gap); }
+.live-push { margin-left: auto; }
+.live-panel {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 12px; margin-top: var(--gap);
+}
+.live-banner {
+  background: var(--surface-raised); border: 1px solid var(--warning); border-radius: var(--radius);
+  padding: 8px 12px;
+}
+
+/* Recording indicator: the dot is decoration, the word carries the meaning. */
+.live-recording { margin: 0; color: var(--text-muted); }
+.live-recording.on { color: var(--danger); font-weight: 600; }
+.live-recording.on::before {
+  content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 6px;
+  border-radius: 50%; background: var(--danger);
+}
+
+/* Before joining */
+.live-prejoin { display: grid; gap: var(--gap); max-width: 480px; }
+.live-preview {
+  aspect-ratio: 16 / 9; background: var(--live-black); border-radius: var(--radius); overflow: hidden;
+  display: grid; place-items: center;
+}
+.live-preview video { width: 100%; height: 100%; object-fit: cover; }
+.live-mirrored { transform: scaleX(-1); } /* yourself, as in a mirror */
+.live-fields { display: grid; grid-template-columns: max-content 1fr; gap: 8px var(--gap); align-items: center; }
+.live-fields button { grid-column: 2; justify-self: start; }
+form.live-fields { margin-top: var(--gap); }
+
+/* The game */
+.live-stage {
+  aspect-ratio: 16 / 9; max-height: 70vh; width: 100%; background: var(--live-black);
+  border-radius: var(--radius); overflow: hidden; display: grid; place-items: center; margin-bottom: 8px;
+}
+.live-stage video { width: 100%; height: 100%; object-fit: contain; }
+
+/* The camera strip */
+.live-strip { list-style: none; display: flex; gap: var(--gap); overflow-x: auto; padding: 4px; margin: var(--gap) 0 0; }
+.live-tile { flex: 0 0 180px; }
+.live-tile-picture {
+  aspect-ratio: 16 / 9; background: var(--surface-raised); border-radius: var(--radius); overflow: hidden;
+  display: grid; place-items: center; outline: 2px solid transparent;
+}
+.live-tile.speaking .live-tile-picture { outline-color: var(--success); }
+.live-tile-picture video { width: 100%; height: 100%; object-fit: cover; }
+.live-initial { font-size: 28px; color: var(--text-muted); }
+.live-tile-name { margin: 4px 0 0; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.live-tile input[type="range"] { width: 100%; padding: 0; }
+
+/* Live controls */
+.live-clip { font-weight: 600; padding: 6px 20px; }
+.live-match { margin: 8px 0 0; }
+.live-clock { font-family: var(--font-mono); }
+.live-feeds { list-style: none; padding: 0; margin: var(--gap) 0 0; display: grid; gap: 8px; }
+
+/* The "stop for the night" question */
+.live-overlay {
+  position: fixed; inset: 0; background: var(--live-scrim);
+  display: grid; place-items: center; padding: 16px; z-index: 10;
+}
+.live-dialog {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px; max-width: 420px;
+}
+.live-dialog-actions { justify-content: flex-end; margin-top: var(--gap); }
