@@ -253,6 +253,9 @@ importers:
       '@effect/sql-pg':
         specifier: 'catalog:'
         version: 4.1.7(effect@4.1.7)
+      '@smash-clips/core':
+        specifier: workspace:*
+        version: link:../packages/core
       '@smash-clips/server':
         specifier: workspace:*
         version: link:../apps/server

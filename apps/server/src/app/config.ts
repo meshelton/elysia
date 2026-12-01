@@ -14,6 +14,19 @@ export interface ServerConfig {
     readonly accessKey: string;
     readonly secretKey: string;
   };
+  /**
+   * Optional: without the keys there is no live room at all. With keys but no
+   * `host`, the media server is off: the live room says so, and webhooks that
+   * are still on their way are verified as usual.
+   */
+  readonly liveKit?: {
+    readonly apiKey: string;
+    readonly apiSecret: string;
+    /** LiveKit's API on the private network, e.g. `http://10.0.0.3:7880`. */
+    readonly host?: string;
+    /** What browsers connect to, e.g. `wss://live.example.com`. */
+    readonly publicUrl?: string;
+  };
   /** Optional: creates the first admin when there are no users at all. */
   readonly bootstrapAdmin?: { readonly email: string; readonly password: string; readonly name: string };
 }
@@ -38,6 +51,17 @@ export const readConfig = (env: Record<string, string | undefined> = process.env
   if ((email === undefined) !== (password === undefined)) {
     throw new ConfigError("set both BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD, or neither");
   }
+  const liveKey = env.LIVEKIT_API_KEY;
+  const liveSecret = env.LIVEKIT_API_SECRET;
+  if ((liveKey === undefined) !== (liveSecret === undefined)) {
+    throw new ConfigError("set both LIVEKIT_API_KEY and LIVEKIT_API_SECRET, or neither");
+  }
+  if ((env.LIVEKIT_HOST === undefined) !== (env.LIVEKIT_URL === undefined)) {
+    throw new ConfigError("set both LIVEKIT_HOST and LIVEKIT_URL, or neither");
+  }
+  if (env.LIVEKIT_HOST !== undefined && liveKey === undefined) {
+    throw new ConfigError("LIVEKIT_HOST needs LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
+  }
   return {
     port,
     databaseUrl: need("DATABASE_URL"),
@@ -50,6 +74,15 @@ export const readConfig = (env: Record<string, string | undefined> = process.env
       accessKey: need("S3_ACCESS_KEY"),
       secretKey: need("S3_SECRET_KEY"),
     },
+    ...(liveKey && liveSecret
+      ? {
+          liveKit: {
+            apiKey: liveKey,
+            apiSecret: liveSecret,
+            ...(env.LIVEKIT_HOST && env.LIVEKIT_URL ? { host: env.LIVEKIT_HOST, publicUrl: env.LIVEKIT_URL } : {}),
+          },
+        }
+      : {}),
     ...(email && password ? { bootstrapAdmin: { email, password, name: env.BOOTSTRAP_ADMIN_NAME ?? "Admin" } } : {}),
   };
 };

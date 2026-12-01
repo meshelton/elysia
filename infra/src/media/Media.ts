@@ -8,6 +8,7 @@
  * are kept off the internet by the cloud firewall.
  */
 import * as Docker from "@alchemy.run/docker";
+import { LIVEKIT_WEBHOOK_PATH } from "@smash-clips/core";
 import * as Output from "alchemy/Output";
 import { Random } from "alchemy/Random";
 import * as Effect from "effect/Effect";
@@ -24,8 +25,8 @@ import {
   type LiveKitKeys,
 } from "./config.ts";
 
-/** Where LiveKit posts its webhooks on the API. */
-export const WEBHOOK_PATH = "/webhooks/livekit";
+/** Where LiveKit posts its webhooks on the API: the path the server listens on. */
+export const WEBHOOK_PATH = LIVEKIT_WEBHOOK_PATH;
 
 /** The LiveKit API key and secret, generated once and kept in the stack's state. */
 export const liveKitKeys = Effect.gen(function* () {

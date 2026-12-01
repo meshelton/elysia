@@ -11,8 +11,9 @@ import * as Output from "alchemy/Output";
 import { Random } from "alchemy/Random";
 import * as Effect from "effect/Effect";
 import { fileURLToPath } from "node:url";
-import type { HostsShape } from "./Hosts.ts";
-import { appCaddyfile, CADDY_COMMAND } from "./media/config.ts";
+import * as Redacted from "effect/Redacted";
+import type { HostsShape, Server } from "./Hosts.ts";
+import { appCaddyfile, CADDY_COMMAND, PORTS, type LiveKitKeys } from "./media/config.ts";
 import type { RecordingsShape } from "./Recordings.ts";
 
 export const API_PORT = 3000;
@@ -26,6 +27,10 @@ export const deploySite = Effect.fn(function* (
   /** The cluster's overlay network, which the API and Caddy join. */
   network: string,
   recordings: RecordingsShape,
+  /** LiveKit's keys. They exist whether or not the media server does: the API signs room tokens with them. */
+  liveKit: Output.Output<LiveKitKeys>,
+  /** The media server, while it is up. Without it the live room reports itself off. */
+  media: Server | undefined,
 ) {
   const authSecret = yield* Random("AuthSecret", { bytes: 32 });
   const adminPassword = yield* Random("BootstrapAdminPassword", { bytes: 16 });
@@ -58,6 +63,15 @@ export const deploySite = Effect.fn(function* (
       BOOTSTRAP_ADMIN_EMAIL: hosts.settings.adminEmail,
       BOOTSTRAP_ADMIN_PASSWORD: adminPassword.text,
       BOOTSTRAP_ADMIN_NAME: "Admin",
+      LIVEKIT_API_KEY: liveKit.pipe(Output.map((keys) => keys.apiKey)),
+      LIVEKIT_API_SECRET: liveKit.pipe(Output.map((keys) => Redacted.make(keys.apiSecret))),
+      ...(media === undefined
+        ? {}
+        : {
+            // The API talks to LiveKit over the private network; browsers use the public address.
+            LIVEKIT_HOST: media.privateIp.pipe(Output.map((ip) => `http://${ip}:${PORTS.livekit}`)),
+            LIVEKIT_URL: `wss://${media.hostname}`,
+          }),
       // The tag never changes, so this is what rolls the service to a new build.
       IMAGE_ID: serverImage.imageId,
     } as unknown as Record<string, string>,

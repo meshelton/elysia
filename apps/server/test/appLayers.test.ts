@@ -30,3 +30,15 @@ it("reads its settings, and names a missing one without printing any value", () 
   expect(() => readConfig({ ...env, BOOTSTRAP_ADMIN_EMAIL: "a@b.c" })).toThrow(/both BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD/);
   expect(() => readConfig({ ...env, PORT: "abc" })).toThrow(/PORT/);
 });
+
+it("reads the live room's settings: none, keys only (media server off), or all", () => {
+  expect(readConfig(env).liveKit).toBeUndefined();
+  const keys = { LIVEKIT_API_KEY: "APIx", LIVEKIT_API_SECRET: "s" };
+  expect(readConfig({ ...env, ...keys }).liveKit).toEqual({ apiKey: "APIx", apiSecret: "s" });
+  expect(
+    readConfig({ ...env, ...keys, LIVEKIT_HOST: "http://10.0.0.3:7880", LIVEKIT_URL: "wss://live.example.com" }).liveKit,
+  ).toEqual({ apiKey: "APIx", apiSecret: "s", host: "http://10.0.0.3:7880", publicUrl: "wss://live.example.com" });
+  expect(() => readConfig({ ...env, LIVEKIT_API_KEY: "APIx" })).toThrow(/both LIVEKIT_API_KEY and LIVEKIT_API_SECRET/);
+  expect(() => readConfig({ ...env, ...keys, LIVEKIT_HOST: "http://x" })).toThrow(/both LIVEKIT_HOST and LIVEKIT_URL/);
+  expect(() => readConfig({ ...env, LIVEKIT_HOST: "http://x", LIVEKIT_URL: "wss://x" })).toThrow(/needs LIVEKIT_API_KEY/);
+});

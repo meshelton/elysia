@@ -27,9 +27,9 @@ export default Alchemy.Stack(
     if (database.network?.kind !== "docker") {
       return yield* Effect.die(new Error("the cluster database is not on a Docker network"));
     }
-    const site = yield* deploySite(hosts, database, database.network.name as string, recordings);
     // The keys outlive the media server: the API signs room tokens with them.
     const keys = yield* liveKitKeys;
+    const site = yield* deploySite(hosts, database, database.network.name as string, recordings, keys, hosts.media);
     const media = hosts.media ? yield* deployMedia(hosts, hosts.media, keys) : undefined;
     return {
       siteUrl: site.url,

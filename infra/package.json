@@ -18,6 +18,7 @@
     "@effect/platform-bun": "catalog:",
     "@effect/platform-node": "catalog:",
     "@effect/sql-pg": "catalog:",
+    "@smash-clips/core": "workspace:*",
     "@smash-clips/server": "workspace:*",
     "alchemy": "catalog:",
     "effect": "catalog:",
