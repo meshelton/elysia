@@ -1,0 +1,169 @@
+/*
+ * The session viewer and clipper. Colours come from theme.css. The two
+ * below are not in the theme: video is letterboxed on true black whatever
+ * the page colour, and labels over video need a scrim and a light edge.
+ */
+.viewer-page {
+  --viewer-black: #000;
+  --viewer-scrim: rgb(0 0 0 / 0.6);
+  --viewer-edge: rgb(255 255 255 / 0.4);
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: 0 16px 48px;
+}
+.viewer-page h2 { margin: 12px 0; }
+.viewer-back { display: inline-block; margin-top: 12px; }
+.viewer-muted { color: var(--text-muted); }
+.viewer-small { font-size: 14px; }
+.viewer-error { color: var(--danger); }
+.viewer-sr {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
+.viewer button, .viewer input[type="text"], .viewer select { min-height: 40px; touch-action: manipulation; }
+.viewer button:hover:not(:disabled) { border-color: var(--text-muted); }
+button.viewer-link {
+  background: none; border: none; color: var(--accent);
+  padding: 0 4px; min-height: 0; font-size: 14px;
+}
+.viewer-game-pick { display: block; margin-bottom: 8px; }
+
+/* Player */
+.viewer-stage { position: relative; background: var(--viewer-black); border-radius: var(--radius); overflow: hidden; }
+/* The frame has the game video's exact shape (set from the component), so
+   camera positions in % of the frame are exactly where they land in the clip. */
+.viewer-frame {
+  position: relative; margin: 0 auto;
+  aspect-ratio: var(--ratio, 16 / 9);
+  width: min(100%, calc(70vh * var(--r, 1.7778)));
+}
+.viewer-game { display: block; width: 100%; height: 100%; }
+.viewer-frame.no-game .viewer-game { opacity: 0; } /* "Game video" off: black, like the clip */
+.viewer-cam {
+  position: absolute; overflow: hidden; border-radius: 4px;
+  box-shadow: 0 0 0 1px var(--viewer-edge), 0 2px 8px var(--viewer-scrim);
+  cursor: move; touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.viewer-cam video { display: block; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+.viewer-cam.dragging, .viewer-cam:focus-visible { box-shadow: 0 0 0 2px var(--accent), 0 4px 14px var(--viewer-scrim); }
+.viewer-cam-label {
+  position: absolute; left: 4px; top: 4px; font-size: 11px; line-height: 1.2; padding: 1px 5px;
+  background: var(--viewer-scrim); color: var(--text); border-radius: 3px; pointer-events: none;
+  opacity: 0; transition: opacity 0.15s;
+}
+.viewer-cam:hover .viewer-cam-label, .viewer-cam.dragging .viewer-cam-label, .viewer-cam:focus-visible .viewer-cam-label { opacity: 1; }
+.viewer-cam-resize {
+  position: absolute; right: 0; bottom: 0; width: 18px; height: 18px; cursor: nwse-resize;
+  background: linear-gradient(135deg, transparent 50%, var(--text) 50%);
+}
+@media (pointer: coarse) {
+  .viewer-cam-resize { width: 28px; height: 28px; }
+  .viewer-cam-label { opacity: 1; }
+}
+
+/* Timeline under the video */
+.viewer-timeline {
+  position: relative; margin-top: 10px; padding: 18px 0 10px;
+  cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none;
+}
+.viewer-timeline.dragging { cursor: grabbing; }
+.viewer-tl-track { position: relative; height: 10px; background: var(--border); border-radius: 5px; }
+.viewer-tl-range {
+  position: absolute; top: 0; bottom: 0;
+  background: color-mix(in srgb, var(--accent) 55%, transparent);
+  border-radius: 2px;
+}
+.viewer-tl-playhead {
+  position: absolute; top: -6px; bottom: -6px; width: 2px; margin-left: -1px;
+  background: var(--text); border-radius: 1px; pointer-events: none;
+}
+.viewer-tl-marker {
+  position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px;
+  background: var(--warning); pointer-events: none;
+}
+.viewer-tl-handle {
+  /* A wide invisible area to grab, a thin visible line and a label. */
+  position: absolute; top: -16px; bottom: -8px; width: 28px; margin-left: -14px;
+  cursor: ew-resize; z-index: 2;
+}
+.viewer-tl-handle::before {
+  content: ""; position: absolute; left: 50%; top: 12px; bottom: 0; width: 4px; margin-left: -2px;
+  background: var(--accent); border-radius: 2px;
+}
+.viewer-tl-handle span {
+  position: absolute; top: 0; font-size: 10px; font-weight: 800; line-height: 1;
+  color: var(--accent-text); background: var(--accent); padding: 2px 4px; border-radius: 3px;
+}
+.viewer-tl-in span { left: 50%; margin-left: -2px; border-bottom-left-radius: 0; }
+.viewer-tl-out span { right: 50%; margin-right: -2px; border-bottom-right-radius: 0; }
+.viewer-tl-hover {
+  position: absolute; bottom: 100%; transform: translateX(-50%);
+  font-size: 12px; font-variant-numeric: tabular-nums;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px;
+  pointer-events: none; white-space: nowrap;
+}
+
+/* Markers */
+.viewer-markers { margin-top: 12px; }
+.viewer-markers ul { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; padding: 0; margin: 0 0 8px; }
+.viewer-markers form { display: flex; flex-wrap: wrap; gap: 8px; }
+.viewer-markers input { flex: 0 1 260px; }
+
+/* Clipper */
+.viewer-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px; margin: 16px 0;
+}
+.viewer-inout { display: flex; flex-wrap: wrap; gap: 16px 28px; align-items: center; }
+button.viewer-point {
+  background: none; border: none; margin-left: 4px; padding: 0 4px;
+  font-variant-numeric: tabular-nums; text-decoration: underline dotted;
+}
+.viewer-time { margin-left: auto; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.viewer-nudge { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; align-items: center; }
+.viewer-nudge .viewer-play {
+  min-width: 96px; font-weight: 700;
+  background: var(--text); color: var(--bg); border-color: var(--text);
+}
+.viewer-sources {
+  border: 1px solid var(--border); border-radius: var(--radius);
+  display: flex; flex-wrap: wrap; gap: 6px 20px; padding: 10px 14px; margin: 0;
+}
+.viewer-sources legend { color: var(--text-muted); padding: 0 6px; }
+.viewer-sources label { display: flex; align-items: center; gap: 8px; min-height: 40px; cursor: pointer; }
+.viewer-sources input { width: 20px; height: 20px; }
+.viewer-make { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.viewer-make input { flex: 1 1 220px; }
+button.viewer-big { padding: 10px 22px; font-weight: 600; }
+.viewer-job { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.viewer-job:empty { display: none; }
+/* How far along a render is, the server does not say; the bar only shows that it is working. */
+.viewer-progress {
+  flex: 1; height: 10px; border-radius: 5px; overflow: hidden;
+  background: linear-gradient(90deg, var(--bg) 0%, var(--success) 50%, var(--bg) 100%);
+  background-size: 200% 100%;
+  animation: viewer-working 1.6s linear infinite;
+}
+@keyframes viewer-working { from { background-position: 200% 0; } to { background-position: 0 0; } }
+@media (prefers-reduced-motion: reduce) { .viewer-progress { animation: none; } }
+
+/* Clip list */
+.viewer-clip-list { list-style: none; padding: 0; margin: 0; }
+.viewer-clip-list li {
+  padding: 12px 14px; margin-bottom: 8px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.viewer-clip-list li.new { border-color: var(--success); }
+.viewer-clip-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+.viewer-clip-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.viewer-clip-actions a { padding: 8px 6px; }
+.viewer-clip-actions label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.viewer-clip-video { display: block; width: 100%; max-height: 70vh; margin-top: 10px; background: var(--viewer-black); }
+.viewer-status-failed { color: var(--danger); }
+.viewer-status-ready { color: var(--success); }
+.viewer-status-rendering { color: var(--warning); }
+
+@media (max-width: 600px) {
+  .viewer-nudge button { flex: 1 1 28%; }
+  .viewer-make button { width: 100%; }
+}
