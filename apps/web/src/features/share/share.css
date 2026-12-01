@@ -1,0 +1,44 @@
+/* The shared clip page. Colours and spacing come from the variables in theme.css. */
+
+.share {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: calc(var(--gap) * 2) var(--gap);
+}
+
+.share h1 {
+  margin: 0 0 var(--gap);
+  font-size: 1.4rem;
+  overflow-wrap: anywhere;
+}
+
+.share-video {
+  display: block;
+  width: 100%;
+  max-height: 80vh;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.share-download {
+  display: inline-block;
+  padding: 6px 12px;
+  background: var(--accent);
+  border-radius: var(--radius);
+  color: var(--accent-text);
+  text-decoration: none;
+}
+
+.share-note {
+  color: var(--text-muted);
+}
+
+.share-bad {
+  color: var(--danger);
+}
+
+.share-home {
+  margin-top: calc(var(--gap) * 3);
+  font-size: 0.85em;
+}

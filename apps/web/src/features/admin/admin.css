@@ -1,0 +1,219 @@
+/* The admin page. Colours and spacing come from the variables in theme.css. */
+
+.admin {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: calc(var(--gap) * 2) var(--gap);
+}
+
+.admin h1 {
+  margin: 0 0 var(--gap);
+  font-size: 1.5rem;
+}
+
+.admin-section {
+  margin-top: calc(var(--gap) * 3);
+}
+
+.admin-section h2 {
+  margin: 0 0 var(--gap);
+  font-size: 1.15rem;
+}
+
+.admin-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gap);
+}
+
+.admin-muted {
+  color: var(--text-muted);
+}
+
+.admin-small {
+  font-size: 0.85em;
+}
+
+.admin-error {
+  margin: var(--gap) 0;
+  padding: 8px 12px;
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+  color: var(--danger);
+}
+
+.admin-ok {
+  color: var(--success);
+}
+
+.admin-list,
+.admin-clips {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.admin-list > li {
+  margin-bottom: var(--gap);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.admin-clips {
+  border-top: 1px solid var(--border);
+  padding-left: calc(var(--gap) * 2);
+}
+
+.admin-clips > li + li {
+  border-top: 1px solid var(--border);
+}
+
+.admin-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--gap);
+  padding: var(--gap);
+}
+
+/* The title takes the free space; long names wrap instead of pushing the buttons out. */
+.admin-main {
+  flex: 1 1 220px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.admin-size {
+  min-width: 5em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.admin-toggle {
+  background: none;
+  border-color: transparent;
+  color: var(--accent);
+}
+
+.admin-editor,
+.admin-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.admin-editor input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.admin-editor .admin-error {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.admin-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: var(--gap) 0;
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: var(--gap);
+}
+
+.admin-table th,
+.admin-table td {
+  padding: 8px var(--gap);
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  font-weight: normal;
+  vertical-align: middle;
+}
+
+.admin-table thead th {
+  color: var(--text-muted);
+  font-size: 0.85em;
+}
+
+.admin-state-open {
+  color: var(--success);
+}
+
+.admin-state-expired {
+  color: var(--warning);
+}
+
+.admin-state-used {
+  color: var(--text-muted);
+}
+
+.admin-new-invite {
+  margin: var(--gap) 0;
+  padding: var(--gap);
+  background: var(--surface-raised);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+}
+
+.admin-new-invite .admin-field {
+  margin-top: 0;
+}
+
+.admin-link {
+  font-family: var(--font-mono);
+}
+
+/* Destructive buttons: the theme gives them a red outline; fill them on hover and focus too. */
+.admin button.danger:not(:disabled):hover,
+.admin button.danger:not(:disabled):focus-visible {
+  background: var(--danger);
+  color: var(--accent-text);
+}
+
+.admin-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: var(--gap);
+  background: color-mix(in srgb, var(--bg) 75%, transparent);
+}
+
+.admin-dialog {
+  width: min(480px, 100%);
+  padding: calc(var(--gap) * 2);
+  background: var(--surface-raised);
+  border: 1px solid var(--danger);
+  border-radius: var(--radius);
+}
+
+.admin-dialog h3 {
+  margin: 0 0 var(--gap);
+  overflow-wrap: anywhere;
+}
+
+.admin-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--gap);
+  margin-top: var(--gap);
+}
+
+/* For text only screen readers need (a column heading for the buttons). */
+.admin-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
