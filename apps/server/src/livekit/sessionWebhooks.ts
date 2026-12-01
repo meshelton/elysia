@@ -6,7 +6,8 @@
  * - the first `track_published` in a room starts the session (the room's
  *   name is the session's id) and every one publishes a feed;
  * - `egress_ended` with a finished file records a track;
- * - `room_finished` ends a session nobody ended by hand;
+ * - `room_finished` ends a session nobody ended by hand, and removes the
+ *   room's ingresses so OBS cannot stream into a night that is over;
  * - once the session has ended and nothing in its room is still being
  *   recorded, assembly starts, or the session is deleted if it recorded
  *   nothing at all.
@@ -19,7 +20,7 @@
  * the event's id in its idempotency key, so the second delivery repeats the
  * first one's commands and changes nothing.
  */
-import { feedKindOf, feedLabelOf, type Cause as EventCause, type Id, type TrackKind } from "@smash-clips/core";
+import { feedOfTrack, ownerOfIdentity, type Cause as EventCause, type Id, type TrackKind } from "@smash-clips/core";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import { NotFound, Rejected, SessionCommands, type CommandContext } from "../services/Commands.ts";
@@ -74,7 +75,9 @@ export type WebhookCommand =
   | { readonly _tag: "EndSession"; readonly sessionId: Id; readonly endedAt: Date; readonly context: CommandContext }
   | { readonly _tag: "DeleteSession"; readonly sessionId: Id; readonly context: CommandContext }
   /** Not a command on the log: `SessionAssembly.start`, which is harmless to repeat. */
-  | { readonly _tag: "StartAssembly"; readonly sessionId: Id };
+  | { readonly _tag: "StartAssembly"; readonly sessionId: Id }
+  /** Not a command on the log either: `LiveKit.deleteIngresses`, also harmless to repeat. */
+  | { readonly _tag: "DeleteIngresses"; readonly room: string };
 
 /** What the decision needs to know beyond the event itself. */
 export interface WebhookFacts {
@@ -138,9 +141,11 @@ export const commandsFor = (event: LiveKitEvent, facts: WebhookFacts): ReadonlyA
   switch (event.kind) {
     case "track_published": {
       if (event.track === undefined || event.participant === undefined) return [];
-      const kind = feedKindOf(event.track);
+      // A person's own track, or one of a feed from OBS, which arrives as a
+      // participant of its own (`feed:<user id>:<feed key>`).
+      const feed = feedOfTrack(event.participant.identity, event.track, event.participant.name);
       // A source we do not record as a feed.
-      if (kind === undefined) return [];
+      if (feed === undefined) return [];
       // The night is over; a track published while the room closes belongs to nothing.
       if (session !== undefined && session.status !== "recording") return [];
       const publish: WebhookCommand = {
@@ -148,10 +153,11 @@ export const commandsFor = (event: LiveKitEvent, facts: WebhookFacts): ReadonlyA
         sessionId,
         feed: {
           feedId: feedIdFor(event.room, event.track.sid),
-          kind,
-          ownerUserId: event.participant.identity,
+          kind: feed.kind,
+          // A feed from OBS belongs to the person who started it, not to its own participant.
+          ownerUserId: ownerOfIdentity(event.participant.identity),
           ownerName: event.participant.name,
-          label: feedLabelOf(event.track, event.participant.name),
+          label: feed.label,
         },
         context: contextFor(event.id, "publish"),
       };
@@ -180,15 +186,18 @@ export const commandsFor = (event: LiveKitEvent, facts: WebhookFacts): ReadonlyA
     }
 
     case "room_finished": {
-      if (session === undefined || session.status === "ready") return [];
+      // The room is gone. An ingress left behind would let OBS reconnect, and
+      // LiveKit would open a new room of the same name that records nothing.
+      const tidy: WebhookCommand = { _tag: "DeleteIngresses", room: event.room };
+      if (session === undefined || session.status === "ready") return [tidy];
       const finish = finishCommands(event.id, sessionId, {
         activeRecordings: facts.activeRecordings,
         recordedTracks: session.recordedTracks.length,
       });
       // Already ended by an admin: only the check for finished recordings is left.
-      if (session.status !== "recording") return finish;
+      if (session.status !== "recording") return [tidy, ...finish];
       // Everyone left and LiveKit closed the room: that ends the night.
-      return [{ _tag: "EndSession", sessionId, endedAt: now, context: contextFor(event.id, "end") }, ...finish];
+      return [tidy, { _tag: "EndSession", sessionId, endedAt: now, context: contextFor(event.id, "end") }, ...finish];
     }
 
     default:
@@ -206,11 +215,19 @@ const isFinish = (command: WebhookCommand): boolean =>
  * be refused again. Only a failure of the store itself is passed on, so the
  * webhook is answered with an error and LiveKit delivers it again.
  */
-const send = (command: WebhookCommand): Effect.Effect<void, EventStoreError, SessionCommands | SessionAssembly> =>
+const send = (
+  command: WebhookCommand,
+): Effect.Effect<void, EventStoreError, SessionCommands | SessionAssembly | LiveKit> =>
   Effect.gen(function* () {
     const sessions = yield* SessionCommands;
     const assembly = yield* SessionAssembly;
     switch (command._tag) {
+      case "DeleteIngresses":
+        // Tidying up, never worth failing the webhook for. With the media
+        // server gone there is nothing left to stream to anyway.
+        return yield* (yield* LiveKit)
+          .deleteIngresses(command.room)
+          .pipe(Effect.catchTag("LiveKitUnavailable", (error) => Effect.logWarning("a room's ingresses were not deleted", error)));
       case "StartSession":
         return yield* sessions.start(
           { sessionId: command.sessionId, title: command.title, startedAt: command.startedAt },
@@ -276,13 +293,13 @@ export const withOwnerName = (event: LiveKitEvent, name: string | undefined): Li
 /**
  * LiveKit's `track_published` webhook names the participant by identity only
  * (seen on a real server: the name is empty). The identity is the user's id,
- * so the name comes from that user's player.
+ * or says whose feed it is, so the name comes from that user's player.
  */
 const named = (event: LiveKitEvent) =>
   Effect.gen(function* () {
     if (event.kind !== "track_published" || event.participant === undefined || event.participant.name !== "") return event;
     const readModels = yield* ReadModels;
-    const player = yield* readModels.getPlayerByUser(event.participant.identity);
+    const player = yield* readModels.getPlayerByUser(ownerOfIdentity(event.participant.identity));
     return withOwnerName(event, player?.displayName);
   });
 

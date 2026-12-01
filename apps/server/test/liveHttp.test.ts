@@ -7,7 +7,18 @@
  * but signs tokens and checks webhook signatures with the real code, so a
  * token from `join` and a webhook's signature are the genuine article.
  */
-import { Api, LIVEKIT_WEBHOOK_PATH, newId, type Id, type User } from "@smash-clips/core";
+import {
+  Api,
+  feedIdentity,
+  LIVEKIT_WEBHOOK_PATH,
+  newId,
+  obsFeedLabel,
+  ownerOfIdentity,
+  parseCompanionLink,
+  type CompanionFeed,
+  type Id,
+  type User,
+} from "@smash-clips/core";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
@@ -26,6 +37,7 @@ import { makeLiveKit } from "../src/livekit/LiveKitLive.ts";
 import { feedIdFor } from "../src/livekit/room.ts";
 import { Auth, type AuthShape } from "../src/services/Auth.ts";
 import { ClipRendering } from "../src/services/Clipper.ts";
+import { CompanionLive } from "../src/services/Companion.ts";
 import {
   ClipCommands,
   MatchCommands,
@@ -56,6 +68,9 @@ import { SessionAssembly } from "../src/services/SessionAssembly.ts";
 
 const keys = { apiKey: "APItest", apiSecret: "a-test-secret-that-is-long-enough-123456" };
 const PUBLIC_URL = "wss://live.example.test";
+const WHIP_URL = "https://live.example.test/w";
+/** The site's address as configured, with a path the companion's link must not carry. */
+const SITE_URL = "https://clips.example.test/";
 
 const users: Record<string, User> = {
   admin: { id: "u-admin", name: "Ada", email: "ada@example.test", role: "admin" },
@@ -89,6 +104,8 @@ const freshWorld = () => ({
   matches: new Map<Id, MatchRecord>(),
   /** The rooms the fake media server has open. */
   rooms: [] as string[],
+  /** The ingresses the fake media server has. */
+  ingresses: [] as Array<{ id: string; room: string; identity: string; name: string; label: string }>,
   mediaServerUp: true,
   /** Every command and room change, in the order it happened. */
   log: [] as string[],
@@ -278,6 +295,23 @@ const liveKitFake: LiveKitShape = {
       world.rooms = world.rooms.filter((name) => name !== room);
     }),
   activeRecordings: () => whenUp(() => 0),
+  createFeedIngress: (input) =>
+    whenUp(() => {
+      const id = `IN_${world.ingresses.length + 1}`;
+      world.log.push(`create ingress ${id} in ${input.room}`);
+      world.ingresses.push({ id, ...input });
+      return { ingressId: id, whipUrl: WHIP_URL, streamKey: `key-of-${id}` };
+    }),
+  deleteIngress: (ingressId) =>
+    whenUp(() => {
+      world.log.push(`delete ingress ${ingressId}`);
+      world.ingresses = world.ingresses.filter((ingress) => ingress.id !== ingressId);
+    }),
+  deleteIngresses: (room) =>
+    whenUp(() => {
+      world.log.push(`delete ingresses of ${room}`);
+      world.ingresses = world.ingresses.filter((ingress) => ingress.room !== room);
+    }),
   tokenFor: signer.tokenFor,
   readWebhook: signer.readWebhook,
 };
@@ -302,6 +336,7 @@ const runtime = ManagedRuntime.make(
       Layer.succeed(MediaStore, mediaFake),
       Layer.succeed(ClipRendering, { start: () => Effect.void, resumeUnfinished: Effect.void }),
       Layer.succeed(LiveKit, liveKitFake),
+      CompanionLive({ secret: "a-test-secret-for-companion-links-123456", baseUrl: SITE_URL }),
       Layer.succeed(SessionAssembly, {
         start: (sessionId: Id) => Effect.sync(() => void world.assemblyStarted.push(sessionId)),
         resumeUnfinished: Effect.void,
@@ -390,6 +425,7 @@ describe("who may use the live room", () => {
     ["POST", "/api/live/matches", {}],
     ["POST", `/api/live/matches/${newId()}/end`],
     ["POST", "/api/live/end"],
+    ["POST", "/api/live/obs-feeds", { label: "Factorio" }],
   ];
 
   it("answers 401 to someone who is not signed in", async () => {
@@ -534,7 +570,8 @@ describe("liveAdmin.end", () => {
     world.rooms = [tonight];
     const response = await raw("admin", "POST", "/api/live/end");
     expect(response.status).toBe(204);
-    expect(world.log).toEqual([`end session ${tonight}`, `delete room ${tonight}`]);
+    // The ingresses go before the room, so OBS cannot reconnect and reopen it.
+    expect(world.log).toEqual([`end session ${tonight}`, `delete ingresses of ${tonight}`, `delete room ${tonight}`]);
     expect(world.contexts[0]?.cause).toEqual({ _tag: "User", userId: "u-admin" });
     expect(world.sessions.get(tonight)?.status).toBe("assembling");
     expect(world.rooms).toEqual([]);
@@ -563,6 +600,245 @@ describe("liveAdmin.end", () => {
     expect((await raw("admin", "POST", "/api/live/end")).status).toBe(204);
     expect(world.log).toEqual([`end session ${tonight}`, `delete session ${tonight}`]);
     expect(world.assemblyStarted).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// "Go live with OBS": the room page asks for a link, the desktop companion
+// trades its code in, then asks about the feed and stops it with the token.
+// ---------------------------------------------------------------------------
+
+/** The companion's calls: no cookie, a JSON body or a bearer token. */
+const companion = (method: string, path: string, options: { body?: unknown; token?: string } = {}) =>
+  fetch(`${baseUrl}${path}`, {
+    method,
+    headers: {
+      ...(options.body === undefined ? {} : { "content-type": "application/json" }),
+      ...(options.token === undefined ? {} : { authorization: `Bearer ${options.token}` }),
+    },
+    ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+  });
+
+/** A link for a member's feed, taken apart as the companion does. */
+const linkFor = async (label = "Factorio") => {
+  const answer = await call("member", (client) => client.live.obsFeed({ payload: { label } }));
+  const parsed = parseCompanionLink(answer.link);
+  if (parsed === undefined) throw new Error(`not a companion link: ${answer.link}`);
+  return { ...answer, ...parsed };
+};
+
+const claim = (code: string) => companion("POST", "/api/companion/feeds", { body: { code } });
+
+/** A feed that has been claimed, ready to stream. */
+const claimedFeed = async (label = "Factorio") => {
+  const response = await claim((await linkFor(label)).code);
+  expect(response.status).toBe(200);
+  return (await response.json()) as CompanionFeed;
+};
+
+describe("live.obsFeed", () => {
+  it("answers with a one-time link to this site, good for five minutes", async () => {
+    const link = await linkFor();
+    expect(link.link.startsWith("smashclips://feed?")).toBe(true);
+    // The origin only, whatever path the configured address ends in.
+    expect(link.site).toBe("https://clips.example.test");
+    expect(link.expiresInSeconds).toBe(300);
+  });
+
+  it("makes the night's room, as joining does, and nothing else until the link is used", async () => {
+    await linkFor();
+    expect(world.rooms).toHaveLength(1);
+    expect(world.log).toEqual([`create room ${world.rooms[0]}`]);
+    expect(world.ingresses).toEqual([]);
+  });
+
+  it("uses the room of the night in progress", async () => {
+    const tonight = given("recording", 600);
+    world.rooms = [tonight];
+    await linkFor();
+    expect(world.rooms).toEqual([tonight]);
+    expect(world.log).toEqual([]);
+  });
+
+  it("answers 503 while the media server is off", async () => {
+    world.mediaServerUp = false;
+    expect(await failure("member", (client) => client.live.obsFeed({ payload: { label: "Factorio" } }))).toBe(
+      "ServiceUnavailable",
+    );
+  });
+
+  it("refuses an empty label", async () => {
+    expect((await raw("member", "POST", "/api/live/obs-feeds", { label: "" })).status).toBe(400);
+  });
+});
+
+describe("companion.claim", () => {
+  it("needs no sign-in: the code is the proof", async () => {
+    const feed = await claimedFeed();
+    expect(feed).toMatchObject({
+      label: "Factorio",
+      ownerName: "Mel",
+      whipUrl: WHIP_URL,
+      streamKey: "key-of-IN_1",
+      videoBitrateKbps: 8000,
+      fps: 60,
+    });
+    expect(feed.feedToken).not.toBe("");
+  });
+
+  it("makes an ingress in the night's room whose identity names the owner and carries the label", async () => {
+    await claimedFeed("Factorio: Space Age");
+    const [ingress] = world.ingresses;
+    expect(ingress).toMatchObject({ room: world.rooms[0], name: "Mel", label: "Factorio: Space Age" });
+    expect(ownerOfIdentity(ingress!.identity)).toBe("u-member");
+    expect(obsFeedLabel(ingress!.identity)).toBe("Factorio: Space Age");
+  });
+
+  it("gives two feeds of one person, with one label, identities of their own", async () => {
+    await claimedFeed();
+    await claimedFeed();
+    expect(new Set(world.ingresses.map((ingress) => ingress.identity)).size).toBe(2);
+  });
+
+  it("works once: the second trade-in of a code is refused", async () => {
+    const { code } = await linkFor();
+    expect((await claim(code)).status).toBe(200);
+    expect((await claim(code)).status).toBe(401);
+    expect(world.ingresses).toHaveLength(1);
+  });
+
+  it("refuses a code that was changed, one that was made up, and a feed token used as a code", async () => {
+    const { code } = await linkFor();
+    const [body, signature] = code.split(".") as [string, string];
+    const forged = Buffer.from(
+      JSON.stringify({ ...JSON.parse(Buffer.from(body, "base64url").toString()), userId: "u-admin" }),
+    ).toString("base64url");
+    expect((await claim(`${forged}.${signature}`)).status).toBe(401);
+    expect((await claim("made-up")).status).toBe(401);
+    expect((await claim((await claimedFeed()).feedToken)).status).toBe(401);
+    expect(world.ingresses).toHaveLength(1);
+  });
+
+  it("answers 503 while the media server is off, and keeps the code good for another try", async () => {
+    const { code } = await linkFor();
+    world.mediaServerUp = false;
+    expect((await claim(code)).status).toBe(503);
+    world.mediaServerUp = true;
+    expect((await claim(code)).status).toBe(200);
+  });
+
+  it("refuses a code for a night that has ended since", async () => {
+    const { code } = await linkFor();
+    const room = world.rooms[0] as Id;
+    world.sessions.set(room, sessionRecord(room, "assembling", new Date()));
+    expect((await claim(code)).status).toBe(401);
+    expect(world.ingresses).toEqual([]);
+  });
+
+  it("brings the room back as one that records, should it have closed since the link was made", async () => {
+    const { code } = await linkFor();
+    const room = world.rooms[0]!;
+    world.rooms = [];
+    world.log.length = 0;
+    expect((await claim(code)).status).toBe(200);
+    expect(world.log).toEqual([`create room ${room}`, `create ingress IN_1 in ${room}`]);
+  });
+
+  it("answers 400 to a body with no code", async () => {
+    expect((await companion("POST", "/api/companion/feeds", { body: {} })).status).toBe(400);
+  });
+});
+
+describe("companion.status", () => {
+  const status = async (token: string) => {
+    const response = await companion("GET", "/api/companion/feed", { token });
+    return response.status === 200 ? ((await response.json()) as { state: string }).state : response.status;
+  };
+
+  it("is live in a room nobody has published in yet", async () => {
+    expect(await status((await claimedFeed()).feedToken)).toBe("live");
+  });
+
+  it("is live while the session is being recorded, even if the media server does not answer", async () => {
+    const feed = await claimedFeed();
+    const room = world.rooms[0] as Id;
+    world.sessions.set(room, sessionRecord(room, "recording", new Date()));
+    world.mediaServerUp = false;
+    expect(await status(feed.feedToken)).toBe("live");
+  });
+
+  it("is ended once the night has ended, and once the session has been put together", async () => {
+    const feed = await claimedFeed();
+    const room = world.rooms[0] as Id;
+    world.sessions.set(room, sessionRecord(room, "assembling", new Date()));
+    expect(await status(feed.feedToken)).toBe("ended");
+    world.sessions.set(room, sessionRecord(room, "ready", new Date()));
+    expect(await status(feed.feedToken)).toBe("ended");
+  });
+
+  it("is ended when the room has gone and left no session", async () => {
+    const feed = await claimedFeed();
+    world.rooms = [];
+    expect(await status(feed.feedToken)).toBe("ended");
+  });
+
+  it("answers 503 when only the media server could say, and it is off", async () => {
+    const feed = await claimedFeed();
+    world.mediaServerUp = false;
+    expect(await status(feed.feedToken)).toBe(503);
+  });
+
+  it("answers 401 without a token, with a made-up one, and with a code", async () => {
+    expect((await companion("GET", "/api/companion/feed")).status).toBe(401);
+    expect(await status("made-up")).toBe(401);
+    expect(await status((await linkFor()).code)).toBe(401);
+  });
+});
+
+describe("companion.stop", () => {
+  it("deletes the feed's ingress and no other", async () => {
+    const first = await claimedFeed();
+    await claimedFeed();
+    const response = await companion("DELETE", "/api/companion/feed", { token: first.feedToken });
+    expect(response.status).toBe(204);
+    expect(world.ingresses.map((ingress) => ingress.id)).toEqual(["IN_2"]);
+  });
+
+  it("answers 401 without a valid token, and 503 while the media server is off", async () => {
+    const feed = await claimedFeed();
+    expect((await companion("DELETE", "/api/companion/feed", { token: "made-up" })).status).toBe(401);
+    world.mediaServerUp = false;
+    expect((await companion("DELETE", "/api/companion/feed", { token: feed.feedToken })).status).toBe(503);
+    expect(world.ingresses).toHaveLength(1);
+  });
+});
+
+describe("a feed from OBS, once it streams", () => {
+  it("is recorded as a game feed of the person who started it", async () => {
+    await claimedFeed("Factorio");
+    const { room, identity } = world.ingresses[0]!;
+    const published = (sid: string, type: string, source: string, name: string, mimeType: string) =>
+      JSON.stringify({
+        event: "track_published",
+        id: `EV_${sid}`,
+        createdAt: Math.floor(Date.now() / 1000),
+        room: { name: room },
+        participant: { identity, name: "" },
+        track: { sid, type, source, name, mimeType },
+      });
+    // As a real LiveKit sends them for a WHIP ingress (docs/DECISIONS.md, D29).
+    for (const body of [
+      published("TR_v", "VIDEO", "CAMERA", "synthesized-camera", "video/H264"),
+      published("TR_a", "AUDIO", "MICROPHONE", "synthesized-microphone", "audio/opus"),
+    ]) {
+      expect((await postWebhook(body, await sign(body))).status).toBe(200);
+    }
+    expect(world.log.slice(-3)).toEqual([
+      `start session ${room}`,
+      'publish game "Factorio" of u-member',
+      'publish game "Factorio audio" of u-member',
+    ]);
+    expect(feedIdentity("u-member", "x")).not.toBe(identity);
   });
 });
 

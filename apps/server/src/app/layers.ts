@@ -21,6 +21,7 @@ import { ModulesLive } from "../modules/index.ts";
 import { ReadModelsPostgres } from "../projections/index.ts";
 import { Auth } from "../services/Auth.ts";
 import { ClipRendering } from "../services/Clipper.ts";
+import { CompanionLive } from "../services/Companion.ts";
 import { PlayerCommands } from "../services/Commands.ts";
 import type { ServerConfig } from "./config.ts";
 
@@ -118,6 +119,8 @@ export const services = (config: ServerConfig) => {
     ),
     auth,
     ModulesLive([]),
+    // Links for the desktop companion are signed with the same secret as sign-in.
+    CompanionLive({ secret: config.authSecret, baseUrl: config.baseUrl }),
   ).pipe(
     Layer.provideMerge(ReadModelsPostgres),
     Layer.provideMerge(mediaStore(config)),

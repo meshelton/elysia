@@ -9,7 +9,17 @@
  * "Now" is always the server's clock. The room page never sends a time, so
  * two people's clocks cannot disagree about where a marker or a match goes.
  */
-import { Api, CurrentUser, LIVEKIT_WEBHOOK_PATH, newId, Timestamp, type Cause as EventCause, type User } from "@smash-clips/core";
+import {
+  Api,
+  companionLink,
+  CurrentUser,
+  DEFAULT_FEED_LABEL,
+  LIVEKIT_WEBHOOK_PATH,
+  newId,
+  Timestamp,
+  type Cause as EventCause,
+  type User,
+} from "@smash-clips/core";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -21,9 +31,11 @@ import type { HttpServerRequest } from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
+import { randomBytes } from "node:crypto";
 import { handleLiveKitEvent, type HandleOptions } from "../livekit/sessionWebhooks.ts";
 import { roomToJoin, secondsInto, sessionIdOfRoom } from "../livekit/room.ts";
 import { MatchCommands, SessionCommands } from "../services/Commands.ts";
+import { Companion } from "../services/Companion.ts";
 import { LiveKit, LiveKitUnavailable } from "../services/LiveKit.ts";
 import { ReadModels, type MatchRecord, type SessionRecord } from "../services/ReadModels.ts";
 import { SessionAssembly } from "../services/SessionAssembly.ts";
@@ -55,7 +67,7 @@ const matchView = (match: MatchRecord) => ({
 });
 
 /**
- * Like `answering` in `errors.ts`, for the one endpoint that declares
+ * Like `answering` in `errors.ts`, for the endpoints that declare
  * `ServiceUnavailable`: the media server being off or not answering is a
  * 503, and everything else is logged and answered with a bare 500.
  */
@@ -180,6 +192,26 @@ export const LiveLive = HttpApiBuilder.group(Api, "live", (handlers) =>
           yield* readModels.caughtUp;
           return matchView({ ...match, endedAt });
         }).pipe(answering("live.endMatch", "change")),
+      )
+      .handle("obsFeed", ({ payload }) =>
+        Effect.gen(function* () {
+          const user = yield* CurrentUser;
+          const livekit = yield* LiveKit;
+          const companion = yield* Companion;
+          if (livekit.publicUrl === undefined || !(yield* livekit.available)) return yield* Effect.fail(new ServiceUnavailable());
+          // The same room `join` gives: the person need not be in it yet.
+          const room = yield* findOrMakeRoom;
+          // Nothing is made on the media server until the companion trades
+          // the code in, so a link nobody opens leaves nothing behind.
+          const { code, expiresInSeconds } = yield* companion.issueCode({
+            userId: user.id,
+            userName: user.name,
+            label: payload.label.trim() || DEFAULT_FEED_LABEL,
+            room,
+            nonce: randomBytes(6).toString("hex"),
+          });
+          return { link: companionLink(companion.site, code), expiresInSeconds };
+        }).pipe(answeringUnavailable("live.obsFeed")),
       );
   }),
 );
@@ -195,6 +227,9 @@ export const LiveAdminLive = HttpApiBuilder.group(Api, "liveAdmin", (handlers) =
       // The session first: from here on the night is over whatever happens
       // to the room, and nothing published late is added to it.
       yield* sessions.end(session.id, { endedAt: new Date(yield* Clock.currentTimeMillis) }, causedBy(user));
+      // No more streaming in from OBS. Left behind, an ingress would let OBS
+      // reconnect into a room LiveKit makes afresh, which records nothing.
+      yield* livekit.deleteIngresses(session.id).pipe(Effect.catchTag("LiveKitUnavailable", () => Effect.void));
       // Closing the room disconnects everyone and finishes every recording.
       // Each sends an `egress_ended` webhook, and the last of them starts
       // assembly (`sessionWebhooks.ts`).

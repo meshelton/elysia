@@ -3,14 +3,16 @@
  *
  * Two things answer requests:
  *
- * - the API (`packages/core/src/api.ts`), through the handlers in this folder;
+ * - the API (`packages/core/src/api.ts`), through the handlers in this folder
+ *   (the desktop companion's endpoints among them, which check a code or a
+ *   token instead of a session: `companion.ts`);
  * - BetterAuth, for everything under `/api/auth/` (sign-in, sign-up, sign-out);
  * - the LiveKit webhook route (`live.ts`), which checks LiveKit's signature
  *   instead of a session.
  *
  * Neither function here picks an implementation of a service. Both take
- * `Auth`, `SessionCommands`, `ClipCommands`, `ReadModels`, `MediaStore` and
- * `ClipRendering` from the environment, so production, local development and
+ * `Auth`, `SessionCommands`, `ClipCommands`, `ReadModels`, `MediaStore`,
+ * `ClipRendering`, `LiveKit` and `Companion` from the environment, so production, local development and
  * tests each provide their own.
  */
 import { Api } from "@smash-clips/core";

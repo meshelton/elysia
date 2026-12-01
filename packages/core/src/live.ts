@@ -2,6 +2,7 @@
  * The live room: what the room page and the server agree on.
  */
 import * as Schema from "effect/Schema";
+import { FEED_IDENTITY_PREFIX, isFeedIdentity } from "./companion.ts";
 import { Timestamp, Title, type TrackKind } from "./events/common.ts";
 import { Id } from "./ids.ts";
 
@@ -36,6 +37,76 @@ export const feedLabelOf = (track: { readonly source: string; readonly name?: st
   if (source === "screen_share") return `${ownerName}'s screen`;
   if (source === "screen_share_audio") return `${ownerName}'s screen audio`;
   return ownerName;
+};
+
+/**
+ * A feed from OBS carries its label in its identity.
+ *
+ * LiveKit takes a WHIP stream as it comes: whatever the Ingress was told,
+ * the tracks arrive as a camera called `synthesized-camera` and a microphone
+ * called `synthesized-microphone` (seen on a real server, D29). The
+ * identity is the one thing the server chooses that reaches both the
+ * webhooks and every browser, so the label travels in the feed key:
+ * `<nonce>.<label in base64url>`. The nonce keeps two feeds with the same
+ * label apart.
+ */
+export const obsFeedKey = (label: string, nonce: string): string => {
+  const bytes = new TextEncoder().encode(label);
+  const base64 = btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""));
+  return `${nonce}.${base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`;
+};
+
+/** The label inside a feed identity, or undefined when it is not one of ours or carries none. */
+export const obsFeedLabel = (identity: string): string | undefined => {
+  if (!isFeedIdentity(identity)) return undefined;
+  const key = identity.slice(identity.lastIndexOf(":") + 1);
+  const dot = key.indexOf(".");
+  if (dot < 0 || identity.length <= FEED_IDENTITY_PREFIX.length) return undefined;
+  try {
+    const binary = atob(key.slice(dot + 1).replace(/-/g, "+").replace(/_/g, "/"));
+    const label = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(binary, (char) => char.charCodeAt(0)));
+    return label === "" ? undefined : label;
+  } catch {
+    return undefined;
+  }
+};
+
+/** What a game feed is called when nothing better is known. */
+export const DEFAULT_FEED_LABEL = "Game";
+
+/** Whether a track is picture or sound: from its MIME type when there is one, else from its source. */
+const mediaOf = (track: { readonly source: string; readonly mimeType?: string }): "video" | "audio" | undefined => {
+  const mime = track.mimeType?.toLowerCase() ?? "";
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  const source = track.source.toLowerCase();
+  if (source === "camera" || source === "screen_share") return "video";
+  if (source === "microphone" || source === "screen_share_audio") return "audio";
+  return undefined;
+};
+
+/**
+ * What a published track is and what to call it, given who published it.
+ * Undefined for a track that is not recorded as a feed.
+ *
+ * For a person this is `feedKindOf` and `feedLabelOf`. For a feed from OBS
+ * the track's source and name say nothing (see `obsFeedKey`), so only
+ * picture or sound is read from the track: both are the game, the picture
+ * under the feed's label and the sound under "<label> audio".
+ */
+export const feedOfTrack = (
+  identity: string,
+  track: { readonly source: string; readonly name?: string; readonly mimeType?: string },
+  ownerName: string,
+): { readonly kind: TrackKind; readonly label: string } | undefined => {
+  if (!isFeedIdentity(identity)) {
+    const kind = feedKindOf(track);
+    return kind === undefined ? undefined : { kind, label: feedLabelOf(track, ownerName) };
+  }
+  const media = mediaOf(track);
+  if (media === undefined) return undefined;
+  const label = obsFeedLabel(identity) ?? DEFAULT_FEED_LABEL;
+  return { kind: "game", label: media === "video" ? label : `${label} audio` };
 };
 
 /** Whether the live room can be used right now, and the night in progress if there is one. */

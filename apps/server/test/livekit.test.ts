@@ -260,6 +260,10 @@ describe("LiveKit with the media server off", () => {
     expect(await failureOf(off.createRoom(room))).toBeInstanceOf(LiveKitUnavailable);
     expect(await failureOf(off.deleteRoom(room))).toBeInstanceOf(LiveKitUnavailable);
     expect(await failureOf(off.activeRecordings(room))).toBeInstanceOf(LiveKitUnavailable);
+    const feed = { room, identity: "feed:u-sam:k", name: "Sam", label: "Factorio" };
+    expect(await failureOf(off.createFeedIngress(feed))).toBeInstanceOf(LiveKitUnavailable);
+    expect(await failureOf(off.deleteIngress("IN_x"))).toBeInstanceOf(LiveKitUnavailable);
+    expect(await failureOf(off.deleteIngresses(room))).toBeInstanceOf(LiveKitUnavailable);
   });
 
   it("is provided as a Layer", async () => {
@@ -276,6 +280,9 @@ describe("LiveKit against a server", () => {
   /** What the stand-in server was asked, and how it should answer. */
   let requests: Array<{ path: string; body: any; authorization: string | undefined }> = [];
   let rooms: string[] = [];
+  let ingresses: Array<{ ingressId: string; roomName: string }> = [];
+  /** What LiveKit's `ingress.whip_base_url` is set to; empty when it is not set. */
+  let whipBaseUrl = "";
   let hang = false;
   let broken = false;
   let server: Server;
@@ -305,6 +312,19 @@ describe("LiveKit against a server", () => {
         if (path === "/twirp/livekit.Egress/ListEgress") {
           return answer(200, { items: [{ egressId: "EG_1", roomName: body.roomName }, { egressId: "EG_2", roomName: body.roomName }] });
         }
+        if (path === "/twirp/livekit.Ingress/CreateIngress") {
+          const made = { ingressId: `IN_${ingresses.length + 1}`, roomName: body.roomName };
+          ingresses.push(made);
+          return answer(200, { ...body, ...made, url: whipBaseUrl, streamKey: "stream-key-1" });
+        }
+        if (path === "/twirp/livekit.Ingress/ListIngress") {
+          return answer(200, { items: ingresses.filter((ingress) => ingress.roomName === body.roomName) });
+        }
+        if (path === "/twirp/livekit.Ingress/DeleteIngress") {
+          const found = ingresses.find((ingress) => ingress.ingressId === body.ingressId);
+          ingresses = ingresses.filter((ingress) => ingress !== found);
+          return found ? answer(200, found) : answer(404, { code: "not_found", msg: "ingress does not exist" });
+        }
         return answer(500, { code: "internal", msg: "unexpected call" });
       });
     });
@@ -320,6 +340,8 @@ describe("LiveKit against a server", () => {
   beforeEach(() => {
     requests = [];
     rooms = [room];
+    ingresses = [];
+    whipBaseUrl = "https://live.example.test/w";
     hang = false;
     broken = false;
   });
@@ -374,6 +396,46 @@ describe("LiveKit against a server", () => {
   it("counts the room's recordings that have not finished", async () => {
     expect(await run(on().activeRecordings(room))).toBe(2);
     expect(requests[0]!.body).toMatchObject({ roomName: room, active: true });
+  });
+
+  it("makes a WHIP ingress that passes the stream on untouched, under the feed's identity and the owner's name", async () => {
+    const feed = await run(
+      on().createFeedIngress({ room, identity: "feed:u-sam:a1.RmFjdG9yaW8", name: "Sam", label: "Factorio" }),
+    );
+    expect(feed).toEqual({ ingressId: "IN_1", whipUrl: "https://live.example.test/w", streamKey: "stream-key-1" });
+    expect(requests[0]!.body).toMatchObject({
+      inputType: "WHIP_INPUT",
+      name: "Factorio",
+      roomName: room,
+      participantIdentity: "feed:u-sam:a1.RmFjdG9yaW8",
+      participantName: "Sam",
+      enableTranscoding: false,
+    });
+  });
+
+  it("fails rather than hand out a feed with nowhere to send it, when LiveKit has no WHIP address", async () => {
+    whipBaseUrl = "";
+    const made = on().createFeedIngress({ room, identity: "feed:u-sam:k", name: "Sam", label: "Factorio" });
+    expect(await failureOf(made)).toBeInstanceOf(LiveKitUnavailable);
+  });
+
+  it("deletes an ingress, and takes one that is already gone as deleted", async () => {
+    const livekit = on();
+    const feed = await run(livekit.createFeedIngress({ room, identity: "feed:u-sam:k", name: "Sam", label: "Factorio" }));
+    await run(livekit.deleteIngress(feed.ingressId));
+    expect(ingresses).toEqual([]);
+    await run(livekit.deleteIngress(feed.ingressId));
+  });
+
+  it("deletes every ingress of a room and leaves other rooms' alone", async () => {
+    const livekit = on();
+    const other = "9d2b1a34-0000-4000-8000-000000000000";
+    const feed = { identity: "feed:u-sam:k", name: "Sam", label: "Factorio" };
+    await run(livekit.createFeedIngress({ ...feed, room }));
+    await run(livekit.createFeedIngress({ ...feed, room }));
+    await run(livekit.createFeedIngress({ ...feed, room: other }));
+    await run(livekit.deleteIngresses(room));
+    expect(ingresses).toEqual([{ ingressId: "IN_3", roomName: other }]);
   });
 
   it("fails room calls with LiveKitUnavailable when the server answers with an error", async () => {

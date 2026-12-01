@@ -33,7 +33,10 @@ export interface LiveKitEvent {
     | "other";
   readonly room: string;
   readonly createdAtMs: number;
-  /** Present for participant and track events. `identity` is the user's id. */
+  /**
+   * Present for participant and track events. `identity` is the user's id,
+   * or `feed:<user id>:<feed key>` for a feed from OBS (`ownerOfIdentity`).
+   */
   readonly participant?: { readonly identity: string; readonly name: string };
   /** Present for track events. `sid` is LiveKit's track id, e.g. `TR_abc`. */
   readonly track?: { readonly sid: string; readonly source: string; readonly name: string; readonly mimeType: string };
@@ -47,6 +50,16 @@ export interface LiveKitEvent {
     readonly endedAtMs?: number;
     readonly error?: string;
   };
+}
+
+/** Where OBS sends one feed: an ingress LiveKit made for it. */
+export interface FeedIngress {
+  /** LiveKit's id for the ingress, e.g. `IN_abc`. */
+  readonly ingressId: string;
+  /** The WHIP address, e.g. `https://live.example.com/w`. */
+  readonly whipUrl: string;
+  /** The bearer token OBS sends with its stream. */
+  readonly streamKey: string;
 }
 
 export interface LiveKitShape {
@@ -66,6 +79,22 @@ export interface LiveKitShape {
   readonly deleteRoom: (room: string) => Effect.Effect<void, LiveKitUnavailable>;
   /** How many recordings of this room have not finished yet. */
   readonly activeRecordings: (room: string) => Effect.Effect<number, LiveKitUnavailable>;
+  /**
+   * Make a WHIP ingress: an address a program like OBS streams to, whose
+   * picture and sound are published in the room by a participant of their
+   * own with this identity and name. The stream is passed on as it arrives,
+   * not re-encoded, so it is recorded exactly as OBS sent it.
+   */
+  readonly createFeedIngress: (input: {
+    room: string;
+    identity: string;
+    name: string;
+    label: string;
+  }) => Effect.Effect<FeedIngress, LiveKitUnavailable>;
+  /** Delete an ingress. Whoever is streaming to it is cut off. A missing ingress is fine. */
+  readonly deleteIngress: (ingressId: string) => Effect.Effect<void, LiveKitUnavailable>;
+  /** Delete every ingress of a room, so nothing can stream into it again once the night is over. */
+  readonly deleteIngresses: (room: string) => Effect.Effect<void, LiveKitUnavailable>;
   /** A token that lets this user join this room and publish. Works without the media server. */
   readonly tokenFor: (input: { identity: string; name: string; room: string }) => Effect.Effect<string>;
   /** Check a webhook's signature over its exact body and read it. Works without the media server. */

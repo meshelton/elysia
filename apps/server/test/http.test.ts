@@ -29,6 +29,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { serveHttpApp } from "../src/http/app.ts";
 import { Auth, AuthError, InviteNotFound, UserNotFound, type AuthShape } from "../src/services/Auth.ts";
 import { ClipRendering } from "../src/services/Clipper.ts";
+import { CompanionLive } from "../src/services/Companion.ts";
 import { MatchCommands } from "../src/services/Commands.ts";
 import { SessionAssembly } from "../src/services/SessionAssembly.ts";
 import { LiveKitLive } from "../src/livekit/LiveKitLive.ts";
@@ -378,6 +379,7 @@ const runtime = ManagedRuntime.make(
       Layer.succeed(ClipCommands, clipCommandsFake),
       Layer.succeed(ReadModels, readModelsFake),
       Layer.succeed(MediaStore, mediaFake),
+      CompanionLive({ secret: "a-test-secret-for-companion-links-123456", baseUrl: "https://clips.example.test" }),
       Layer.succeed(ClipRendering, renderingFake),
       // The live room has its own tests (liveHttp.test.ts); here it is off.
       LiveKitLive({ apiKey: "unused", apiSecret: "x".repeat(32) }),

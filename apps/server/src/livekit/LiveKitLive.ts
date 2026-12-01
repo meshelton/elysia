@@ -6,7 +6,7 @@
  * with `LiveKitUnavailable`. Two things never need it, because they are only
  * signatures made and checked with the API key: room tokens and webhooks.
  */
-import { EgressClient, RoomServiceClient, TwirpError } from "livekit-server-sdk";
+import { EgressClient, IngressClient, IngressInput, RoomServiceClient, TwirpError } from "livekit-server-sdk";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { LiveKit, LiveKitUnavailable, WebhookRejected, type LiveKitShape } from "../services/LiveKit.ts";
@@ -69,6 +69,10 @@ export const makeLiveKit = (config: LiveKitConfig): LiveKitShape => {
             requestTimeout: timeoutSeconds,
             failover: false,
           }),
+          ingress: new IngressClient(config.host, keys.apiKey, keys.apiSecret, {
+            requestTimeout: timeoutSeconds,
+            failover: false,
+          }),
         };
   const live = clients(REQUEST_TIMEOUT_SECONDS);
   const availableTimeoutSeconds = config.availableTimeoutSeconds ?? 2;
@@ -80,6 +84,19 @@ export const makeLiveKit = (config: LiveKitConfig): LiveKitShape => {
       try: call,
       catch: (cause) => new LiveKitUnavailable({ message: `${what}: ${reason(cause)}` }),
     });
+
+  /** LiveKit answers "not found" for something that is already gone, which is the outcome a delete wanted. */
+  const isNotFound = (cause: unknown): boolean =>
+    cause instanceof TwirpError && (cause.status === 404 || cause.code === "not_found");
+
+  const deleteIngress = (ingressId: string): Effect.Effect<void, LiveKitUnavailable> =>
+    live === undefined
+      ? off
+      : Effect.tryPromise({ try: () => live.ingress.deleteIngress(ingressId), catch: (cause) => cause }).pipe(
+          Effect.asVoid,
+          Effect.catchIf(isNotFound, () => Effect.void),
+          Effect.mapError((cause) => new LiveKitUnavailable({ message: `deleting an ingress: ${reason(cause)}` })),
+        );
 
   return {
     publicUrl: config.host === undefined ? undefined : config.publicUrl,
@@ -134,12 +151,7 @@ export const makeLiveKit = (config: LiveKitConfig): LiveKitShape => {
             try: () => live.rooms.deleteRoom(room),
             catch: (cause) => cause,
           }).pipe(
-            Effect.catchIf(
-              // LiveKit answers "not found" for a room that is already gone,
-              // which is the outcome we wanted.
-              (cause) => cause instanceof TwirpError && (cause.status === 404 || cause.code === "not_found"),
-              () => Effect.void,
-            ),
+            Effect.catchIf(isNotFound, () => Effect.void),
             Effect.mapError((cause) => new LiveKitUnavailable({ message: `deleting the room: ${reason(cause)}` })),
           ),
 
@@ -148,6 +160,41 @@ export const makeLiveKit = (config: LiveKitConfig): LiveKitShape => {
         ? off
         : calling("listing recordings", () => live.egress.listEgress({ roomName: room, active: true })).pipe(
             Effect.map((egresses) => egresses.length),
+          ),
+
+    createFeedIngress: (input) =>
+      live === undefined
+        ? off
+        : calling("creating an ingress", () =>
+            live.ingress.createIngress(IngressInput.WHIP_INPUT, {
+              name: input.label,
+              roomName: input.room,
+              participantIdentity: input.identity,
+              participantName: input.name,
+              // Passed on as sent: OBS already encodes H.264 and Opus, which
+              // is what the recordings are. No track names or sources are
+              // asked for, because LiveKit ignores them on this path
+              // (docs/DECISIONS.md, D29); the identity says what the feed is.
+              enableTranscoding: false,
+            }),
+          ).pipe(
+            Effect.flatMap((info) =>
+              // The address comes from LiveKit's own `ingress.whip_base_url`.
+              info.url === "" || info.streamKey === ""
+                ? Effect.fail(new LiveKitUnavailable({ message: "LiveKit has no WHIP address configured" }))
+                : Effect.succeed({ ingressId: info.ingressId, whipUrl: info.url, streamKey: info.streamKey }),
+            ),
+          ),
+
+    deleteIngress,
+
+    deleteIngresses: (room) =>
+      live === undefined
+        ? off
+        : calling("listing ingresses", () => live.ingress.listIngress({ roomName: room })).pipe(
+            Effect.flatMap((ingresses) =>
+              Effect.forEach(ingresses, (ingress) => deleteIngress(ingress.ingressId), { discard: true }),
+            ),
           ),
 
     // Signing can only fail on a malformed key, which is a configuration

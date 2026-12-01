@@ -13,6 +13,7 @@ import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as HttpApiMiddleware from "effect/http-api/HttpApiMiddleware";
 import * as HttpApiSchema from "effect/http-api/HttpApiSchema";
 import * as Schema from "effect/Schema";
+import { CompanionClaim, CompanionFeed, CompanionFeedStatus, ObsFeedLink, ObsFeedRequest } from "./companion.ts";
 import { Title } from "./events/common.ts";
 import { Id } from "./ids.ts";
 import { LiveJoin, LiveStatus } from "./live.ts";
@@ -207,7 +208,39 @@ export const LiveApi = HttpApiGroup.make("live")
       error: changeErrors,
     }),
   )
+  .add(
+    // "Go live with OBS": a one-time link that hands a feed to the desktop
+    // companion (`companion.ts`). Makes the night's room if there is none yet.
+    HttpApiEndpoint.post("obsFeed", "/api/live/obs-feeds", {
+      payload: ObsFeedRequest,
+      success: ObsFeedLink,
+      error: ServiceUnavailable,
+    }),
+  )
   .middleware(Authenticated);
+
+/**
+ * What the desktop companion calls (`companion.ts`). No sign-in: the code
+ * from the link is the proof for `claim`, and the feed token it answers
+ * with, sent as `Authorization: Bearer <feedToken>`, is the proof for the
+ * other two. `Unauthorized`: the code or token is wrong, used or out of
+ * date. `ServiceUnavailable`: the media server is off.
+ */
+const companionErrors = [Unauthorized, ServiceUnavailable];
+
+export const CompanionApi = HttpApiGroup.make("companion")
+  .add(
+    HttpApiEndpoint.post("claim", "/api/companion/feeds", {
+      payload: CompanionClaim,
+      success: CompanionFeed,
+      error: companionErrors,
+    }),
+  )
+  .add(HttpApiEndpoint.get("status", "/api/companion/feed", { success: CompanionFeedStatus, error: companionErrors }))
+  .add(
+    // The person stopped the feed themselves. Stopping one that is already gone is fine.
+    HttpApiEndpoint.delete("stop", "/api/companion/feed", { success: HttpApiSchema.NoContent, error: companionErrors }),
+  );
 
 export const LiveAdminApi = HttpApiGroup.make("liveAdmin")
   .add(
@@ -229,4 +262,5 @@ export const Api = HttpApi.make("SmashClips")
   .add(PublicApi)
   .add(AdminApi)
   .add(LiveApi)
-  .add(LiveAdminApi);
+  .add(LiveAdminApi)
+  .add(CompanionApi);

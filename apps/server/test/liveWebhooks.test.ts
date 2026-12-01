@@ -2,7 +2,7 @@
  * What a LiveKit webhook does to a session: the decision (`commandsFor`) on
  * its own, then the handler around it against in-memory stand-ins.
  */
-import { Id, newId, type Id as IdType } from "@smash-clips/core";
+import { feedIdentity, Id, newId, obsFeedKey, type Id as IdType } from "@smash-clips/core";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -73,6 +73,9 @@ const facts = (
 });
 
 const tags = (commands: ReadonlyArray<WebhookCommand>) => commands.map((command) => command._tag);
+/** What an event does to the session, leaving out the tidying of the room's ingresses. */
+const sessionCommandsFor = (event: LiveKitEvent, known: WebhookFacts) =>
+  commandsFor(event, known).filter((command) => command._tag !== "DeleteIngresses");
 const keysOf = (commands: ReadonlyArray<WebhookCommand>) =>
   commands.map((command) => ("context" in command ? command.context.idempotencyKey : undefined));
 
@@ -151,6 +154,46 @@ describe("commandsFor: publishing", () => {
     expect(screen[0]).toMatchObject({ feed: { kind: "game", label: "Sam's screen" } });
   });
 
+  it("takes the tracks of a feed from OBS as the game and its sound, owned by the person who started it", () => {
+    // As a real LiveKit publishes a WHIP stream: a camera and a microphone
+    // with names of its own making (docs/DECISIONS.md, D29).
+    const who = feedIdentity("u-sam", obsFeedKey("Factorio", "a1b2c3"));
+    const video: LiveKitEvent = {
+      ...published("TR_obs", "camera", { name: "synthesized-camera", who }),
+      track: { sid: "TR_obs", source: "camera", name: "synthesized-camera", mimeType: "video/H264" },
+    };
+    const audio: LiveKitEvent = {
+      ...published("TR_obs_a", "microphone", { name: "synthesized-microphone", who }),
+      track: { sid: "TR_obs_a", source: "microphone", name: "synthesized-microphone", mimeType: "audio/opus" },
+    };
+    expect(commandsFor(video, facts("recording"))[0]).toMatchObject({
+      feed: { feedId: feedIdFor(room, "TR_obs"), kind: "game", label: "Factorio", ownerUserId: "u-sam", ownerName: "Sam" },
+    });
+    expect(commandsFor(audio, facts("recording"))[0]).toMatchObject({
+      feed: { kind: "game", label: "Factorio audio", ownerUserId: "u-sam" },
+    });
+    // The first thing published in a night may be a feed from OBS.
+    expect(tags(commandsFor(video, facts(undefined)))).toEqual(["StartSession", "PublishFeed"]);
+  });
+
+  it("reads a feed from OBS by picture or sound alone, whatever source and name its tracks have", () => {
+    const who = feedIdentity("u-sam", obsFeedKey("Factorio", "a1b2c3"));
+    const track = (source: string, name: string, mimeType: string): LiveKitEvent => ({
+      ...published("TR_x", source, { who }),
+      track: { sid: "TR_x", source, name, mimeType },
+    });
+    const labelOf = (event: LiveKitEvent) => {
+      const [command] = commandsFor(event, facts("recording"));
+      return command?._tag === "PublishFeed" ? `${command.feed.kind}:${command.feed.label}` : undefined;
+    };
+    expect(labelOf(track("screen_share", "game:Other", "video/H264"))).toBe("game:Factorio");
+    expect(labelOf(track("unknown", "", "video/VP8"))).toBe("game:Factorio");
+    expect(labelOf(track("screen_share_audio", "", "audio/opus"))).toBe("game:Factorio audio");
+    expect(labelOf(track("unknown", "", "audio/opus"))).toBe("game:Factorio audio");
+    // Neither picture nor sound: nothing to record.
+    expect(labelOf(track("unknown", "", ""))).toBeUndefined();
+  });
+
   it("ignores a track of a kind that is not recorded as a feed, even as the first track", () => {
     expect(commandsFor(published("TR_x", "unknown"), facts(undefined))).toEqual([]);
     expect(commandsFor(published("TR_x", "unknown"), facts("recording"))).toEqual([]);
@@ -215,7 +258,7 @@ describe("commandsFor: recordings", () => {
 
 describe("commandsFor: the end of the night", () => {
   it("ends a recording session when the room finishes and, with nothing in progress, starts assembly", () => {
-    const commands = commandsFor(roomFinished, facts("recording", { tracks: [recorded("TR_cam")], active: 0 }));
+    const commands = sessionCommandsFor(roomFinished, facts("recording", { tracks: [recorded("TR_cam")], active: 0 }));
     expect(commands).toEqual([
       {
         _tag: "EndSession",
@@ -228,13 +271,13 @@ describe("commandsFor: the end of the night", () => {
   });
 
   it("ends the session but does not start assembly while recordings are in progress", () => {
-    const commands = commandsFor(roomFinished, facts("recording", { tracks: [recorded("TR_cam")], active: 2 }));
+    const commands = sessionCommandsFor(roomFinished, facts("recording", { tracks: [recorded("TR_cam")], active: 2 }));
     expect(tags(commands)).toEqual(["EndSession"]);
   });
 
   it("does not end a session an admin already ended; it only checks for assembly", () => {
-    expect(tags(commandsFor(roomFinished, facts("assembling", { tracks: [recorded("TR_cam")], active: 1 })))).toEqual([]);
-    expect(tags(commandsFor(roomFinished, facts("assembling", { tracks: [recorded("TR_cam")], active: 0 })))).toEqual([
+    expect(tags(sessionCommandsFor(roomFinished, facts("assembling", { tracks: [recorded("TR_cam")], active: 1 })))).toEqual([]);
+    expect(tags(sessionCommandsFor(roomFinished, facts("assembling", { tracks: [recorded("TR_cam")], active: 0 })))).toEqual([
       "StartAssembly",
     ]);
   });
@@ -260,15 +303,27 @@ describe("commandsFor: the end of the night", () => {
     expect(afterAbort).toEqual([
       { _tag: "DeleteSession", sessionId: room, context: { cause: { _tag: "System" }, idempotencyKey: "livekit:EV_abort_TR_silent:delete" } },
     ]);
-    const afterRoom = commandsFor(roomFinished, facts("recording", { active: 0 }));
+    const afterRoom = sessionCommandsFor(roomFinished, facts("recording", { active: 0 }));
     expect(tags(afterRoom)).toEqual(["EndSession", "DeleteSession"]);
     // Not while something may still produce a file.
-    expect(tags(commandsFor(roomFinished, facts("recording", { active: 1 })))).toEqual(["EndSession"]);
+    expect(tags(sessionCommandsFor(roomFinished, facts("recording", { active: 1 })))).toEqual(["EndSession"]);
+  });
+
+  it("deletes the room's ingresses whenever a room of ours finishes, before anything else", () => {
+    const tidy = { _tag: "DeleteIngresses", room };
+    expect(commandsFor(roomFinished, facts(undefined))).toEqual([tidy]);
+    expect(commandsFor(roomFinished, facts("ready", { tracks: [recorded("TR_cam")] }))).toEqual([tidy]);
+    expect(tags(commandsFor(roomFinished, facts("recording", { tracks: [recorded("TR_cam")] })))).toEqual([
+      "DeleteIngresses",
+      "EndSession",
+      "StartAssembly",
+    ]);
+    expect(commandsFor({ ...roomFinished, room: "someone-elses-room" }, facts(undefined))).toEqual([]);
   });
 
   it("does nothing for a room with no session, or one already assembled", () => {
-    expect(commandsFor(roomFinished, facts(undefined))).toEqual([]);
-    expect(commandsFor(roomFinished, facts("ready", { tracks: [recorded("TR_cam")] }))).toEqual([]);
+    expect(sessionCommandsFor(roomFinished, facts(undefined))).toEqual([]);
+    expect(sessionCommandsFor(roomFinished, facts("ready", { tracks: [recorded("TR_cam")] }))).toEqual([]);
   });
 
   it("does nothing for events that change no session", () => {
@@ -319,6 +374,12 @@ const makeWorld = () => {
     /** Every context a command arrived with, whether or not it changed anything. */
     contexts: [] as CommandContext[],
     assemblyStarted: [] as string[],
+    /** The rooms whose ingresses were deleted, in order. */
+    ingressesDeleted: [] as string[],
+    /** Whose each published feed is: user id and name. */
+    owners: [] as string[],
+    /** The players the read models know, by user id. */
+    players: new Map<string, string>(),
     active: 0,
     mediaServerGone: false,
     storeDown: false,
@@ -366,6 +427,7 @@ const makeWorld = () => {
         Effect.gen(function* () {
           yield* existing(sessionId);
           world.feeds.set(input.feedId, { kind: input.kind, label: input.label });
+          world.owners.push(`${input.ownerUserId} ${input.ownerName}`);
         }),
       ),
     recordTrack: (sessionId, input, context) =>
@@ -419,7 +481,11 @@ const makeWorld = () => {
     listClips: () => Effect.succeed([]),
     getClip: () => Effect.succeed(undefined),
     listClipsWithStatus: () => Effect.succeed([]),
-    getPlayerByUser: () => Effect.succeed(undefined),
+    getPlayerByUser: (userId) =>
+      Effect.sync(() => {
+        const displayName = world.players.get(userId);
+        return displayName === undefined ? undefined : { id: newId(), displayName, userId, onlineNames: [] };
+      }),
     caughtUpTo: () => Effect.void,
     caughtUp: Effect.void,
   };
@@ -430,6 +496,14 @@ const makeWorld = () => {
     listRooms: Effect.succeed([]),
     createRoom: () => Effect.void,
     deleteRoom: () => Effect.void,
+    createFeedIngress: () => Effect.die("not used"),
+    deleteIngress: () => Effect.die("not used"),
+    deleteIngresses: (ofRoom) =>
+      Effect.suspend(() =>
+        world.mediaServerGone
+          ? Effect.fail(new LiveKitUnavailable({ message: "the media server is off" }))
+          : Effect.sync(() => void world.ingressesDeleted.push(ofRoom)),
+      ),
     activeRecordings: () =>
       Effect.suspend(() =>
         world.mediaServerGone
@@ -521,6 +595,27 @@ describe("handleLiveKitEvent", () => {
     world.mediaServerGone = true;
     await handle(roomFinished);
     expect(world.assemblyStarted).toEqual([room]);
+  });
+
+  it("deletes the room's ingresses when the room finishes", async () => {
+    const { world, handle } = makeWorld();
+    await handle(published("TR_cam", "camera"));
+    expect(world.ingressesDeleted).toEqual([]);
+    await handle(roomFinished);
+    expect(world.ingressesDeleted).toEqual([room]);
+  });
+
+  it("names the owner of a feed from OBS after the player of the person who started it", async () => {
+    const { world, handle } = makeWorld();
+    world.players.set("u-sam", "Sammy");
+    const who = feedIdentity("u-sam", obsFeedKey("Factorio", "a1b2c3"));
+    // LiveKit's webhook carries the identity and no name.
+    await handle({
+      ...published("TR_obs", "camera", { who }),
+      participant: { identity: who, name: "" },
+    });
+    expect(world.applied).toEqual(["start", "publish game Factorio"]);
+    expect(world.owners).toEqual(["u-sam Sammy"]);
   });
 
   it("starts nothing for a room that only ever had a track of no recorded kind", async () => {
