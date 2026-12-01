@@ -41,8 +41,9 @@ export const settings = (): Settings => ({
   region: env("SC_REGION", "nyc3"),
   image: env("SC_IMAGE", "ubuntu-24-04-x64"),
   appSize: env("SC_APP_SIZE", "s-2vcpu-4gb"),
-  // NYC3 has no CPU-Optimized sizes on this account (docs/DECISIONS.md, D8).
-  mediaSize: env("SC_MEDIA_SIZE", "s-4vcpu-8gb-amd"),
+  // NYC3 has no CPU-Optimized sizes on this account (docs/DECISIONS.md, D8),
+  // and stopped offering the AMD 4 vCPU size on 2026-12-01.
+  mediaSize: env("SC_MEDIA_SIZE", "s-4vcpu-8gb-intel"),
   media: env("SC_MEDIA", "on") !== "off",
   sshPublicKeyPath: env("SC_SSH_PUBLIC_KEY", join(homedir(), ".ssh", "id_ed25519.pub")),
   sshFrom: env("SC_SSH_FROM", "0.0.0.0/0,::/0").split(","),
