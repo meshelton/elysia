@@ -167,6 +167,16 @@ Known limits: MicroVMs are a public preview, exist only in the MKC1 region (orig
 
 Options considered and set aside: starting the media server on demand from the app (the app would hold cloud credentials and create servers), rendering only on the app server (slow, competes with the site), queueing until the next game night, and Cloudflare Containers (a second provider).
 
+**Measured 2026-12-01** (`docs/spikes/microvm-renderer.md`): it works. From paused, a 30-second 1080p60 clip with four inputs read from Spaces in NYC3 was encoded, uploaded and answered in 32 seconds on 4 vCPUs, for about half a cent; a hundred clips a month is about $0.65. Three conditions came out of the proof:
+
+- an idle timeout of at least one minute (at 30 seconds the MicroVM paused in the middle of a render);
+- the answer must stream, because the gateway cuts a silent request at 125 seconds;
+- the renderer keeps about 1.5 GB of memory warm (`RENDER_WARM_MB`), which saves roughly 10 seconds a render.
+
+The image comes from a DigitalOcean container registry (Starter tier, free). The API has a trap: the documented update call answers 405, so a MicroVM cannot be changed in place, only replaced.
+
+**Not wired in yet.** The proof's renderer (`apps/renderer`) and the `MicroVm` resource are in the repository, but the site still renders clips in the API process (5.8 seconds for a short clip on the 2-vCPU app server). Left to do: give the renderer the real clipper's ffmpeg arguments, write the `ClipRendering` implementation that calls it, and deploy the registry and MicroVM. That needs cloud resources, so it waits for the user.
+
 ## D23. The API writes to the event log directly; cluster entities for commands are deferred (divergence, to confirm)
 
 DESIGN.md has a cluster entity own each session, clip and player stream, handling one command at a time. In phase 2 the API server calls the command logic directly on the event store instead (`apps/server/src/domain/Direct.ts`).

@@ -125,9 +125,6 @@ importers:
 
   apps/renderer:
     devDependencies:
-      '@smash-clips/server':
-        specifier: workspace:*
-        version: link:../server
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.11
