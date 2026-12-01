@@ -1,4 +1,15 @@
-import type { ClipSummary, Id, Marker, SessionDetail, TrackView } from "@smash-clips/core";
+import {
+  type ClipLayout,
+  type ClipSummary,
+  type HighlightSuggestion,
+  highlightSuggestions,
+  type Id,
+  type LayoutPreset,
+  layoutPresets,
+  type Marker,
+  type SessionDetail,
+  type TrackView,
+} from "@smash-clips/core";
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { runSignedIn } from "../../app/signedIn.ts";
 import { buildLayout, buildRequest, pollClip, validateClip } from "./clip.ts";
@@ -6,6 +17,7 @@ import { ClipList } from "./ClipList.tsx";
 import { SessionClock } from "./clock.ts";
 import { errorMessage, isUnauthorized } from "./errors.ts";
 import { keyAction } from "./keyboard.ts";
+import { applyLayout, audioOffFor, layoutTracks, stagePicture } from "./layouts.ts";
 import { Matches } from "./Matches.tsx";
 import {
   type CamState,
@@ -20,6 +32,8 @@ import {
 import type { CreatePlayer } from "./player.ts";
 import type { MediaState } from "./recovery.ts";
 import { Stage } from "./Stage.tsx";
+import { Suggestions } from "./Suggestions.tsx";
+import { suggestionTitle } from "./suggestions.ts";
 import { formatTime } from "./time.ts";
 import { Timeline, TimeReadout } from "./Timeline.tsx";
 import { useClock } from "./useClock.ts";
@@ -135,7 +149,7 @@ function Markers(props: {
 }
 
 /**
- * A ready session: the player, the matches, the markers, the clipper and the clips.
+ * A ready session: the player, the matches, the markers, the suggested clips, the clipper and the clips.
  *
  * `session` can change while the page is open: when a video's link expires
  * the page fetches the session again and passes it here with fresh links.
@@ -166,17 +180,38 @@ export function Viewer(props: {
     () => session.tracks.filter((track) => track.kind === "camera" && track.previewUrl !== undefined),
     [session],
   );
-  const camById = useMemo(() => new Map<string, TrackView>(camTracks.map((t) => [t.trackId, t])), [camTracks]);
+  // With several game feeds, each can also be drawn as a box (side by side,
+  // picture in picture). With one there is nothing to put beside it.
+  const multiGame = gameTracks.length > 1;
+  /** Every track that can be a box: the cameras, then the game feeds. */
+  const boxTracks = useMemo(
+    () => new Map<string, TrackView>([...camTracks, ...(multiGame ? gameTracks : [])].map((t) => [t.trackId, t])),
+    [camTracks, gameTracks, multiGame],
+  );
+  const tracksForLayout = useMemo(() => layoutTracks(session.tracks), [session]);
   // Anything with sound can go into a clip's mix: mics, and a game feed's
   // sound when it was recorded as a track of its own (neither has a preview).
   const audioTracks = useMemo(() => session.tracks.filter((track) => track.hasAudio), [session]);
 
-  const [gameId, setGameId] = useState<string | undefined>(gameTracks[0]?.trackId);
-  const game = gameTracks.find((track) => track.trackId === gameId) ?? gameTracks[0];
-  const [includeGame, setIncludeGame] = useState(true);
-  const [cams, setCams] = useState<CamState[]>(() =>
-    initialCams(camTracks.map((t) => t.trackId), loadLayout(session.id)),
+  // What was remembered from the last visit, read once.
+  const [saved] = useState(() => loadLayout(session.id));
+  // Which feed is the main picture, and whether there is one, are remembered
+  // only where there are several feeds: with one, the page opens as it always did.
+  const [gameId, setGameId] = useState<string | undefined>(() =>
+    multiGame && gameTracks.some((track) => track.trackId === saved.main?.trackId)
+      ? saved.main?.trackId
+      : gameTracks[0]?.trackId,
   );
+  const game = gameTracks.find((track) => track.trackId === gameId) ?? gameTracks[0];
+  const [includeGame, setIncludeGame] = useState(() => (multiGame ? (saved.main?.shown ?? true) : true));
+  /** The boxes: cameras, and game feeds drawn as boxes. */
+  const [cams, setCams] = useState<CamState[]>(() =>
+    initialCams(camTracks.map((t) => t.trackId), saved, multiGame ? gameTracks.map((t) => t.trackId) : []),
+  );
+  /** The ready-made layout the stage is in, until something on it is changed by hand. */
+  const [presetId, setPresetId] = useState<LayoutPreset["id"]>();
+  /** The layout the suggested clips are in. */
+  const [suggestPresetId, setSuggestPresetId] = useState<LayoutPreset["id"]>();
   const [audioOff, setAudioOff] = useState<ReadonlySet<string>>(new Set());
   const [range, setRange] = useState<{ inPoint: number | null; outPoint: number | null }>({
     inPoint: null,
@@ -187,14 +222,47 @@ export function Viewer(props: {
   const [clips, setClips] = useState<ReadonlyArray<ClipSummary>>(() => newestFirst(session.clips));
   const [sending, setSending] = useState(false);
   const [formError, setFormError] = useState<string>();
-  /** The clip requested from this page, whose progress is shown under the button. */
+  /** The clip requested from the clipper, whose progress is shown under its button. */
   const [requestedId, setRequestedId] = useState<string>();
+  /** The clip made here last (from the clipper or a suggestion), outlined in the list. */
+  const [newId, setNewId] = useState<string>();
 
   const { inPoint, outPoint } = range;
   const hasRange = inPoint !== null && outPoint !== null && outPoint > inPoint;
 
-  // Remember the cameras' places for the next visit.
-  useEffect(() => saveLayout(session.id, toSavedLayout(cams)), [session.id, cams]);
+  // Remember the boxes' places for the next visit.
+  const mainId = game?.trackId;
+  useEffect(
+    () =>
+      saveLayout(
+        session.id,
+        toSavedLayout(cams, multiGame && mainId !== undefined ? { trackId: mainId, shown: includeGame } : undefined),
+      ),
+    [session.id, cams, multiGame, mainId, includeGame],
+  );
+
+  const picture = stagePicture({ gameId: mainId, includeGame, boxes: cams });
+  /** The game video the page plays; none in a layout that draws that feed as a box instead. */
+  const leader = gameTracks.find((track) => track.trackId === picture.leaderId);
+  const leaderId = leader?.trackId;
+  // The game video left the page for good (side by side): what was playing keeps playing.
+  useEffect(() => {
+    if (leaderId === undefined) clock.carryOn();
+  }, [clock, leaderId]);
+
+  const presets = useMemo(() => layoutPresets(tracksForLayout, mainId), [tracksForLayout, mainId]);
+  // Suggestions do not follow the "Game view" choice: the core builds them around the first game feed.
+  const suggestPresets = useMemo(() => layoutPresets(tracksForLayout), [tracksForLayout]);
+  const suggestions = useMemo(
+    () =>
+      highlightSuggestions({
+        duration: session.duration ?? 0,
+        tracks: tracksForLayout,
+        markers,
+        ...(suggestPresetId === undefined ? {} : { presetId: suggestPresetId }),
+      }),
+    [session.duration, tracksForLayout, markers, suggestPresetId],
+  );
 
   const setIn = useCallback(() => {
     const time = clock.time();
@@ -321,12 +389,17 @@ export function Viewer(props: {
 
   const layout = buildLayout({
     gameTrackId: includeGame && game ? game.trackId : undefined,
-    cams: cams.flatMap((cam) => {
-      const track = camById.get(cam.trackId);
+    cams: picture.boxes.flatMap((cam) => {
+      const track = boxTracks.get(cam.trackId);
       return track ? [{ trackId: track.trackId, on: cam.on, placement: cam.placement }] : [];
     }),
     audioTrackIds: audioTracks.filter((track) => !audioOff.has(track.trackId)).map((track) => track.trackId),
   });
+
+  const addClip = (clip: ClipSummary) => {
+    setClips((list) => [clip, ...list.filter((old) => old.id !== clip.id)]);
+    setNewId(clip.id);
+  };
 
   const makeClip = async () => {
     setFormError(undefined);
@@ -344,7 +417,7 @@ export function Viewer(props: {
           payload: buildRequest(title, inPoint, outPoint, layout),
         }),
       );
-      setClips((list) => [clip, ...list.filter((old) => old.id !== clip.id)]);
+      addClip(clip);
       setRequestedId(clip.id);
     } catch (failure) {
       setFormError(errorMessage(failure));
@@ -362,17 +435,80 @@ export function Viewer(props: {
         ? "Done! Your clip is in the list below."
         : undefined;
 
-  const placeCam = (trackId: string, placement: Placement) =>
+  /** One click on a suggestion: exactly its range and layout, whatever the clipper is set to. Rejects when refused. */
+  const makeSuggested = async (suggestion: HighlightSuggestion) => {
+    const clip = await runSignedIn((api) =>
+      api.clips.create({
+        params: { sessionId: session.id },
+        payload: {
+          title: suggestionTitle(suggestion),
+          start: suggestion.start,
+          end: suggestion.end,
+          layout: suggestion.layout,
+        },
+      }),
+    );
+    addClip(clip);
+  };
+
+  /** Put a layout's picture on the stage. Every box can still be dragged from there. */
+  const setStage = (target: ClipLayout) => {
+    const next = applyLayout(target, { gameId: mainId, includeGame, boxes: cams });
+    setGameId(next.gameId);
+    setIncludeGame(next.includeGame);
+    setCams([...next.boxes]);
+  };
+  const pickPreset = (preset: LayoutPreset) => {
+    setStage(preset.layout);
+    setPresetId(preset.id);
+  };
+  // A ready-made layout still on the stage is laid out again around the newly
+  // chosen feed (picture in picture swaps which is large); a layout changed
+  // by hand is left as it is.
+  const pickGame = (trackId: string) => {
+    const preset =
+      presetId === undefined
+        ? undefined
+        : layoutPresets(tracksForLayout, gameTracks.find((track) => track.trackId === trackId)?.trackId).find(
+            (candidate) => candidate.id === presetId,
+          );
+    if (preset) setStage(preset.layout);
+    setGameId(trackId);
+  };
+  /** A suggestion into the clipper, to be adjusted before it is made. */
+  const editSuggested = (suggestion: HighlightSuggestion) => {
+    setRange({ inPoint: suggestion.start, outPoint: suggestion.end });
+    setTitle(suggestionTitle(suggestion));
+    setStage(suggestion.layout);
+    setAudioOff(audioOffFor(suggestion.layout, audioTracks.map((track) => track.trackId)));
+    setPresetId(undefined);
+    setFormError(undefined);
+    // Show what is being edited.
+    clock.seek(suggestion.start);
+  };
+
+  const placeCam = (trackId: string, placement: Placement) => {
+    setPresetId(undefined);
     setCams((list) => list.map((cam) => (cam.trackId === trackId ? { ...cam, placement } : cam)));
+  };
   // The camera being dragged comes to the front: last in this list, so drawn
   // on top in the clip. On the page only its stacking number changes (see Stage).
   const grabCam = (trackId: string) =>
     setCams((list) => [...list.filter((cam) => cam.trackId !== trackId), ...list.filter((cam) => cam.trackId === trackId)]);
-  const toggleCam = (trackId: string, on: boolean) =>
+  const toggleCam = (trackId: string, on: boolean) => {
+    setPresetId(undefined);
     setCams((list) => list.map((cam) => (cam.trackId === trackId ? { ...cam, on } : cam)));
+  };
   const resetLayout = () => {
     forgetLayout(session.id);
-    setCams(initialCams(camTracks.map((t) => t.trackId), parseSavedLayout(null)));
+    setPresetId(undefined);
+    setCams(
+      initialCams(camTracks.map((t) => t.trackId), parseSavedLayout(null), multiGame ? gameTracks.map((t) => t.trackId) : []),
+    );
+    if (multiGame) {
+      setGameId(gameTracks[0]?.trackId);
+      setIncludeGame(true);
+    }
   };
 
   return (
@@ -380,7 +516,7 @@ export function Viewer(props: {
       {game && gameTracks.length > 1 && (
         <label className="viewer-game-pick">
           Game view{" "}
-          <select value={game.trackId} onChange={(event) => setGameId(event.target.value)}>
+          <select value={game.trackId} onChange={(event) => pickGame(event.target.value)}>
             {gameTracks.map((track) => (
               <option key={track.trackId} value={track.trackId}>
                 {track.label}
@@ -391,10 +527,10 @@ export function Viewer(props: {
       )}
 
       <Stage
-        game={game}
+        game={leader}
         showGame={includeGame}
-        tracks={camById}
-        cams={cams}
+        tracks={boxTracks}
+        cams={picture.boxes}
         clock={clock}
         createPlayer={deps.createPlayer}
         epoch={props.mediaEpoch}
@@ -406,6 +542,12 @@ export function Viewer(props: {
         <p className="viewer-muted viewer-small">
           This session has no game video to show. The cameras play on their own here, without sound, and can still be
           cut into clips.
+        </p>
+      )}
+      {game && !leader && (
+        <p className="viewer-muted viewer-small">
+          This layout has no main picture, so the preview plays without sound. The clip still gets the sound ticked
+          below.
         </p>
       )}
       {media.kind === "refreshing" && (
@@ -439,6 +581,18 @@ export function Viewer(props: {
         markers={markers}
         clock={clock}
         onAdded={(marker) => setMarkers((list) => [...list, marker].sort((a, b) => a.at - b.at))}
+      />
+
+      <Suggestions
+        suggestions={suggestions}
+        clips={clips}
+        presets={suggestPresets}
+        presetId={suggestPresetId}
+        onPreset={setSuggestPresetId}
+        hasMarkers={markers.length > 0}
+        onPreview={(suggestion) => clock.playRange(suggestion.start, suggestion.end)}
+        onEdit={editSuggested}
+        onMake={makeSuggested}
       />
 
       <section className="viewer-card" aria-label="Make a clip">
@@ -507,11 +661,30 @@ export function Viewer(props: {
           <RateSelect clock={clock} />
         </div>
 
+        {/* One ready-made layout is how the page already opens; a choice of one is no choice. */}
+        {presets.length > 1 && (
+          <div className="viewer-layouts" role="group" aria-label="Layout">
+            <span className="viewer-muted">Layout</span>
+            {presets.map((preset) => (
+              <button key={preset.id} type="button" aria-pressed={presetId === preset.id} onClick={() => pickPreset(preset)}>
+                {preset.name}
+              </button>
+            ))}
+          </div>
+        )}
+
         <fieldset className="viewer-sources">
           <legend>Include in clip</legend>
           {game && (
             <label>
-              <input type="checkbox" checked={includeGame} onChange={(event) => setIncludeGame(event.target.checked)} />{" "}
+              <input
+                type="checkbox"
+                checked={includeGame}
+                onChange={(event) => {
+                  setPresetId(undefined);
+                  setIncludeGame(event.target.checked);
+                }}
+              />{" "}
               Game video
             </label>
           )}
@@ -526,6 +699,22 @@ export function Viewer(props: {
               {/cam/i.test(track.label) ? "" : " cam"}
             </label>
           ))}
+          {multiGame &&
+            gameTracks.map((track) => {
+              // The main picture is not also drawn as a box.
+              const isMain = includeGame && track.trackId === mainId;
+              return (
+                <label key={`box:${track.trackId}`}>
+                  <input
+                    type="checkbox"
+                    checked={picture.boxes.find((box) => box.trackId === track.trackId)?.on ?? false}
+                    disabled={isMain}
+                    onChange={(event) => toggleCam(track.trackId, event.target.checked)}
+                  />{" "}
+                  {track.label} as a box
+                </label>
+              );
+            })}
           {audioTracks.map((track) => (
             <label key={track.trackId}>
               <input
@@ -545,9 +734,10 @@ export function Viewer(props: {
             </label>
           ))}
         </fieldset>
-        {camTracks.length > 0 && (
+        {boxTracks.size > 0 && (
           <p className="viewer-muted viewer-small">
-            Drag a camera to move it, drag its corner to resize. The clip uses exactly this layout.{" "}
+            Drag a {multiGame ? "box" : "camera"} to move it, drag its corner to resize. The clip uses exactly this
+            layout.{" "}
             <button type="button" className="viewer-link" onClick={resetLayout}>
               Reset layout
             </button>
@@ -592,7 +782,7 @@ export function Viewer(props: {
 
       <ClipList
         clips={clips}
-        newId={requestedId}
+        newId={newId}
         stalled={stalled}
         note={listNote}
         onCheckAgain={checkAgain}

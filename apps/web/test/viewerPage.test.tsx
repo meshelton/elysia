@@ -1,5 +1,13 @@
 // @vitest-environment jsdom
-import type { ClipSummary, Id, Marker, SessionDetail, Timestamp, TrackView } from "@smash-clips/core";
+import {
+  type ClipSummary,
+  highlightSuggestions,
+  type Id,
+  type Marker,
+  type SessionDetail,
+  type Timestamp,
+  type TrackView,
+} from "@smash-clips/core";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { NotFound, Unauthorized } from "effect/http-api/HttpApiError";
@@ -1092,5 +1100,434 @@ describe("the real player over a video element", () => {
     // A video that has not loaded has no length yet.
     expect(real.duration()).toBeUndefined();
     expect(real.paused()).toBe(true);
+  });
+});
+
+const marker = (n: number, time: number, label: string): Marker => ({ markerId: id(n), at: time, label, source: "user" });
+/** The layout the core suggests for a session, worked out apart from the page. */
+const suggestedFor = (detail: SessionDetail, presetId?: "side-by-side" | "picture-in-picture") =>
+  highlightSuggestions({
+    duration: detail.duration ?? 0,
+    tracks: detail.tracks,
+    markers: detail.markers,
+    ...(presetId ? { presetId } : {}),
+  });
+const suggestionRows = () => within(screen.getByRole("list", { name: "Suggested clips" })).getAllByRole("listitem");
+const clipRows = () => screen.getByRole("heading", { name: "Clips from this session" }).parentElement!;
+
+describe("suggested clips", () => {
+  const NEW_CLIP = id(50);
+  const twoMarkers = () => session({ markers: [marker(41, 761, "Clip that!"), marker(40, 65, "Game 1")] });
+
+  it("suggests a clip around each marker, in time order", async () => {
+    await open(twoMarkers());
+    const rows = suggestionRows();
+    expect(rows).toHaveLength(2);
+    expect(within(rows[0]!).getByText("Game 1 · 1:05 · 0:57 to 1:08")).toBeTruthy();
+    expect(within(rows[1]!).getByText("Clip that! · 12:41 · 12:33 to 12:44")).toBeTruthy();
+    // The marker list is still there.
+    expect(within(screen.getByRole("list", { name: "Markers" })).getAllByRole("button")).toHaveLength(2);
+    // One game feed: one layout, so nothing to choose.
+    expect(screen.queryByRole("combobox", { name: "Layout for suggested clips" })).toBeNull();
+  });
+
+  it("makes the clip in one click with exactly the suggestion's range and layout, then shows it as made", async () => {
+    const detail = twoMarkers();
+    const user = await open(detail);
+    // Whatever the clipper is set to plays no part.
+    await user.click(screen.getByRole("checkbox", { name: "Ben cam" }));
+    await user.click(screen.getByRole("checkbox", { name: "Ana mic" }));
+
+    const rendering = clip(NEW_CLIP, {
+      title: "Clip that! at 12:41",
+      start: 753,
+      end: 764,
+      status: "rendering",
+      url: undefined,
+      createdAt: at("2026-11-30T10:00:00Z"),
+    });
+    api.clips.create.mockResolvedValue(rendering);
+    api.clips.get.mockResolvedValue({ ...rendering, status: "ready", url: "https://media.test/clips/new.mp4" });
+    await user.click(within(suggestionRows()[1]!).getByRole("button", { name: /^Make clip/ }));
+
+    expect(api.clips.create).toHaveBeenCalledTimes(1);
+    const sent = api.clips.create.mock.calls[0]![0];
+    expect(sent.params).toEqual({ sessionId: SESSION });
+    const expected = suggestedFor(detail)[1]!;
+    expect(sent.payload).toEqual({ title: "Clip that! at 12:41", start: 753, end: 764, layout: expected.layout });
+    // Spelled out, so this does not only compare the core with itself.
+    expect(sent.payload.layout.gameTrackId).toBe(GAME);
+    expect(sent.payload.layout.cams.map((cam: { trackId: string }) => cam.trackId)).toEqual([CAM_A, CAM_B]);
+    expect(sent.payload.layout.audioTrackIds).toEqual([GAME, MIC]);
+
+    // It is in the clip list and renders like any other.
+    const listed = await within(clipRows()).findByRole("listitem", { name: "Clip that! at 12:41" });
+    expect(await within(listed).findByText("Ready")).toBeTruthy();
+    // The suggestion says so, links to the clip, and is not offered again.
+    const row = suggestionRows()[1]!;
+    expect(within(row).getByText(/Clip made/)).toBeTruthy();
+    expect(within(row).getByRole("link", { name: "Clip that! at 12:41" }).getAttribute("href")).toBe(paths.sharedClip(NEW_CLIP));
+    expect(within(row).queryByRole("button", { name: /^Make clip/ })).toBeNull();
+    // The other one is untouched.
+    expect(within(suggestionRows()[0]!).getByRole("button", { name: /^Make clip/ })).toBeTruthy();
+    expect(within(suggestionRows()[0]!).queryByText(/Clip made/)).toBeNull();
+  });
+
+  it("knows on a fresh page which suggestions were already made, from the session's clips", async () => {
+    await open({
+      ...twoMarkers(),
+      clips: [
+        // The server's numbers, a few hundredths off the suggestion's.
+        clip(NEW_CLIP, { title: "That one", start: 753.04, end: 763.95 }),
+        // Near the other suggestion, but not it.
+        clip(id(51), { title: "By hand", start: 57.5, end: 68 }),
+      ],
+    });
+    const [first, second] = suggestionRows();
+    expect(within(second!).getByRole("link", { name: "That one" })).toBeTruthy();
+    expect(within(second!).queryByRole("button", { name: /^Make clip/ })).toBeNull();
+    expect(within(first!).queryByText(/Clip made/)).toBeNull();
+    expect(within(first!).getByRole("button", { name: /^Make clip/ })).toBeTruthy();
+  });
+
+  it("offers a suggestion again when its clip failed", async () => {
+    await open({ ...twoMarkers(), clips: [clip(NEW_CLIP, { start: 753, end: 764, status: "failed", url: undefined })] });
+    expect(within(suggestionRows()[1]!).getByRole("button", { name: /^Make clip/ })).toBeTruthy();
+  });
+
+  it("shows an error on the suggestion when making it fails, and leaves it offered", async () => {
+    const user = await open(twoMarkers());
+    api.clips.create.mockRejectedValue(new Error("Failed to fetch"));
+    await user.click(within(suggestionRows()[0]!).getByRole("button", { name: /^Make clip/ }));
+
+    const row = suggestionRows()[0]!;
+    expect((await within(row).findByRole("alert")).textContent).toBe("Could not make this clip. Failed to fetch");
+    const button = within(row).getByRole<HTMLButtonElement>("button", { name: /^Make clip/ });
+    expect(button.disabled).toBe(false);
+    expect(within(row).queryByText(/Clip made/)).toBeNull();
+    // Nothing was added, and the other suggestion shows no error.
+    expect(within(suggestionRows()[1]!).queryByRole("alert")).toBeNull();
+    expect(screen.getByText("No clips yet.")).toBeTruthy();
+
+    // Trying again works, and the error goes.
+    api.clips.create.mockResolvedValue(clip(NEW_CLIP, { title: "Game 1 at 1:05", start: 57, end: 68 }));
+    await user.click(button);
+    expect(await within(suggestionRows()[0]!).findByText(/Clip made/)).toBeTruthy();
+    expect(within(suggestionRows()[0]!).queryByRole("alert")).toBeNull();
+  });
+
+  it("puts a suggestion's range and layout in the clipper to edit", async () => {
+    const detail = twoMarkers();
+    const user = await open(detail);
+    await user.click(screen.getByRole("checkbox", { name: "Ana mic" }));
+    await user.click(screen.getByRole("checkbox", { name: "Ben cam" }));
+    await user.click(within(suggestionRows()[1]!).getByRole("button", { name: /^Edit/ }));
+
+    expect(api.clips.create).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /^In point/ }).textContent).toBe("12:33.00");
+    expect(screen.getByRole("button", { name: /^Out point/ }).textContent).toBe("12:44.00");
+    expect(screen.getByTestId("clip-length").textContent).toBe("0:11.00");
+    expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Clip title" }).value).toBe("Clip that! at 12:41");
+    // The stage shows the suggestion's layout: the cameras in a row along the bottom, sound all on.
+    const expected = suggestedFor(detail)[1]!.layout;
+    for (const cam of expected.cams) {
+      const box = document.querySelector<HTMLElement>(`[data-cam="${cam.trackId}"]`)!;
+      // To three places: the page's styles do not keep every digit of a third.
+      expect(Number.parseFloat(box.style.left)).toBeCloseTo(cam.x * 100, 3);
+      expect(Number.parseFloat(box.style.top)).toBeCloseTo(cam.y * 100, 3);
+      expect(Number.parseFloat(box.style.width)).toBeCloseTo(cam.w * 100, 3);
+    }
+    expect(Number.parseFloat(document.querySelector<HTMLElement>(`[data-cam="${CAM_A}"]`)!.style.left)).toBeCloseTo(1.5, 8);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Ana mic" }).checked).toBe(true);
+    expect(screen.getByRole<HTMLInputElement>("checkbox", { name: "Ben cam" }).checked).toBe(true);
+    // The page is at the start of it.
+    expect(player(GAME).currentTime).toBe(753);
+
+    // It can be adjusted before it is made: without Ben's camera, say.
+    await user.click(screen.getByRole("checkbox", { name: "Ben cam" }));
+    api.clips.create.mockResolvedValue(clip(NEW_CLIP, { start: 753, end: 764 }));
+    await user.click(screen.getByRole("button", { name: "Make clip" }));
+    expect(api.clips.create.mock.calls[0]![0].payload).toEqual({
+      title: "Clip that! at 12:41",
+      start: 753,
+      end: 764,
+      layout: { ...expected, cams: expected.cams.filter((cam) => cam.trackId !== CAM_B) },
+    });
+  });
+
+  it("previews a suggestion: seeks to its start, plays, and stops at its end", async () => {
+    const user = await open(twoMarkers());
+    await user.click(within(suggestionRows()[1]!).getByRole("button", { name: /^Preview/ }));
+    expect(player(GAME).currentTime).toBe(753);
+    expect(player(GAME).isPaused).toBe(false);
+    expect(player(CAM_A).currentTime).toBe(752.5);
+    await act(() => player(GAME).advance(10));
+    expect(player(GAME).isPaused).toBe(false);
+    await act(() => player(GAME).advance(1));
+    expect(player(GAME).isPaused).toBe(true);
+    // Nothing was put in the clipper.
+    expect(screen.getByTestId("clip-length").textContent).toBe("--");
+  });
+
+  it("says where suggestions come from when there are no markers, and suggests a new marker at once", async () => {
+    const user = await open();
+    expect(screen.getByRole("heading", { name: "Suggested clips" })).toBeTruthy();
+    expect(screen.getByText(/Suggestions come from “Clip that!” during the night and from markers added here/)).toBeTruthy();
+    expect(screen.queryByRole("list", { name: "Suggested clips" })).toBeNull();
+
+    api.sessions.addMarker.mockImplementation(async ({ payload }) => marker(42, payload.at, payload.label));
+    await seekTo(100);
+    await user.type(screen.getByRole("textbox", { name: "Marker label" }), "Clutch");
+    await user.click(screen.getByRole("button", { name: "Add marker here" }));
+    const list = await screen.findByRole("list", { name: "Suggested clips" });
+    expect(within(list).getByText("Clutch · 1:40 · 1:32 to 1:43")).toBeTruthy();
+    expect(screen.queryByText(/Suggestions come from/)).toBeNull();
+  });
+});
+
+describe("layouts", () => {
+  const NEW_CLIP = id(50);
+  const twoFeeds = (more: Partial<SessionDetail> = {}) =>
+    session({
+      tracks: [
+        track(GAME, "game", "Switch", { hasAudio: true, fps: 60 }),
+        track(GAME_2, "game", "Ben's POV", { hasAudio: true }),
+        track(CAM_A, "camera", "Ana"),
+        track(MIC, "mic", "Ana mic", { hasAudio: true }),
+      ],
+      ...more,
+    });
+  const layoutButtons = () => within(screen.getByRole("group", { name: "Layout" })).getAllByRole("button");
+  const gameBoxes = () => [...screen.getByTestId("frame").querySelectorAll<HTMLElement>('[data-cam][data-kind="game"]')];
+  /** In from where the page is to five seconds on, by the buttons (a layout may have no game video to seek). */
+  const fiveSeconds = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.click(screen.getByRole("button", { name: "Set In" }));
+    await user.click(screen.getByRole("button", { name: "Forward 5 seconds" }));
+    await user.click(screen.getByRole("button", { name: "Set Out" }));
+  };
+  const sentLayout = async (user: ReturnType<typeof userEvent.setup>) => {
+    api.clips.create.mockResolvedValue(clip(NEW_CLIP));
+    await user.click(screen.getByRole("button", { name: "Make clip" }));
+    expect(api.clips.create).toHaveBeenCalledTimes(1);
+    return api.clips.create.mock.calls[0]![0].payload.layout;
+  };
+
+  it("has no layout picker for a session with one game feed", async () => {
+    await open();
+    expect(screen.queryByRole("group", { name: "Layout" })).toBeNull();
+    expect(screen.queryByRole("checkbox", { name: /as a box/ })).toBeNull();
+  });
+
+  it("offers all three layouts for a session with two game feeds, and opens as it always did", async () => {
+    await open(twoFeeds());
+    expect(layoutButtons().map((button) => button.textContent)).toEqual([
+      "Game and cameras",
+      "Side by side",
+      "Picture in picture",
+    ]);
+    expect(layoutButtons().map((button) => button.getAttribute("aria-pressed"))).toEqual(["false", "false", "false"]);
+    expect(screen.getByLabelText("Game video: Switch")).toBeTruthy();
+    expect(gameBoxes()).toHaveLength(0);
+    expect(document.querySelectorAll("video")).toHaveLength(2);
+  });
+
+  it("draws side by side as two game boxes with no main picture, keeps playing, and sends both feeds as boxes", async () => {
+    const user = await open(twoFeeds());
+    await seekTo(100);
+    await user.click(screen.getByRole("button", { name: "▶ Play" }));
+    await user.click(screen.getByRole("button", { name: "Side by side" }));
+
+    expect(screen.queryByLabelText(/^Game video:/)).toBeNull();
+    expect(screen.getByTestId("frame").className).toContain("no-game");
+    expect(gameBoxes().map((box) => box.dataset.cam)).toEqual([GAME, GAME_2]);
+    expect(gameBoxes()[0]!.style.left).toBe("0%");
+    expect(gameBoxes()[1]!.style.left).toBe("50%");
+    expect(gameBoxes()[1]!.style.width).toBe("50%");
+    expect(screen.getByRole("button", { name: "Side by side" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByText(/no main picture, so the preview plays without sound/)).toBeTruthy();
+    // Both feeds are videos that follow the clock, which went on playing without a game video to lead it.
+    await waitFor(() => expect(player(GAME_2).isPaused).toBe(false));
+    expect(player(GAME).isPaused).toBe(false);
+    // At the same place, give or take the real milliseconds the clock's own timer has counted since.
+    expect(player(GAME).currentTime).toBeCloseTo(100, 1);
+    expect(player(GAME_2).currentTime).toBeCloseTo(100, 1);
+    await user.click(screen.getByRole("button", { name: "❚❚ Pause" }));
+    expect([GAME, GAME_2, CAM_A].map((t) => player(t).isPaused)).toEqual([true, true, true]);
+    // A seek moves both.
+    await user.click(screen.getByRole("button", { name: "Forward 5 seconds" }));
+    const now = player(GAME).currentTime;
+    expect(now).toBeGreaterThanOrEqual(105);
+    expect(player(GAME_2).currentTime).toBe(now);
+
+    // Ben's feed without its sound: a game feed in a box has a sound checkbox like any track with sound.
+    await user.click(screen.getByRole("checkbox", { name: "Ben's POV audio" }));
+    await fiveSeconds(user);
+    const layout = await sentLayout(user);
+    expect("gameTrackId" in layout).toBe(false);
+    expect(layout.cams.map((cam: { trackId: string }) => cam.trackId)).toEqual([GAME, GAME_2, CAM_A]);
+    expect(layout.cams[0]).toEqual({ trackId: GAME, x: 0, y: expect.closeTo(0.25, 10), w: 0.5 });
+    expect(layout.cams[1]).toEqual({ trackId: GAME_2, x: 0.5, y: expect.closeTo(0.25, 10), w: 0.5 });
+    expect(layout.audioTrackIds).toEqual([GAME, MIC]);
+  });
+
+  it("draws picture in picture as the main feed with the other in a box, and sends it so", async () => {
+    const user = await open(twoFeeds());
+    await user.click(screen.getByRole("button", { name: "Picture in picture" }));
+    expect(screen.getByLabelText("Game video: Switch")).toBeTruthy();
+    expect(screen.getByTestId("frame").className).not.toContain("no-game");
+    expect(gameBoxes().map((box) => box.dataset.cam)).toEqual([GAME_2]);
+    // The small feed follows the main one.
+    await seekTo(40);
+    expect(player(GAME_2).currentTime).toBe(40);
+
+    await fiveSeconds(user);
+    const layout = await sentLayout(user);
+    expect(layout.gameTrackId).toBe(GAME);
+    expect(layout.cams.map((cam: { trackId: string }) => cam.trackId)).toEqual([GAME_2, CAM_A]);
+    expect(layout.cams[0]).toEqual({
+      trackId: GAME_2,
+      x: expect.closeTo(0.705, 10),
+      y: expect.closeTo(0.02, 10),
+      w: expect.closeTo(0.28, 10),
+    });
+  });
+
+  it("swaps which feed is large when another game view is chosen in picture in picture", async () => {
+    const user = await open(twoFeeds());
+    await user.click(screen.getByRole("button", { name: "Picture in picture" }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Game view" }), GAME_2);
+    expect(screen.getByLabelText("Game video: Ben's POV")).toBeTruthy();
+    expect(gameBoxes().map((box) => box.dataset.cam)).toEqual([GAME]);
+    await fiveSeconds(user);
+    const layout = await sentLayout(user);
+    expect(layout.gameTrackId).toBe(GAME_2);
+    expect(layout.cams[0].trackId).toBe(GAME);
+  });
+
+  it("sends a dragged and resized game box where it was put", async () => {
+    const user = await open(twoFeeds());
+    await user.click(screen.getByRole("button", { name: "Picture in picture" }));
+    frameOf1000By500();
+    const box = gameBoxes()[0]!;
+    // 100 px left and 50 px down in a 1000 x 500 frame, then 50 px narrower by the corner.
+    fireEvent.pointerDown(box, { clientX: 800, clientY: 40, pointerId: 1, buttons: 1 });
+    fireEvent.pointerMove(box, { clientX: 700, clientY: 90, pointerId: 1, buttons: 1 });
+    fireEvent.pointerUp(box, { clientX: 700, clientY: 90, pointerId: 1 });
+    const corner = box.querySelector<HTMLElement>("[data-resize]")!;
+    fireEvent.pointerDown(corner, { clientX: 900, clientY: 300, pointerId: 1, buttons: 1 });
+    fireEvent.pointerMove(box, { clientX: 850, clientY: 300, pointerId: 1, buttons: 1 });
+    fireEvent.pointerUp(box, { clientX: 850, clientY: 300, pointerId: 1 });
+    // Changed by hand: no longer the ready-made layout.
+    expect(screen.getByRole("button", { name: "Picture in picture" }).getAttribute("aria-pressed")).toBe("false");
+
+    await fiveSeconds(user);
+    const layout = await sentLayout(user);
+    expect(layout.gameTrackId).toBe(GAME);
+    const sent = layout.cams.find((cam: { trackId: string }) => cam.trackId === GAME_2);
+    expect(sent).toEqual({
+      trackId: GAME_2,
+      x: expect.closeTo(0.605, 10),
+      y: expect.closeTo(0.12, 10),
+      w: expect.closeTo(0.23, 10),
+    });
+    // What was sent is what the box on screen shows; grabbed last, it is drawn on top.
+    expect(Number.parseFloat(box.style.left)).toBeCloseTo(sent.x * 100, 8);
+    expect(Number.parseFloat(box.style.top)).toBeCloseTo(sent.y * 100, 8);
+    expect(Number.parseFloat(box.style.width)).toBeCloseTo(sent.w * 100, 8);
+    expect(layout.cams.at(-1).trackId).toBe(GAME_2);
+  });
+
+  it("goes back to one game picture with Game and cameras", async () => {
+    const user = await open(twoFeeds());
+    await user.click(screen.getByRole("button", { name: "Side by side" }));
+    await user.click(screen.getByRole("button", { name: "Game and cameras" }));
+    expect(screen.getByLabelText("Game video: Switch")).toBeTruthy();
+    expect(gameBoxes()).toHaveLength(0);
+    await fiveSeconds(user);
+    const layout = await sentLayout(user);
+    expect(layout.gameTrackId).toBe(GAME);
+    expect(layout.cams.map((cam: { trackId: string }) => cam.trackId)).toEqual([CAM_A]);
+  });
+
+  it("remembers side by side for the next visit, and Reset layout undoes it", async () => {
+    const user = await open(twoFeeds());
+    await user.click(screen.getByRole("button", { name: "Side by side" }));
+    cleanup();
+    players = new Map();
+
+    const again = await open(twoFeeds());
+    expect(screen.queryByLabelText(/^Game video:/)).toBeNull();
+    expect(gameBoxes().map((box) => box.style.left)).toEqual(["0%", "50%"]);
+    await again.click(screen.getByRole("button", { name: "Reset layout" }));
+    expect(screen.getByLabelText("Game video: Switch")).toBeTruthy();
+    expect(gameBoxes()).toHaveLength(0);
+    void user;
+  });
+
+  it("loads a layout saved before game feeds could be boxes", async () => {
+    // What the page wrote before this change: cameras only.
+    localStorage.setItem(
+      `smashclips.layout.${SESSION}`,
+      JSON.stringify({ pos: { [CAM_A]: { x: 0.4, y: 0.3, w: 0.25 } }, on: { [CAM_A]: true }, order: [CAM_A] }),
+    );
+    await open(twoFeeds());
+    const camA = document.querySelector<HTMLElement>(`[data-cam="${CAM_A}"]`)!;
+    expect([camA.style.left, camA.style.top, camA.style.width]).toEqual(["40%", "30%", "25%"]);
+    expect(screen.getByLabelText("Game video: Switch")).toBeTruthy();
+    expect(gameBoxes()).toHaveLength(0);
+  });
+
+  it("makes suggested clips in the layout chosen for the list", async () => {
+    const detail = twoFeeds({ markers: [marker(40, 65, "Game 1")] });
+    const user = await open(detail);
+    const picker = screen.getByRole("combobox", { name: "Layout for suggested clips" });
+    expect(within(picker).getAllByRole("option").map((option) => option.textContent)).toEqual([
+      "Game and cameras",
+      "Side by side",
+      "Picture in picture",
+    ]);
+    await user.selectOptions(picker, "side-by-side");
+    api.clips.create.mockResolvedValue(clip(NEW_CLIP, { start: 57, end: 68 }));
+    await user.click(within(suggestionRows()[0]!).getByRole("button", { name: /^Make clip/ }));
+    const { layout } = api.clips.create.mock.calls[0]![0].payload;
+    expect(layout).toEqual(suggestedFor(detail, "side-by-side")[0]!.layout);
+    expect("gameTrackId" in layout).toBe(false);
+    expect(layout.cams.slice(0, 2).map((cam: { trackId: string }) => cam.trackId)).toEqual([GAME, GAME_2]);
+    // The stage was not touched.
+    expect(screen.getByLabelText("Game video: Switch")).toBeTruthy();
+  });
+
+  it("edits a side-by-side suggestion on the stage", async () => {
+    const user = await open(twoFeeds({ markers: [marker(40, 65, "Game 1")] }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Layout for suggested clips" }), "side-by-side");
+    await user.click(within(suggestionRows()[0]!).getByRole("button", { name: /^Edit/ }));
+    expect(screen.queryByLabelText(/^Game video:/)).toBeNull();
+    expect(gameBoxes().map((box) => box.dataset.cam)).toEqual([GAME, GAME_2]);
+    expect(screen.getByTestId("now").textContent).toBe("0:57.00 / 1:00:00");
+    expect(player(GAME_2).currentTime).toBe(57);
+  });
+
+  it("refuses more than eight boxes, and says so", async () => {
+    const cams = Array.from({ length: 9 }, (_, i) => track(id(100 + i), "camera", `Seat ${i + 1}`));
+    const user = await open(session({ tracks: [track(GAME, "game", "Switch", { hasAudio: true }), ...cams] }));
+    // The page opens with as many as a clip can hold.
+    expect(document.querySelectorAll("[data-cam]")).toHaveLength(8);
+    await user.click(screen.getByRole("checkbox", { name: "Seat 9 cam" }));
+    expect(document.querySelectorAll("[data-cam]")).toHaveLength(9);
+    await fiveSeconds(user);
+    await user.click(screen.getByRole("button", { name: "Make clip" }));
+    expect(screen.getByRole("alert").textContent).toBe(
+      "A clip can have at most 8 boxes (cameras and small game pictures); this one has 9. Untick some first.",
+    );
+    expect(api.clips.create).not.toHaveBeenCalled();
+
+    // With one unticked it goes through, with eight.
+    await user.click(screen.getByRole("checkbox", { name: "Seat 1 cam" }));
+    const layout = await (async () => {
+      api.clips.create.mockResolvedValue(clip(NEW_CLIP));
+      await user.click(screen.getByRole("button", { name: "Make clip" }));
+      return api.clips.create.mock.calls[0]![0].payload.layout;
+    })();
+    expect(layout.cams).toHaveLength(8);
   });
 });

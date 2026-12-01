@@ -1,7 +1,7 @@
 /** Building, checking and following a clip request. */
 import type { ClipLayout, ClipRequest, ClipSummary, Id } from "@smash-clips/core";
 import { isNotFound } from "./errors.ts";
-import { MAX_CAMS, type Placement } from "./placement.ts";
+import { MAX_BOXES, type Placement } from "./placement.ts";
 import { formatTime } from "./time.ts";
 
 /** Longer clips are refused before they are sent. */
@@ -22,7 +22,9 @@ export const validateClip = (draft: ClipDraft): string | undefined => {
   if (inPoint === null || outPoint === null) return "Set an In and an Out point first.";
   if (!(outPoint > inPoint)) return "Out must be after In.";
   if (outPoint - inPoint > MAX_CLIP_SECONDS) return `Clips can be at most ${MAX_CLIP_SECONDS / 60} minutes.`;
-  if (layout.cams.length > MAX_CAMS) return `A clip can have at most ${MAX_CAMS} cameras.`;
+  if (layout.cams.length > MAX_BOXES) {
+    return `A clip can have at most ${MAX_BOXES} boxes (cameras and small game pictures); this one has ${layout.cams.length}. Untick some first.`;
+  }
   if (layout.gameTrackId === undefined && layout.cams.length === 0 && layout.audioTrackIds.length === 0) {
     return "Pick at least one thing to include.";
   }
@@ -30,8 +32,9 @@ export const validateClip = (draft: ClipDraft): string | undefined => {
 };
 
 /**
- * The layout as it is on screen. `cams` are in drawing order (the last is on
- * top), and only the ones switched on go into the clip.
+ * The layout as it is on screen. `cams` are the boxes (cameras, and game
+ * feeds drawn as boxes) in drawing order (the last is on top), and only the
+ * ones switched on go into the clip.
  */
 export const buildLayout = (input: {
   readonly gameTrackId: Id | undefined;

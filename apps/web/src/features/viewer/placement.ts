@@ -1,5 +1,7 @@
 /**
- * Where cameras sit over the game picture.
+ * Where boxes sit over the frame. A box is a camera, or a game feed drawn
+ * small (side by side, picture in picture); the code says "cam" for both,
+ * from when cameras were the only boxes.
  *
  * A placement is in fractions of the frame, exactly as the clip request
  * carries it (`CamPlacement` in `@smash-clips/core`): `x`, `y` are the
@@ -7,6 +9,7 @@
  * shape. Because the frame on screen has the game video's shape, what you
  * see is what the clip gets.
  */
+import { MAX_BOXES } from "@smash-clips/core";
 
 export interface Placement {
   readonly x: number;
@@ -23,8 +26,8 @@ export interface Box {
 /** The ranges the contract accepts. A request outside them is refused by the server. */
 export const LIMITS = { x: [-1, 1], y: [-1, 1], w: [0.02, 1] } as const;
 
-/** The clip takes at most this many cameras. */
-export const MAX_CAMS = 5;
+/** The clip takes at most this many boxes (cameras and game feeds drawn as boxes). The core's number, so the two agree. */
+export { MAX_BOXES };
 
 /** Dragging never makes a camera narrower than this: smaller is too hard to grab again. */
 const MIN_DRAG_WIDTH = 0.06;
@@ -89,7 +92,16 @@ export const defaultPlacement = (index: number): Placement => {
   return { x: column === 0 ? 0.02 : 1 - w - 0.02, y: 0.02 + (index % perColumn) * 0.24, w };
 };
 
-/** What the viewer remembers about a session's cameras between visits. */
+/**
+ * Where a game feed starts when it is first drawn as a box: down the right
+ * edge, larger than a camera, clear of the cameras' first column.
+ */
+export const defaultGamePlacement = (index: number): Placement => {
+  const w = 0.3;
+  return { x: 1 - w - 0.02, y: 0.02 + (index % 3) * 0.32, w };
+};
+
+/** What the viewer remembers about a session's boxes between visits. */
 export interface SavedLayout {
   /** Placement by track id. */
   readonly pos: Readonly<Record<string, Placement>>;
@@ -97,6 +109,12 @@ export interface SavedLayout {
   readonly on: Readonly<Record<string, boolean>>;
   /** Track ids in drawing order; the last is on top. */
   readonly order: ReadonlyArray<string>;
+  /**
+   * The main picture: which game feed, and whether it is shown at all (side
+   * by side has none). Only kept for sessions with several game feeds, and
+   * absent from layouts saved before boxes could be game feeds.
+   */
+  readonly main?: { readonly trackId?: string; readonly shown: boolean };
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null;
@@ -125,40 +143,57 @@ export const parseSavedLayout = (text: string | null): SavedLayout => {
     for (const [id, value] of Object.entries(raw.on)) if (typeof value === "boolean") on[id] = value;
   }
   const order = Array.isArray(raw.order) ? raw.order.filter((id): id is string => typeof id === "string") : [];
+  if (isRecord(raw.main) && typeof raw.main.shown === "boolean") {
+    const { trackId, shown } = raw.main;
+    return { pos, on, order, main: typeof trackId === "string" ? { trackId, shown } : { shown } };
+  }
   return { pos, on, order };
 };
 
-/** One camera on the page. The list of these is in drawing order: the last is on top. */
+/** One box on the page: a camera, or a game feed drawn as a box. The list of these is in drawing order: the last is on top. */
 export interface CamState {
   readonly trackId: string;
-  /** Shown over the game, and so part of the clip. */
+  /** Shown on the stage, and so part of the clip. */
   readonly on: boolean;
   readonly placement: Placement;
 }
 
 /**
- * The cameras as the page opens: remembered order, placement and on/off
- * where there is a memory, defaults otherwise. Only the first `MAX_CAMS`
- * start switched on, so the default never asks for more than a clip can hold.
+ * The boxes as the page opens: remembered order, placement and on/off where
+ * there is a memory, defaults otherwise. Only the first `MAX_BOXES` cameras
+ * start switched on, so the default never asks for more than a clip can
+ * hold. Game feeds (`gameIds`, given only when the session has several)
+ * start off: they become boxes when a layout that uses them is picked.
  */
-export const initialCams = (trackIds: ReadonlyArray<string>, saved: SavedLayout): CamState[] => {
+export const initialCams = (
+  trackIds: ReadonlyArray<string>,
+  saved: SavedLayout,
+  gameIds: ReadonlyArray<string> = [],
+): CamState[] => {
+  const all = [...trackIds, ...gameIds];
   const rank = (id: string) => {
     const at = saved.order.indexOf(id);
-    return at === -1 ? saved.order.length + trackIds.indexOf(id) : at;
+    return at === -1 ? saved.order.length + all.indexOf(id) : at;
   };
-  return trackIds
-    .map((trackId, index) => ({
+  return [
+    ...trackIds.map((trackId, index) => ({
       trackId,
-      on: saved.on[trackId] ?? index < MAX_CAMS,
+      on: saved.on[trackId] ?? index < MAX_BOXES,
       placement: saved.pos[trackId] ?? defaultPlacement(index),
-    }))
-    .sort((a, b) => rank(a.trackId) - rank(b.trackId));
+    })),
+    ...gameIds.map((trackId, index) => ({
+      trackId,
+      on: saved.on[trackId] ?? false,
+      placement: saved.pos[trackId] ?? defaultGamePlacement(index),
+    })),
+  ].sort((a, b) => rank(a.trackId) - rank(b.trackId));
 };
 
-export const toSavedLayout = (cams: ReadonlyArray<CamState>): SavedLayout => ({
+export const toSavedLayout = (cams: ReadonlyArray<CamState>, main?: SavedLayout["main"]): SavedLayout => ({
   pos: Object.fromEntries(cams.map((cam) => [cam.trackId, cam.placement])),
   on: Object.fromEntries(cams.map((cam) => [cam.trackId, cam.on])),
   order: cams.map((cam) => cam.trackId),
+  ...(main === undefined ? {} : { main }),
 });
 
 const layoutKey = (sessionId: string) => `smashclips.layout.${sessionId}`;

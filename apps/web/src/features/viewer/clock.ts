@@ -150,7 +150,19 @@ export class SessionClock {
     return entry.stop;
   }
 
-  /** Attach a camera video. Returns the function that detaches it. */
+  /**
+   * The game video was taken away and none replaces it (a layout with no
+   * main picture was picked). If it was playing, playing goes on, on the
+   * clock's own timer. Without this the clock would wait for a game video
+   * to resume on, and the boxes would run on with nothing to follow.
+   */
+  carryOn(): void {
+    if (this.main || !this.resumeOnLead) return;
+    this.keepTime(this.ownTime, true);
+    this.notify();
+  }
+
+  /** Attach a follower: a camera, or a game feed drawn as a box. Returns the function that detaches it. */
   attachCamera(trackId: string, player: Player, offset: number): () => void {
     const entry = { player, offset };
     this.cameras.set(trackId, entry);

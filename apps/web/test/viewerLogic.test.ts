@@ -1,4 +1,4 @@
-import type { ClipLayout, ClipSummary, Id } from "@smash-clips/core";
+import { type ClipLayout, type ClipSummary, type Id, layoutPresets } from "@smash-clips/core";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildLayout,
@@ -16,6 +16,13 @@ import { SessionClock } from "../src/features/viewer/clock.ts";
 import { errorMessage, isNotFound } from "../src/features/viewer/errors.ts";
 import { FakePlayer } from "../src/features/viewer/fakePlayer.ts";
 import { keyAction } from "../src/features/viewer/keyboard.ts";
+import {
+  applyLayout,
+  audioOffFor,
+  layoutTracks,
+  type StageState,
+  stagePicture,
+} from "../src/features/viewer/layouts.ts";
 import { matchLines, matchSpan } from "../src/features/viewer/matches.ts";
 import {
   clampPlacement,
@@ -23,6 +30,7 @@ import {
   heightFraction,
   initialCams,
   LIMITS,
+  MAX_BOXES,
   moveCam,
   parseSavedLayout,
   pixelsToPlacement,
@@ -31,6 +39,7 @@ import {
   toSavedLayout,
 } from "../src/features/viewer/placement.ts";
 import { FRESH_LINK_MS, onMediaError } from "../src/features/viewer/recovery.ts";
+import { clipForSuggestion, suggestionLine, suggestionTitle } from "../src/features/viewer/suggestions.ts";
 import { decideSync, DRIFT_TOLERANCE, mediaTime, sessionTime } from "../src/features/viewer/sync.ts";
 import { formatTime, percentOf } from "../src/features/viewer/time.ts";
 
@@ -503,10 +512,11 @@ describe("placement", () => {
     for (const p of spots) expect(clampPlacement(p)).toEqual(p);
   });
 
-  it("starts with defaults: the first five cameras on, the rest off", () => {
-    const cams = initialCams(["a", "b", "c", "d", "e", "f"], parseSavedLayout(null));
-    expect(cams.map((c) => c.trackId)).toEqual(["a", "b", "c", "d", "e", "f"]);
-    expect(cams.map((c) => c.on)).toEqual([true, true, true, true, true, false]);
+  it("starts with defaults: the first eight cameras on, the rest off", () => {
+    const ids = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    const cams = initialCams(ids, parseSavedLayout(null));
+    expect(cams.map((c) => c.trackId)).toEqual(ids);
+    expect(cams.map((c) => c.on)).toEqual([true, true, true, true, true, true, true, true, false]);
   });
 
   it("restores a remembered layout and puts cameras it has not seen at the back", () => {
@@ -548,10 +558,10 @@ describe("clip requests", () => {
   it("refuses more than ten minutes", () => {
     expect(validateClip({ inPoint: 0, outPoint: 600.01, layout })).toBe("Clips can be at most 10 minutes.");
   });
-  it("refuses a clip of nothing and one with too many cameras", () => {
+  it("refuses a clip of nothing and one with too many boxes", () => {
     expect(validateClip({ inPoint: 0, outPoint: 5, layout: { cams: [], audioTrackIds: [] } })).toMatch(/at least one/);
-    const cams = Array.from({ length: 6 }, (_, i) => ({ trackId: id(10 + i), x: 0, y: 0, w: 0.2 }));
-    expect(validateClip({ inPoint: 0, outPoint: 5, layout: { ...layout, cams } })).toMatch(/at most 5 cameras/);
+    const cams = Array.from({ length: 9 }, (_, i) => ({ trackId: id(10 + i), x: 0, y: 0, w: 0.2 }));
+    expect(validateClip({ inPoint: 0, outPoint: 5, layout: { ...layout, cams } })).toMatch(/at most 8 boxes/);
   });
 
   it("builds the layout from what is switched on, in drawing order", () => {
@@ -760,5 +770,267 @@ describe("errors", () => {
     expect(errorMessage({ _tag: "BadRequest" })).toMatch(/refused/);
     expect(errorMessage(new Error("Failed to fetch"))).toBe("Failed to fetch");
     expect(errorMessage(null)).toMatch(/went wrong/);
+  });
+});
+
+describe("boxes that are game feeds", () => {
+  it("starts game feeds switched off, behind nothing, each in its own spot", () => {
+    const boxes = initialCams(["cam"], parseSavedLayout(null), ["g1", "g2"]);
+    expect(boxes.map((box) => [box.trackId, box.on])).toEqual([
+      ["cam", true],
+      ["g1", false],
+      ["g2", false],
+    ]);
+    expect(boxes[1]?.placement).not.toEqual(boxes[2]?.placement);
+    for (const box of boxes) expect(clampPlacement(box.placement)).toEqual(box.placement);
+  });
+
+  it("starts the first eight cameras on, the rest off", () => {
+    const ids = Array.from({ length: 10 }, (_, i) => `cam${i}`);
+    expect(initialCams(ids, parseSavedLayout(null)).filter((box) => box.on)).toHaveLength(MAX_BOXES);
+    expect(MAX_BOXES).toBe(8);
+  });
+
+  it("still loads a layout saved before boxes could be game feeds", () => {
+    // Exactly what the page wrote before: cameras only, and no word on the main picture.
+    const old = '{"pos":{"a":{"x":0.4,"y":0.3,"w":0.25}},"on":{"a":true,"b":false},"order":["b","a"]}';
+    const saved = parseSavedLayout(old);
+    expect(saved).toEqual({ pos: { a: { x: 0.4, y: 0.3, w: 0.25 } }, on: { a: true, b: false }, order: ["b", "a"] });
+    expect("main" in saved).toBe(false);
+    const boxes = initialCams(["a", "b"], saved, ["g1", "g2"]);
+    // The cameras are where they were left; the game feeds it never knew go on top, switched off.
+    expect(boxes.map((box) => [box.trackId, box.on])).toEqual([
+      ["b", false],
+      ["a", true],
+      ["g1", false],
+      ["g2", false],
+    ]);
+    expect(boxes[1]?.placement).toEqual({ x: 0.4, y: 0.3, w: 0.25 });
+  });
+
+  it("remembers the main picture, and drops one that is not the right shape", () => {
+    const boxes = [{ trackId: "g2", on: true, placement: { x: 0.5, y: 0.25, w: 0.5 } }];
+    const text = JSON.stringify(toSavedLayout(boxes, { trackId: "g1", shown: false }));
+    expect(parseSavedLayout(text).main).toEqual({ trackId: "g1", shown: false });
+    expect(parseSavedLayout(text).on).toEqual({ g2: true });
+    expect("main" in parseSavedLayout('{"main":{"trackId":"g1","shown":"no"}}')).toBe(false);
+    expect(parseSavedLayout('{"main":{"trackId":7,"shown":true}}').main).toEqual({ shown: true });
+    expect("main" in toSavedLayout(boxes)).toBe(false);
+  });
+
+  it("refuses more than eight boxes and says how many there are", () => {
+    const layout: ClipLayout = { gameTrackId: id(1), cams: [], audioTrackIds: [] };
+    const boxes = (n: number) => Array.from({ length: n }, (_, i) => ({ trackId: id(10 + i), x: 0, y: 0, w: 0.2 }));
+    expect(validateClip({ inPoint: 0, outPoint: 5, layout: { ...layout, cams: boxes(8) } })).toBeUndefined();
+    const problem = validateClip({ inPoint: 0, outPoint: 5, layout: { ...layout, cams: boxes(9) } });
+    expect(problem).toMatch(/at most 8 boxes/);
+    expect(problem).toMatch(/this one has 9/);
+  });
+});
+
+describe("ready-made layouts on the stage", () => {
+  const G1 = id(1);
+  const G2 = id(2);
+  const CAM = id(3);
+  const MIC = id(4);
+  const tracks = [
+    { trackId: G1, kind: "game" as const, width: 1280, height: 720, hasAudio: true },
+    { trackId: G2, kind: "game" as const, width: 1280, height: 720, hasAudio: false },
+    { trackId: CAM, kind: "camera" as const, width: 640, height: 480, hasAudio: false },
+    { trackId: MIC, kind: "mic" as const, hasAudio: true },
+  ];
+  const preset = (presetId: string, main?: Id) => {
+    const found = layoutPresets(tracks, main).find((candidate) => candidate.id === presetId);
+    if (!found) throw new Error(`no preset ${presetId}`);
+    return found.layout;
+  };
+  const start: StageState = {
+    gameId: G1,
+    includeGame: true,
+    boxes: [
+      { trackId: CAM, on: true, placement: { x: 0.02, y: 0.02, w: 0.2 } },
+      { trackId: G1, on: false, placement: { x: 0.68, y: 0.02, w: 0.3 } },
+      { trackId: G2, on: false, placement: { x: 0.68, y: 0.34, w: 0.3 } },
+    ],
+  };
+
+  it("sets the stage to side by side: no main picture, both feeds as boxes where the layout puts them", () => {
+    const layout = preset("side-by-side");
+    const stage = applyLayout(layout, start);
+    expect(stage.includeGame).toBe(false);
+    // The chosen feed stays chosen; it is only not the main picture.
+    expect(stage.gameId).toBe(G1);
+    expect(stage.boxes.map((box) => box.trackId)).toEqual(layout.cams.map((cam) => cam.trackId));
+    expect(stage.boxes.every((box) => box.on)).toBe(true);
+    expect(stage.boxes[0]).toEqual({ trackId: G1, on: true, placement: { x: 0, y: 0.25, w: 0.5 } });
+    expect(stage.boxes[1]).toEqual({ trackId: G2, on: true, placement: { x: 0.5, y: 0.25, w: 0.5 } });
+
+    // What goes out is the layout that came in.
+    const picture = stagePicture(stage);
+    expect(picture.gameTrackId).toBeUndefined();
+    expect(picture.leaderId).toBeUndefined();
+    expect(
+      buildLayout({
+        gameTrackId: picture.gameTrackId as Id | undefined,
+        cams: picture.boxes.map((box) => ({ ...box, trackId: box.trackId as Id })),
+        audioTrackIds: [G1, MIC],
+      }),
+    ).toEqual(layout);
+  });
+
+  it("sets the stage to picture in picture around the chosen feed", () => {
+    const stage = applyLayout(preset("picture-in-picture", G2), start);
+    expect(stage.gameId).toBe(G2);
+    expect(stage.includeGame).toBe(true);
+    // The other feed is the small one; the main feed's own box is off.
+    expect(stage.boxes.filter((box) => box.on).map((box) => box.trackId)).toEqual([G1, CAM]);
+    const picture = stagePicture(stage);
+    expect(picture.gameTrackId).toBe(G2);
+    expect(picture.leaderId).toBe(G2);
+  });
+
+  it("switches off what a layout leaves out but keeps its place, and ignores tracks the page cannot draw", () => {
+    const layout: ClipLayout = {
+      gameTrackId: G1,
+      cams: [
+        { trackId: id(99), x: 0, y: 0, w: 0.2 },
+        { trackId: G2, x: 0.7, y: 0.02, w: 0.28 },
+      ],
+      audioTrackIds: [],
+    };
+    const stage = applyLayout(layout, start);
+    expect(stage.boxes).toEqual([
+      { trackId: CAM, on: false, placement: { x: 0.02, y: 0.02, w: 0.2 } },
+      { trackId: G1, on: false, placement: { x: 0.68, y: 0.02, w: 0.3 } },
+      { trackId: G2, on: true, placement: { x: 0.7, y: 0.02, w: 0.28 } },
+    ]);
+  });
+
+  it("never draws one feed twice", () => {
+    const both = start.boxes.map((box) => ({ ...box, on: true }));
+    // Main picture on: its own box is not drawn or sent.
+    const withMain = stagePicture({ gameId: G1, includeGame: true, boxes: both });
+    expect(withMain.leaderId).toBe(G1);
+    expect(withMain.boxes.filter((box) => box.on).map((box) => box.trackId)).toEqual([CAM, G2]);
+    // Main picture off and the feed drawn as a box: no leader video beside it.
+    const asBox = stagePicture({ gameId: G1, includeGame: false, boxes: both });
+    expect(asBox.leaderId).toBeUndefined();
+    expect(asBox.boxes.filter((box) => box.on)).toHaveLength(3);
+    // Main picture off and no box of it: the video stays, hidden, for the sound.
+    const hidden = stagePicture({ gameId: G1, includeGame: false, boxes: start.boxes });
+    expect(hidden.leaderId).toBe(G1);
+    expect(hidden.gameTrackId).toBeUndefined();
+    // No game picture at all.
+    expect(stagePicture({ gameId: undefined, includeGame: true, boxes: [] }).leaderId).toBeUndefined();
+  });
+
+  it("works out which sound a layout leaves out", () => {
+    const layout: ClipLayout = { cams: [], audioTrackIds: [MIC] };
+    expect([...audioOffFor(layout, [G1, MIC])]).toEqual([G1]);
+    expect(audioOffFor({ cams: [], audioTrackIds: [G1, MIC] }, [G1, MIC]).size).toBe(0);
+  });
+
+  it("tells the core a track has a picture only when the page can show it", () => {
+    const view = (more: object) => ({ trackId: G1, kind: "game" as const, label: "Switch", offset: 0, hasAudio: true, ...more });
+    // Sound only: a size without a preview is not a picture here.
+    expect(layoutTracks([view({ width: 1280, height: 720 })])).toEqual([{ trackId: G1, kind: "game", hasAudio: true }]);
+    // A preview of unknown size is drawn 16:9.
+    expect(layoutTracks([view({ previewUrl: "https://media.test/a.mp4" })])).toEqual([
+      { trackId: G1, kind: "game", hasAudio: true, width: 16, height: 9 },
+    ]);
+    expect(layoutTracks([view({ previewUrl: "https://media.test/a.mp4", width: 640, height: 480 })])[0]).toMatchObject({
+      width: 640,
+      height: 480,
+    });
+  });
+});
+
+describe("suggested clips", () => {
+  const made = (start: number, end: number, more: Partial<ClipSummary> = {}) =>
+    ({ id: id(60), start, end, status: "ready", ...more }) as ClipSummary;
+  const suggestion = { start: 753, end: 764 };
+
+  it("takes a clip with the same start and end, to a tenth of a second, as the suggestion's", () => {
+    expect(clipForSuggestion(suggestion, [made(753, 764)])?.id).toBe(id(60));
+    expect(clipForSuggestion(suggestion, [made(753.1, 763.9)])).toBeDefined();
+    expect(clipForSuggestion(suggestion, [made(753.11, 764)])).toBeUndefined();
+    expect(clipForSuggestion(suggestion, [made(753, 764.2)])).toBeUndefined();
+    expect(clipForSuggestion(suggestion, [])).toBeUndefined();
+    // Tenths that are not exact in floating point still count.
+    expect(clipForSuggestion({ start: 12.2, end: 23.2 }, [made(12.3, 23.3)])).toBeDefined();
+  });
+
+  it("does not count a failed clip, and takes the newest of several", () => {
+    expect(clipForSuggestion(suggestion, [made(753, 764, { status: "failed" })])).toBeUndefined();
+    expect(clipForSuggestion(suggestion, [made(753, 764, { status: "rendering" })])).toBeDefined();
+    const clips = [made(753, 764, { status: "failed", id: id(63) }), made(753, 764, { id: id(62) }), made(753, 764, { id: id(61) })];
+    expect(clipForSuggestion(suggestion, clips)?.id).toBe(id(62));
+  });
+
+  it("titles a suggested clip from its label and time, within what the API takes", () => {
+    expect(suggestionTitle({ label: "Clip that!", at: 761.4 })).toBe("Clip that! at 12:41");
+    expect(suggestionTitle({ label: "  ", at: 5 })).toBe("Highlight at 0:05");
+    const long = suggestionTitle({ label: "x".repeat(100), at: 3725 });
+    expect(long).toHaveLength(100);
+    expect(long.endsWith(" at 1:02:05")).toBe(true);
+  });
+
+  it("shows a suggestion as label, moment and range", () => {
+    expect(suggestionLine({ label: "Clip that!", at: 761, start: 753, end: 764 })).toBe("Clip that! · 12:41 · 12:33 to 12:44");
+  });
+});
+
+describe("the clock when the game video leaves for good", () => {
+  it("keeps playing on its own timer, with the boxes following", () => {
+    let time = 0;
+    let tick: (() => void) | undefined;
+    const clock = new SessionClock({
+      length: 600,
+      now: () => time,
+      every: (fn) => {
+        tick = fn;
+        return () => (tick = undefined);
+      },
+    });
+    const game = new FakePlayer(600);
+    const cam = new FakePlayer(600);
+    const detach = clock.attachMain(game, 0);
+    clock.attachCamera("cam", cam, 0);
+    clock.seek(100);
+    clock.play();
+    game.advance(2);
+    expect(clock.time()).toBe(102);
+
+    // Side by side was picked: the game video goes, and comes back as a box.
+    detach();
+    const box = new FakePlayer(600);
+    clock.attachCamera("game", box, 0);
+    clock.carryOn();
+    expect(clock.paused()).toBe(false);
+    expect(clock.time()).toBe(102);
+    expect(box.currentTime).toBe(102);
+    expect(box.isPaused).toBe(false);
+    expect(cam.isPaused).toBe(false);
+    time += 1000;
+    tick?.();
+    expect(clock.time()).toBe(103);
+  });
+
+  it("stays paused when it was paused", () => {
+    const clock = new SessionClock({ length: 600 });
+    const game = new FakePlayer(600);
+    const detach = clock.attachMain(game, 0);
+    clock.seek(50);
+    detach();
+    clock.carryOn();
+    expect(clock.paused()).toBe(true);
+    expect(clock.time()).toBe(50);
+    // And with a game video still there it does nothing at all.
+    const again = new FakePlayer(600);
+    clock.attachMain(again, 0);
+    clock.play();
+    clock.carryOn();
+    expect(again.isPaused).toBe(false);
+    expect(clock.time()).toBe(50);
   });
 });

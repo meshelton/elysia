@@ -123,6 +123,11 @@ button.viewer-link {
 .viewer-list-note:empty { margin: 0; }
 .viewer-notice { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 10px 0 0; }
 
+/* Suggested clips: rows like the clip list's */
+.viewer-suggestions { margin-top: 16px; }
+.viewer-suggestions h3 { margin: 0 0 8px; font-size: 1rem; }
+.viewer-suggest-layout { display: block; margin-bottom: 8px; }
+
 /* Clipper */
 .viewer-card {
   background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
@@ -139,6 +144,8 @@ button.viewer-point {
   min-width: 96px; font-weight: 700;
   background: var(--text); color: var(--bg); border-color: var(--text);
 }
+.viewer-layouts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+.viewer-layouts button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .viewer-sources {
   border: 1px solid var(--border); border-radius: var(--radius);
   display: flex; flex-wrap: wrap; gap: 6px 20px; padding: 10px 14px; margin: 0;

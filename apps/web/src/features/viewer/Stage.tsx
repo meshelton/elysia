@@ -152,9 +152,11 @@ function CamBox(props: {
       className="viewer-cam"
       role="group"
       tabIndex={0}
-      aria-label={`${track.label} camera. Drag to move, drag the corner to resize, or use the arrow, plus and minus keys.`}
+      aria-label={`${track.label} ${track.kind === "game" ? "game picture" : "camera"}. Drag to move, drag the corner to resize, or use the arrow, plus and minus keys.`}
       title={`${track.label}: drag to move`}
+      // `data-cam` is from when every box was a camera; `data-kind` tells a game feed's box from a camera's.
       data-cam={track.trackId}
+      data-kind={track.kind}
       style={{
         left: `${placement.x * 100}%`,
         top: `${placement.y * 100}%`,
@@ -182,16 +184,18 @@ function CamBox(props: {
 }
 
 /**
- * The picture: the game video with the cameras laid over it. The frame has
- * the game video's exact shape, so a camera's position in the frame is its
- * position in the clip. A session with no game video to show gets a plain
- * 16:9 frame with only the cameras on it.
+ * The picture: the game video with the boxes laid over it. A box is a camera
+ * or another game feed; both are silent videos that follow the clock. The
+ * frame has the game video's exact shape, so a box's position in the frame
+ * is its position in the clip. With no game video (a session without one, or
+ * a layout with no main picture, like side by side) it is a plain 16:9 frame
+ * with only the boxes on it.
  */
 export function Stage(props: {
   game: TrackView | undefined;
   /** False shows black where the game is, like a clip without the game video. */
   showGame: boolean;
-  /** Camera tracks by id, in a fixed order (the order their boxes have in the page). */
+  /** The tracks that can be boxes, by id, in a fixed order (the order their boxes have in the page). */
   tracks: ReadonlyMap<string, TrackView>;
   /** In drawing order; the last is on top. */
   cams: ReadonlyArray<CamState>;
