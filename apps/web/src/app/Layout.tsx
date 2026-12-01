@@ -33,6 +33,7 @@ export function Layout() {
           <NavLink to={paths.sessions} end>
             Sessions
           </NavLink>
+          <NavLink to={paths.live}>Live</NavLink>
           {user.role === "admin" && <NavLink to={paths.admin}>Admin</NavLink>}
         </nav>
         <div className="account">

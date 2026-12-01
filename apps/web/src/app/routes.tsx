@@ -11,6 +11,7 @@
  */
 import { Link, Outlet, useParams, type RouteObject } from "react-router";
 import { AdminPage } from "../features/admin/index.tsx";
+import { LivePage } from "../features/live/index.tsx";
 import { SharedClipPage } from "../features/share/index.tsx";
 import { SessionPage } from "../features/viewer/index.tsx";
 import { paths, patterns } from "../routes.ts";
@@ -66,6 +67,7 @@ export const routes: RouteObject[] = [
             children: [
               { path: patterns.sessions, element: <SessionsPage /> },
               { path: patterns.session, element: <SessionRoute /> },
+              { path: patterns.live, element: <LivePage /> },
               { element: <RequireAdmin />, children: [{ path: patterns.admin, element: <AdminPage /> }] },
             ],
           },

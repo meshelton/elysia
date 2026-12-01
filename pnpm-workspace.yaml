@@ -18,6 +18,8 @@ catalog:
   "@alchemy.run/test": 2.0.0-beta.87
   "@distilled.cloud/digitalocean": 1.0.0-rc.21
   "@distilled.cloud/s3": 1.0.0-rc.21
+  "@livekit/components-react": 2.9.26
+  "@livekit/components-styles": 1.2.0
   "livekit-client": 2.26.0
   "livekit-server-sdk": 2.20.1
   "playwright-core": 1.65.1

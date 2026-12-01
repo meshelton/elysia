@@ -15,7 +15,9 @@
     "effect": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",
-    "react-router": "catalog:"
+    "react-router": "catalog:",
+    "@livekit/components-react": "catalog:",
+    "@livekit/components-styles": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",

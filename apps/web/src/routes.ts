@@ -5,6 +5,7 @@
  *   sessions      -> src/app/        SessionsPage
  *   session       -> src/features/viewer/   SessionPage({ sessionId })
  *   sharedClip    -> src/features/share/    SharedClipPage({ clipId })   no sign-in
+ *   live          -> src/features/live/     LivePage()                   the live room
  *   admin         -> src/features/admin/    AdminPage()                  admins only
  *   login, signup -> src/app/
  */
@@ -13,6 +14,8 @@ export const paths = {
   session: (sessionId: string) => `/sessions/${sessionId}`,
   /** The share link for a clip. Works without signing in when the clip is public. */
   sharedClip: (clipId: string) => `/c/${clipId}`,
+  /** The live room: join with camera and mic, publish game feeds, "Clip that!". */
+  live: "/live",
   admin: "/admin",
   login: "/login",
   /** `token` is the one-time invite token from the invite link. */
@@ -23,6 +26,7 @@ export const patterns = {
   sessions: "/",
   session: "/sessions/:sessionId",
   sharedClip: "/c/:clipId",
+  live: "/live",
   admin: "/admin",
   login: "/login",
   signup: "/signup",
