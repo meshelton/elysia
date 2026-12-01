@@ -141,6 +141,44 @@ try {
       [...document.querySelectorAll("video")].map((v) => `${v.videoWidth}x${v.videoHeight}@${v.currentTime.toFixed(1)}s`).join(", "),
     );
   });
+
+  await step("11-clip-from-the-recordings", async () => {
+    // A clip around the marker, straight from the real recordings: the game
+    // feed with the camera over it and every sound track.
+    const result = await page.evaluate(async (id) => {
+      const get = async (path) => (await fetch(path, { credentials: "include" })).json();
+      const detail = await get(`/api/sessions/${id}`);
+      const game = detail.tracks.find((t) => t.kind === "game" && t.width);
+      const cam = detail.tracks.find((t) => t.kind === "camera");
+      const at = detail.markers[0]?.at ?? detail.duration / 2;
+      const response = await fetch(`/api/sessions/${id}/clips`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          title: "From the live night",
+          start: Math.max(0, at - 4),
+          end: Math.min(detail.duration, at + 3),
+          layout: {
+            gameTrackId: game.trackId,
+            cams: [{ trackId: cam.trackId, x: 0.02, y: 0.7, w: 0.2 }],
+            audioTrackIds: detail.tracks.filter((t) => t.hasAudio).map((t) => t.trackId),
+          },
+        }),
+      });
+      if (!response.ok) return { error: `create answered ${response.status}` };
+      const clip = await response.json();
+      const started = Date.now();
+      for (;;) {
+        const now = await get(`/api/clips/${clip.id}`);
+        if (now.status !== "rendering") return { status: now.status, failure: now.failure, seconds: (Date.now() - started) / 1000, url: now.url };
+        if (Date.now() - started > 120000) return { error: "still rendering after two minutes" };
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    }, sessionId);
+    if (result.status !== "ready") throw new Error(JSON.stringify(result));
+    return `ready in ${result.seconds.toFixed(1)}s`;
+  });
 } finally {
   await browser.close();
 }
