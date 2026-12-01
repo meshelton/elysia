@@ -4,7 +4,9 @@
  * Two things answer requests:
  *
  * - the API (`packages/core/src/api.ts`), through the handlers in this folder;
- * - BetterAuth, for everything under `/api/auth/` (sign-in, sign-up, sign-out).
+ * - BetterAuth, for everything under `/api/auth/` (sign-in, sign-up, sign-out);
+ * - the LiveKit webhook route (`live.ts`), which checks LiveKit's signature
+ *   instead of a session.
  *
  * Neither function here picks an implementation of a service. Both take
  * `Auth`, `SessionCommands`, `ClipCommands`, `ReadModels`, `MediaStore` and
@@ -24,6 +26,7 @@ import { createServer } from "node:http";
 import { Auth } from "../services/Auth.ts";
 import { answerInternalError } from "./errors.ts";
 import { HandlersLive } from "./handlers.ts";
+import { LiveKitWebhookLive } from "./live.ts";
 import { AdminOnlyLive, AuthenticatedLive } from "./middleware.ts";
 
 /** Where BetterAuth is mounted. It must match the base path BetterAuth itself is configured with. */
@@ -62,7 +65,7 @@ export const ApiLive = HttpApiBuilder.layer(Api).pipe(
  * The whole application as routes on a router. Use it with `HttpRouter.serve`
  * (as `serveHttpApp` does) or `HttpRouter.toWebHandler`.
  */
-export const HttpAppLive = Layer.mergeAll(ApiLive, AuthRoutesLive);
+export const HttpAppLive = Layer.mergeAll(ApiLive, AuthRoutesLive, LiveKitWebhookLive);
 
 export interface ServeOptions {
   /** 0 picks a free port; read it back from the `HttpServer` service's `address`. */

@@ -1,108 +1,104 @@
 /**
- * LiveKit webhooks: verify the signature, then record each event once.
+ * LiveKit webhooks: verify the signature, then read the event into the small
+ * shape the rest of the server works with (`LiveKitEvent`).
  *
  * LiveKit signs a webhook with a JWT in the Authorization header that carries
  * a SHA-256 of the body, so a changed body or a wrong key fails verification.
- * It may deliver an event more than once; the event id is the idempotency key.
+ * It may deliver an event more than once; the event's id is what makes
+ * handling it twice harmless (see `sessionWebhooks.ts`).
  */
-import { WebhookReceiver, type WebhookEvent } from "livekit-server-sdk";
+import { EgressStatus, TrackSource, WebhookReceiver, type WebhookEvent } from "livekit-server-sdk";
+import type { LiveKitEvent } from "../services/LiveKit.ts";
 import type { LiveKitKeys } from "./token.ts";
 
-export class WebhookRejected extends Error {
-  readonly _tag = "WebhookRejected";
-}
-
-/** The verified event, or a rejection. Nothing from an unverified body is returned. */
+/**
+ * The verified event. Rejects (with a plain `Error`) when the header is
+ * missing or the signature does not match this exact body; nothing from an
+ * unverified body is returned.
+ */
 export const verifyWebhook = async (
   keys: LiveKitKeys,
   body: string,
   authorization: string | undefined,
 ): Promise<WebhookEvent> => {
-  if (!authorization) throw new WebhookRejected("missing Authorization header");
-  try {
-    return await new WebhookReceiver(keys.apiKey, keys.apiSecret).receive(body, authorization);
-  } catch (cause) {
-    throw new WebhookRejected(cause instanceof Error ? cause.message : "invalid signature");
-  }
+  if (!authorization) throw new Error("missing Authorization header");
+  return new WebhookReceiver(keys.apiKey, keys.apiSecret).receive(body, authorization);
 };
 
-/** What the session pipeline needs from an event, as plain JSON. */
-export interface WebhookSummary {
-  id: string;
-  event: string;
-  /** Seconds since the epoch, on LiveKit's clock. */
-  createdAt: number;
-  room?: string;
-  participant?: string;
-  track?: { sid: string; source: string; type: string; mimeType: string };
-  egress?: {
-    egressId: string;
-    status: string;
-    /** The track this egress records, for a track egress. */
-    trackId?: string;
-    /** Nanoseconds since the epoch, on the server's clock. */
-    startedAt: string;
-    endedAt: string;
-    files: Array<{ filename: string; location: string; startedAt: string; endedAt: string; size: string }>;
-    error?: string;
-  };
-}
+const KINDS: ReadonlySet<string> = new Set<LiveKitEvent["kind"]>([
+  "room_started",
+  "room_finished",
+  "participant_joined",
+  "participant_left",
+  "track_published",
+  "track_unpublished",
+  "egress_started",
+  "egress_ended",
+]);
 
-const text = (value: unknown): string => (value === undefined || value === null ? "" : String(value));
-
-export const summarize = (event: WebhookEvent): WebhookSummary => {
-  const json = event.toJson() as Record<string, any>;
-  const egress = json.egressInfo as Record<string, any> | undefined;
-  return {
-    id: event.id,
-    event: event.event,
-    createdAt: Number(event.createdAt),
-    room: json.room?.name ?? egress?.roomName,
-    participant: json.participant?.identity,
-    track: json.track && {
-      sid: text(json.track.sid),
-      source: text(json.track.source),
-      type: text(json.track.type),
-      mimeType: text(json.track.mimeType),
-    },
-    egress: egress && {
-      egressId: text(egress.egressId),
-      status: text(egress.status),
-      trackId: egress.track?.trackId,
-      startedAt: text(egress.startedAt),
-      endedAt: text(egress.endedAt),
-      files: ((egress.fileResults ?? []) as Array<Record<string, any>>).map((file) => ({
-        filename: text(file.filename),
-        location: text(file.location),
-        startedAt: text(file.startedAt),
-        endedAt: text(file.endedAt),
-        size: text(file.size),
-      })),
-      error: egress.error || undefined,
-    },
-  };
-};
+/** LiveKit's egress times are nanoseconds since the epoch; 0 means "not set". */
+const nanosToMs = (nanos: bigint): number | undefined => (nanos > 0n ? Number(nanos / 1_000_000n) : undefined);
 
 /**
- * Events seen so far, keyed by event id.
- *
- * In memory only: enough for the phase 1 spike. From phase 2 the Session
- * entity holds the keys, so they survive a restart.
+ * The track sid inside a raw file's name, `<source>-<track sid>-<time>.<ext>`
+ * (see `RAW_FILEPATH`). Only a fallback for an egress whose request does not
+ * name its track.
  */
-export interface WebhookLog {
-  /** Records the event unless its id was seen before. */
-  record(summary: WebhookSummary): "recorded" | "duplicate";
-  list(): WebhookSummary[];
-}
+const trackSidInFile = (file: string): string | undefined => /-(TR_[A-Za-z0-9]+)-[^/]*$/.exec(file)?.[1];
 
-export const makeWebhookLog = (): WebhookLog => {
-  const seen = new Map<string, WebhookSummary>();
+const recordingOf = (event: WebhookEvent): LiveKitEvent["recording"] => {
+  const egress = event.egressInfo;
+  if (egress === undefined) return undefined;
+  // Auto egress writes one file per track. An empty name means no file.
+  const result = egress.fileResults.find((file) => file.filename !== "");
+  const trackSid =
+    (egress.request.case === "track" ? egress.request.value.trackId : "") ||
+    (result === undefined ? undefined : trackSidInFile(result.filename));
+  // Not the recording of one track (a composite, say): nothing we file.
+  if (!trackSid) return undefined;
+  // The file's own times when Egress reports them: the egress as a whole
+  // starts a moment before its first recorded frame.
+  const startedAtMs = nanosToMs(result?.startedAt ?? 0n) ?? nanosToMs(egress.startedAt);
+  const endedAtMs = nanosToMs(result?.endedAt ?? 0n) ?? nanosToMs(egress.endedAt);
   return {
-    record: (summary) => {
-      if (seen.has(summary.id)) return "duplicate";
-      seen.set(summary.id, summary);
-      return "recorded";
-    },
-    list: () => [...seen.values()],
+    trackSid,
+    // A track that never sent media ends as EGRESS_ABORTED with no file
+    // (docs/spikes/recording.md); a failure may leave a partial file we must
+    // not treat as a recording.
+    complete: egress.status === EgressStatus.EGRESS_COMPLETE && result !== undefined,
+    ...(result === undefined ? {} : { file: result.filename }),
+    ...(startedAtMs === undefined ? {} : { startedAtMs }),
+    ...(endedAtMs === undefined ? {} : { endedAtMs }),
+    ...(egress.error === "" ? {} : { error: egress.error }),
+  };
+};
+
+/** What the server needs from a verified webhook. All times become milliseconds. */
+export const toLiveKitEvent = (event: WebhookEvent): LiveKitEvent => {
+  const kind = KINDS.has(event.event) ? (event.event as LiveKitEvent["kind"]) : "other";
+  const recording = kind === "egress_ended" ? recordingOf(event) : undefined;
+  return {
+    id: event.id,
+    kind,
+    // Egress events carry no `room`; the egress names its room itself.
+    room: event.room?.name || event.egressInfo?.roomName || "",
+    // `createdAt` is in seconds.
+    createdAtMs: Number(event.createdAt) * 1000,
+    ...(event.participant === undefined
+      ? {}
+      : { participant: { identity: event.participant.identity, name: event.participant.name } }),
+    ...(event.track === undefined
+      ? {}
+      : {
+          track: {
+            sid: event.track.sid,
+            // The enum's name in lower case: `camera`, `microphone`,
+            // `screen_share`, `screen_share_audio`, as in the raw file paths.
+            source: (TrackSource[event.track.source] ?? "unknown").toLowerCase(),
+            name: event.track.name,
+            mimeType: event.track.mimeType,
+          },
+        }),
+    ...(recording === undefined ? {} : { recording }),
   };
 };
