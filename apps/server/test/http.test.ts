@@ -608,13 +608,13 @@ describe("clips", () => {
 
   it("refuses a malformed clip request before any handler runs", async () => {
     const create = (body: unknown) => raw("member", "POST", `/api/sessions/${ids.ready}/clips`, body);
-    const sixCams = Array.from({ length: 6 }, () => ({ trackId: ids.cam, x: 0, y: 0, w: 0.1 }));
+    const tooManyBoxes = Array.from({ length: 9 }, () => ({ trackId: ids.cam, x: 0, y: 0, w: 0.1 }));
 
     // Five cameras is the limit, and is accepted.
-    expect((await create({ ...clipRequest, layout: { ...layout, cams: sixCams.slice(0, 5) } })).status).toBe(200);
+    expect((await create({ ...clipRequest, layout: { ...layout, cams: tooManyBoxes.slice(0, 8) } })).status).toBe(200);
     world.log.length = 0;
 
-    expect((await create({ ...clipRequest, layout: { ...layout, cams: sixCams } })).status).toBe(400);
+    expect((await create({ ...clipRequest, layout: { ...layout, cams: tooManyBoxes } })).status).toBe(400);
     expect((await create({ ...clipRequest, title: "x".repeat(101) })).status).toBe(400);
     expect((await create({ ...clipRequest, title: "" })).status).toBe(400);
     expect((await create({ ...clipRequest, start: -1 })).status).toBe(400);

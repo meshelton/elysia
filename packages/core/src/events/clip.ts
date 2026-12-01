@@ -17,11 +17,16 @@ export const CamPlacement = Schema.Struct({
 });
 export type CamPlacement = typeof CamPlacement.Type;
 
-/** What a manual clip is made of. Mode 1 of DESIGN.md's clip modes. */
+/**
+ * What a clip is made of. `cams` are the boxes drawn over the frame: cameras,
+ * and for multi-feed layouts other game feeds too (side by side is two game
+ * feeds as boxes with no main picture; picture in picture is a main picture
+ * with another game feed as a small box).
+ */
 export const ClipLayout = Schema.Struct({
   /** The game track to show, or absent for a cameras-only clip. */
   gameTrackId: Schema.optionalKey(Id),
-  cams: Schema.Array(CamPlacement).check(Schema.isMaxLength(5)),
+  cams: Schema.Array(CamPlacement).check(Schema.isMaxLength(8)),
   /** Tracks whose audio is mixed in. */
   audioTrackIds: Schema.Array(Id),
 });

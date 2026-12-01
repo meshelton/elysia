@@ -4,7 +4,7 @@
  * store is the local one; the clipper is the real ffmpeg in the happy path
  * and a stand-in where only the bookkeeping is under test.
  */
-import { newId, type AssembledTrack, type Id } from "@smash-clips/core";
+import { layoutPresets, newId, type AssembledTrack, type Id } from "@smash-clips/core";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -21,7 +21,7 @@ import {
 } from "../src/clipper/ClipRenderingInProcess.ts";
 import { buildFfmpegArgs } from "../src/clipper/args.ts";
 import { makeClipperFfmpeg, redactLinks } from "../src/clipper/ClipperFfmpeg.ts";
-import { makeVideo, probe, timelineColours } from "../src/clipper/testing/media.ts";
+import { frame, makeVideo, probe, timelineColours, type Rgb } from "../src/clipper/testing/media.ts";
 import { Clipper, ClipRenderError, ClipRendering, type ClipperShape, type RenderRequest } from "../src/services/Clipper.ts";
 import { ClipCommands, NotFound, type ClipCommandsShape, type CommandContext } from "../src/services/Commands.ts";
 import { MediaStore, MediaStoreError, mediaKeys, type MediaStoreShape } from "../src/services/MediaStore.ts";
@@ -530,5 +530,41 @@ describe("ffmpeg arguments and output, after the review", () => {
     expect(redacted).not.toContain("abc");
     expect(redacted).not.toContain("KEY");
     expect(redactLinks("no links here")).toBe("no links here");
+  });
+});
+
+describe("multi-feed layouts (phase 5)", () => {
+  it("renders two game feeds side by side on the session's frame, with a camera over them", async () => {
+    // Two game pictures of different colours, so each half of the frame can be told apart.
+    const left = track("game", { width: 320, height: 180 });
+    const right = track("game", { width: 320, height: 180 });
+    const face = track("camera", { width: 160, height: 90 });
+    const files: Array<[AssembledTrack, Rgb]> = [[left, [255, 0, 0]], [right, [0, 0, 255]], [face, [255, 255, 255]]];
+    for (const [t, colour] of files) {
+      const path = join(dir, `${t.trackId}.mp4`);
+      await makeVideo(path, { width: t.width!, height: t.height!, colours: [colour, colour], ...(t.hasAudio ? { toneHz: 440 } : {}) });
+      await Effect.runPromise(store.putFile(t.original, path));
+    }
+    const tracks = [left, right, face];
+    const preset = layoutPresets(tracks).find((p) => p.id === "side-by-side")!;
+    const clip = clipOf({ start: 0, end: 1, layout: preset.layout });
+    const readModels = readModelsOf([clip], [{ ...session, tracks }]);
+    const { outcome } = await renderOne(clip, { clipper: makeClipperFfmpeg(), readModels: readModels.service });
+    expect(outcome.kind).toBe("complete");
+    expect(outcome.input).toMatchObject({ width: 320, height: 180 });
+
+    // The local store's link to a file is its path.
+    const out = await Effect.runPromise(store.urlFor((outcome.input as { file: string }).file));
+    const picture = await frame(out, 10, { width: 320, height: 180 });
+    const colours = [
+      picture.at(80, 90), // middle of the left half
+      picture.at(240, 90), // middle of the right half
+      picture.at(160, 10), // above both feeds: the empty band
+    ];
+    expect(colours[0]![0]).toBeGreaterThan(180);
+    expect(colours[0]![2]).toBeLessThan(80);
+    expect(colours[1]![2]).toBeGreaterThan(180);
+    expect(colours[1]![0]).toBeLessThan(80);
+    expect(Math.max(...colours[2]!)).toBeLessThan(40);
   });
 });

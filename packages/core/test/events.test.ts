@@ -81,7 +81,7 @@ describe("event registry", () => {
     expect(() => makeRegistry([SessionStarted, SessionStarted])).toThrow(/defined twice/);
   });
 
-  it("keeps a clip's cameras to five and inside the frame's reach", () => {
+  it("keeps a clip's boxes to eight and inside the frame's reach", () => {
     const base = {
       clipId: newId(),
       sessionId: newId(),
@@ -96,7 +96,7 @@ describe("event registry", () => {
     expect(() => coreEvents.make(ClipRequested, { ...base, layout: layout([cam(0.7)]) }, { cause: user })).not.toThrow();
     expect(() => coreEvents.make(ClipRequested, { ...base, layout: layout([cam(1.5)]) }, { cause: user })).toThrow();
     expect(() =>
-      coreEvents.make(ClipRequested, { ...base, layout: layout(Array.from({ length: 6 }, () => cam(0))) }, { cause: user }),
+      coreEvents.make(ClipRequested, { ...base, layout: layout(Array.from({ length: 9 }, () => cam(0))) }, { cause: user }),
     ).toThrow();
   });
 });

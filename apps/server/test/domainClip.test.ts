@@ -137,8 +137,8 @@ describe("clip: decide", () => {
       expect(check(initial, request())).toMatchObject({ ok: true });
     });
 
-    it("refuses more than five cameras", () => {
-      const cams = Array.from({ length: 6 }, () => ({ trackId: newId(), x: 0, y: 0, w: 0.2 }));
+    it("refuses more than eight boxes", () => {
+      const cams = Array.from({ length: 9 }, () => ({ trackId: newId(), x: 0, y: 0, w: 0.2 }));
       expect(check(initial, { ...request(), layout: { cams, audioTrackIds: [] } } as ClipCommand)).toMatchObject({ ok: false });
     });
   });

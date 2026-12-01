@@ -10,6 +10,7 @@
  * (phase 6), and the interface is not called stable until a second game fits.
  */
 import type { EventDefinition, DecodedEvent } from "./events/define.ts";
+import type { ClipLayout } from "./events/clip.ts";
 import type { AssembledTrack } from "./events/session.ts";
 import type { Id } from "./ids.ts";
 
@@ -35,6 +36,11 @@ export interface GameModule {
   readonly rankedOutcome: boolean;
   /** The track whose start is the session's time zero. */
   readonly referenceTrack: (tracks: ReadonlyArray<AssembledTrack>) => AssembledTrack | undefined;
+  /**
+   * Layouts this game adds to the generic ones (see `layoutPresets`), e.g. a
+   * "kill cam" of two players' views. Optional.
+   */
+  readonly layouts?: (tracks: ReadonlyArray<AssembledTrack>) => ReadonlyArray<{ readonly name: string; readonly layout: ClipLayout }>;
   /** Moments worth a one-click clip, from the module's own events. */
   readonly highlights: (events: ReadonlyArray<DecodedEvent>) => ReadonlyArray<Highlight>;
 }
