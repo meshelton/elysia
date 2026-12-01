@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Tries the companion against a real OBS, with no screen, in Docker.
+#
+#   companion/docker/run.sh          OBS sends its offer to a fake WHIP endpoint
+#   companion/docker/run.sh live     OBS goes properly live into a LiveKit
+#                                    Ingress started here, on a private network
+#
+# Nothing is installed on this machine and no ports are opened on it. Images
+# and containers are named sc-companion-*; containers and the network are
+# removed afterwards, the OBS image is kept so the next run is quick.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+MODE=${1:-offer}
+DOCKER="docker --context default"
+IMAGE=sc-companion-obs
+NET=sc-companion-net
+
+cleanup() {
+  $DOCKER rm -f sc-companion-obs-run sc-companion-livekit sc-companion-ingress sc-companion-redis >/dev/null 2>&1 || true
+  $DOCKER network rm "$NET" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+cleanup
+
+echo "building the companion (release)"
+cargo build --release -p smashclips-companion-core --bin companion-cli --example fake_site
+BIN=$(mktemp -d)
+cp target/release/companion-cli target/release/examples/fake_site "$BIN/"
+chmod -R a+rX "$BIN"
+
+echo "building the OBS image"
+$DOCKER build -q -t "$IMAGE" docker >/dev/null
+
+RUN_ARGS=(--rm --name sc-companion-obs-run -v "$BIN:/companion:ro")
+
+if [ "$MODE" = live ]; then
+  # A LiveKit server, Redis and Ingress of our own. Development keys only.
+  KEY=devkey
+  SECRET=sc-companion-test-secret-0123456789abcdef
+  $DOCKER network create "$NET" >/dev/null
+  $DOCKER run -d --name sc-companion-redis --network "$NET" redis:7-alpine >/dev/null
+  $DOCKER run -d --name sc-companion-livekit --network "$NET" \
+    -e LIVEKIT_CONFIG="$(printf 'port: 7880\nrtc:\n  tcp_port: 7881\n  udp_port: 7882\n  use_external_ip: false\nredis:\n  address: sc-companion-redis:6379\nkeys:\n  %s: %s\ningress:\n  whip_base_url: http://sc-companion-ingress:8080/w\n' "$KEY" "$SECRET")" \
+    livekit/livekit-server:v1.13.11 >/dev/null
+  $DOCKER run -d --name sc-companion-ingress --network "$NET" \
+    -e INGRESS_CONFIG_BODY="$(printf 'api_key: %s\napi_secret: %s\nws_url: ws://sc-companion-livekit:7880\nredis:\n  address: sc-companion-redis:6379\nwhip_port: 8080\nrtc_config:\n  udp_port: 7885\n  use_external_ip: false\nlogging:\n  level: info\n' "$KEY" "$SECRET")" \
+    livekit/ingress:v1.4.3 >/dev/null
+  sleep 5
+  # Ask LiveKit for a WHIP ingress, as the site's server will.
+  CREATED=$($DOCKER run --rm --network "$NET" livekit/livekit-cli:latest ingress create \
+    --url http://sc-companion-livekit:7880 --api-key "$KEY" --api-secret "$SECRET" \
+    --request '{"input_type":"WHIP_INPUT","name":"companion-test","room_name":"companion-test","participant_identity":"feed:test:game","enable_transcoding":false}' 2>&1) || { echo "$CREATED"; exit 1; }
+  STREAM_KEY=$(echo "$CREATED" | sed -n 's/.*[Ss]tream[ _]*[Kk]ey[": ]*\([A-Za-z0-9]*\).*/\1/p' | head -1)
+  [ -n "$STREAM_KEY" ] || { echo "could not read the stream key from: $CREATED"; exit 1; }
+  RUN_ARGS+=(--network "$NET" -e "WHIP_URL=http://sc-companion-ingress:8080/w" -e "WHIP_KEY=$STREAM_KEY")
+fi
+
+set +e
+$DOCKER run "${RUN_ARGS[@]}" "$IMAGE"
+STATUS=$?
+set -e
+
+if [ "$MODE" = live ]; then
+  echo
+  echo "=== what LiveKit saw"
+  $DOCKER run --rm --network "$NET" livekit/livekit-cli:latest room participants list companion-test \
+    --url http://sc-companion-livekit:7880 --api-key "$KEY" --api-secret "$SECRET" 2>&1 | tail -20 || true
+  $DOCKER logs sc-companion-ingress 2>&1 | grep -iE 'whip|track|publish|error' | cut -c1-220 | tail -25 || true
+fi
+rm -rf "$BIN"
+exit $STATUS

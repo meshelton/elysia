@@ -12,3 +12,6 @@ target/
 coverage/
 .DS_Store
 .claude/worktrees/
+# The companion's locally installed build tools (cargo tauri) and generated files.
+companion/.tools/
+companion/app/gen/

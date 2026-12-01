@@ -1,0 +1,17 @@
+# The capture companion. Not part of the pnpm workspace: build it with cargo.
+#
+#   core/  all the logic as a plain library, plus `companion-cli`
+#   app/   the Tauri window around it
+[workspace]
+resolver = "2"
+members = ["core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+
+[profile.release]
+strip = true
+lto = "thin"
