@@ -1,0 +1,251 @@
+/**
+ * Renders clips inside the server process, each in a background fiber.
+ * Tests and local development use this, and it is the fallback in production
+ * (DECISIONS.md D22). `start` returns at once; the outcome is recorded later
+ * with `ClipCommands.complete` or `ClipCommands.fail`.
+ *
+ * The decisions (which tracks, which file name, what to tell the user when
+ * it goes wrong) are the plain functions at the top. The Effect code below
+ * them only fetches, runs and records.
+ */
+import { Id, type AssembledTrack, type ClipLayout } from "@smash-clips/core";
+import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Clipper, ClipRendering, type RenderRequest } from "../services/Clipper.ts";
+import { ClipCommands, type CommandContext } from "../services/Commands.ts";
+import { MediaStore, mediaKeys } from "../services/MediaStore.ts";
+import { ReadModels, type ClipRecord } from "../services/ReadModels.ts";
+
+// ---------------------------------------------------------------------------
+// Plain logic
+// ---------------------------------------------------------------------------
+
+/**
+ * A clip title as a file name: lower-case letters, digits and dashes only,
+ * at most 60 characters. Safe in a bucket key, a URL and a download header.
+ */
+export const fileNameFor = (title: string): string =>
+  title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+/, "")
+    .slice(0, 60)
+    .replace(/-+$/, "") || "clip";
+
+/** The tracks a layout asks for, found in the session. */
+export interface ChosenTracks {
+  readonly game?: AssembledTrack & { readonly width: number; readonly height: number };
+  readonly cams: ReadonlyArray<{ readonly track: AssembledTrack; readonly x: number; readonly y: number; readonly w: number }>;
+  readonly audio: ReadonlyArray<AssembledTrack>;
+}
+
+/**
+ * Looks up every track id of the layout among the session's tracks.
+ * Returns the reason as a string when the clip cannot be made.
+ */
+export const chooseTracks = (layout: ClipLayout, tracks: ReadonlyArray<AssembledTrack>): ChosenTracks | string => {
+  const byId = new Map(tracks.map((track) => [track.trackId, track]));
+  const missing = [layout.gameTrackId, ...layout.cams.map((cam) => cam.trackId), ...layout.audioTrackIds].find(
+    (id) => id !== undefined && !byId.has(id),
+  );
+  if (missing !== undefined) return `track ${missing} is not in the session`;
+
+  const gameTrack = layout.gameTrackId === undefined ? undefined : byId.get(layout.gameTrackId)!;
+  if (gameTrack !== undefined && (gameTrack.width === undefined || gameTrack.height === undefined)) {
+    // The clip's frame is the game picture's size, so it has to be known.
+    return `track ${gameTrack.trackId} has no picture size, so it cannot be the game picture`;
+  }
+  return {
+    ...(gameTrack === undefined ? {} : { game: { ...gameTrack, width: gameTrack.width!, height: gameTrack.height! } }),
+    cams: layout.cams.map((cam) => ({ track: byId.get(cam.trackId)!, x: cam.x, y: cam.y, w: cam.w })),
+    // A chosen track that recorded no sound adds nothing to the mix; asking
+    // ffmpeg for its audio would fail the whole clip.
+    audio: layout.audioTrackIds.map((id) => byId.get(id)!).filter((track) => track.hasAudio),
+  };
+};
+
+/** The request for the clipper, given a way to turn a track into something ffmpeg can open. */
+export const toRenderRequest = (
+  clip: Pick<ClipRecord, "start" | "end">,
+  chosen: ChosenTracks,
+  sourceOf: (track: AssembledTrack) => string,
+  outputPath: string,
+): RenderRequest => {
+  const input = (track: AssembledTrack) => ({ source: sourceOf(track), offset: track.offset });
+  return {
+    start: clip.start,
+    end: clip.end,
+    ...(chosen.game === undefined
+      ? {}
+      : { game: { ...input(chosen.game), width: chosen.game.width, height: chosen.game.height } }),
+    cams: chosen.cams.map((cam) => ({ ...input(cam.track), x: cam.x, y: cam.y, w: cam.w })),
+    audio: chosen.audio.map(input),
+    outputPath,
+  };
+};
+
+/** A failure with a reason that is already fit to show. */
+class CannotRender extends Schema.TaggedError<CannotRender>()("CannotRender", { reason: Schema.String }) {}
+
+const MAX_REASON = 300;
+
+/** The short reason recorded on the clip for whatever ended the render. */
+export const failureReason = (cause: Cause.Cause<unknown>): string => {
+  const reason = (() => {
+    if (Cause.hasInterruptsOnly(cause)) return "rendering was interrupted";
+    const error = Option.getOrUndefined(Cause.findErrorOption(cause)) as
+      | { readonly _tag?: string; readonly message?: unknown; readonly reason?: unknown; readonly kind?: unknown }
+      | undefined;
+    switch (error?._tag) {
+      case "CannotRender":
+        return String(error.reason);
+      case "ClipRenderError":
+        return String(error.message);
+      case "MediaStoreError":
+        return `storage failed: ${String(error.message)}`;
+      case "ReadModelError":
+        return `could not load the clip: ${String(error.message)}`;
+      // The three ways `ClipCommands.complete` can fail.
+      case "NotFound":
+        return `could not record the finished clip: ${String(error.kind)} not found`;
+      case "Rejected":
+        return `could not record the finished clip: ${String(error.reason)}`;
+      case "EventStoreError":
+        return `could not record the finished clip: ${String(error.message)}`;
+      default:
+        return "unexpected error while rendering";
+    }
+  })();
+  return reason.length > MAX_REASON ? `${reason.slice(0, MAX_REASON - 1)}…` : reason;
+};
+
+// ---------------------------------------------------------------------------
+// Wiring
+// ---------------------------------------------------------------------------
+
+export interface ClipRenderingInProcessOptions {
+  /** How many clips encode at once; the rest wait their turn. Default 1, as on the current site. */
+  readonly concurrency?: number;
+  /** Where temporary files go. Default: the system's temporary directory. */
+  readonly tempRoot?: string;
+  /**
+   * Read models trail the event log by a moment, and `start` is called right
+   * after the request is recorded. So a clip that is not there yet is looked
+   * for again: up to `lookupAttempts` times, `lookupDelay` apart.
+   */
+  readonly lookupAttempts?: number;
+  readonly lookupDelay?: Duration.Input;
+}
+
+const system = (clipId: string, step: string): CommandContext => ({
+  cause: { _tag: "System" },
+  // A second render of the same clip must not record a second outcome.
+  idempotencyKey: `clip-rendering:${clipId}:${step}`,
+});
+
+export const makeClipRenderingInProcess = (
+  options: ClipRenderingInProcessOptions = {},
+): Layer.Layer<ClipRendering, never, ReadModels | MediaStore | Clipper | ClipCommands> =>
+  Layer.effect(
+    ClipRendering,
+    Effect.gen(function* () {
+      const readModels = yield* ReadModels;
+      const media = yield* MediaStore;
+      const clipper = yield* Clipper;
+      const commands = yield* ClipCommands;
+      // Renders belong to the layer, not to the request that started them:
+      // they outlive the request, and stop when the server shuts down.
+      const scope = yield* Effect.scope;
+      const slots = yield* Semaphore.make(Math.max(1, options.concurrency ?? 1));
+      const tempRoot = options.tempRoot ?? tmpdir();
+      const lookupAttempts = Math.max(1, options.lookupAttempts ?? 20);
+      const lookupDelay = options.lookupDelay ?? Duration.millis(100);
+
+      const findClip = (clipId: Id) =>
+        Effect.gen(function* () {
+          for (let attempt = 1; ; attempt++) {
+            const clip = yield* readModels.getClip(clipId);
+            if (clip !== undefined) return clip;
+            if (attempt >= lookupAttempts) return yield* new CannotRender({ reason: "the clip was not found" });
+            yield* Effect.sleep(lookupDelay);
+          }
+        });
+
+      const renderAndUpload = (clipId: Id) =>
+        Effect.gen(function* () {
+          const clip = yield* findClip(clipId);
+          const session = yield* readModels.getSession(clip.sessionId);
+          if (session === undefined) return yield* new CannotRender({ reason: "the clip's session was not found" });
+          const chosen = chooseTracks(clip.layout, session.tracks);
+          if (typeof chosen === "string") return yield* new CannotRender({ reason: chosen });
+
+          const used = new Set([...(chosen.game ? [chosen.game] : []), ...chosen.cams.map((cam) => cam.track), ...chosen.audio]);
+          const sources = new Map<string, string>();
+          for (const track of used) sources.set(track.trackId, yield* media.urlFor(track.original));
+
+          const key = mediaKeys.clip(clipId, fileNameFor(clip.title));
+          const rendered = yield* Effect.acquireUseRelease(
+            Effect.promise(() => mkdtemp(join(tempRoot, "clip-"))),
+            (directory) =>
+              Effect.gen(function* () {
+                const outputPath = join(directory, "clip.mp4");
+                const request = toRenderRequest(clip, chosen, (track) => sources.get(track.trackId)!, outputPath);
+                const result = yield* clipper.render(request);
+                yield* media.putFile(key, outputPath, { contentType: "video/mp4" });
+                return result;
+              }),
+            // Whatever happened, the temporary file goes.
+            (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+          ).pipe(Semaphore.withPermit(slots));
+
+          yield* commands.complete(
+            clipId,
+            {
+              file: key,
+              duration: rendered.duration,
+              sizeBytes: rendered.sizeBytes,
+              width: rendered.width,
+              height: rendered.height,
+            },
+            system(clipId, "complete"),
+          );
+        });
+
+      /** One whole render. Never fails: every ending is recorded on the clip, or logged. */
+      const job = (clipId: Id) =>
+        renderAndUpload(clipId).pipe(
+          // onExit also runs when the fiber is interrupted (the server is
+          // shutting down), so the clip is not left "rendering" for ever.
+          Effect.onExit((exit) => {
+            if (Exit.isSuccess(exit)) return Effect.void;
+            return Effect.logError("clip render failed", exit.cause).pipe(
+              Effect.andThen(commands.fail(clipId, { reason: failureReason(exit.cause) }, system(clipId, "fail"))),
+              Effect.catchCause((cause) => Effect.logError("could not record the clip's failure", cause)),
+            );
+          }),
+          Effect.catchCause(() => Effect.void),
+          Effect.annotateLogs({ clipId }),
+        );
+
+      return {
+        start: (clipId) =>
+          // The contract takes any string, but only a real id names a clip
+          // whose outcome can be recorded. Anything else is a caller's bug.
+          Schema.is(Id)(clipId)
+            ? Effect.asVoid(Effect.forkIn(job(clipId), scope))
+            : Effect.logError(`cannot render a clip with the malformed id ${JSON.stringify(clipId)}`),
+      };
+    }),
+  );
+
+/** `ClipRendering` in this process, one clip at a time. */
+export const ClipRenderingInProcess = makeClipRenderingInProcess();
