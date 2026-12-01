@@ -1,0 +1,75 @@
+/**
+ * The read side: what the projections have built from the log.
+ *
+ * Records hold bucket keys, not URLs; the API turns keys into short-lived
+ * links when it answers. Reads are eventually consistent: a command's events
+ * reach these a moment after the command returns.
+ */
+import type { AssembledTrack, ClipLayout, Id, Marker } from "@smash-clips/core";
+import * as Context from "effect/Context";
+import type * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+
+export class ReadModelError extends Schema.TaggedError<ReadModelError>()("ReadModelError", {
+  message: Schema.String,
+}) {}
+
+export interface SessionRecord {
+  readonly id: Id;
+  readonly title: string;
+  /** ISO 8601. */
+  readonly startedAt: string;
+  readonly status: "recording" | "assembling" | "ready";
+  readonly duration?: number;
+  readonly moduleId?: string;
+  readonly clipCount: number;
+}
+
+export interface SessionDetailRecord extends SessionRecord {
+  /** Empty until the session is assembled. */
+  readonly tracks: ReadonlyArray<AssembledTrack>;
+  readonly markers: ReadonlyArray<Marker>;
+}
+
+export interface ClipRecord {
+  readonly id: Id;
+  readonly sessionId: Id;
+  readonly title: string;
+  readonly status: "rendering" | "ready" | "failed";
+  readonly start: number;
+  readonly end: number;
+  readonly layout: ClipLayout;
+  readonly public: boolean;
+  /** ISO 8601. */
+  readonly createdAt: string;
+  readonly createdByUserId: string;
+  /** Bucket key of the rendered file, once ready. */
+  readonly file?: string;
+  readonly sizeBytes?: number;
+  readonly failure?: string;
+}
+
+export interface PlayerRecord {
+  readonly id: Id;
+  readonly displayName: string;
+  readonly userId?: string;
+  readonly onlineNames: ReadonlyArray<{ readonly name: string; readonly moduleId: string }>;
+}
+
+export interface ReadModelsShape {
+  /** Newest first. Deleted sessions are gone. */
+  readonly listSessions: Effect.Effect<ReadonlyArray<SessionRecord>, ReadModelError>;
+  readonly getSession: (id: Id) => Effect.Effect<SessionDetailRecord | undefined, ReadModelError>;
+  /** Newest first. */
+  readonly listClips: (sessionId: Id) => Effect.Effect<ReadonlyArray<ClipRecord>, ReadModelError>;
+  readonly getClip: (id: Id) => Effect.Effect<ClipRecord | undefined, ReadModelError>;
+  readonly getPlayerByUser: (userId: string) => Effect.Effect<PlayerRecord | undefined, ReadModelError>;
+  /**
+   * Resolves once the projections have applied the log up to `globalSeq`, so
+   * a handler can read its own write. Gives up (and resolves) after a short
+   * timeout rather than hang a request.
+   */
+  readonly caughtUpTo: (globalSeq: number) => Effect.Effect<void>;
+}
+
+export class ReadModels extends Context.Service<ReadModels, ReadModelsShape>()("SmashClips.ReadModels") {}

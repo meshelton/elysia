@@ -9,12 +9,25 @@
     "build": "vite build"
   },
   "dependencies": {
-    "livekit-client": "catalog:"
+    "livekit-client": "catalog:",
+    "@smash-clips/core": "workspace:*",
+    "better-auth": "catalog:",
+    "effect": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:",
+    "react-router": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",
     "playwright-core": "catalog:",
     "typescript": "catalog:",
-    "vite": "catalog:"
+    "vite": "catalog:",
+    "@testing-library/react": "catalog:",
+    "@testing-library/user-event": "catalog:",
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "@vitejs/plugin-react": "catalog:",
+    "jsdom": "catalog:",
+    "vitest": "catalog:"
   }
 }

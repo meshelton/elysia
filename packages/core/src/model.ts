@@ -1,0 +1,132 @@
+/**
+ * What the API returns: the read side, shared by the server and the web app.
+ * Everything here is built from the event log by projections.
+ */
+import * as Schema from "effect/Schema";
+import { ClipLayout } from "./events/clip.ts";
+import { Seconds, Timestamp, Title, TrackKind } from "./events/common.ts";
+import { Id } from "./ids.ts";
+
+/**
+ * - admin: sessions, deletes, renames, invites.
+ * - member: everything else.
+ * - guest: joins one live room through a one-time link; no archive access.
+ */
+export const Role = Schema.Literals(["admin", "member", "guest"]);
+export type Role = typeof Role.Type;
+
+export const User = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  email: Schema.String,
+  role: Role,
+  /** The player this user owns. */
+  playerId: Schema.optionalKey(Id),
+});
+export type User = typeof User.Type;
+
+export const SessionStatus = Schema.Literals(["recording", "assembling", "ready"]);
+
+export const SessionSummary = Schema.Struct({
+  id: Id,
+  title: Title,
+  startedAt: Timestamp,
+  status: SessionStatus,
+  /** Present once the session is ready. */
+  duration: Schema.optionalKey(Seconds),
+  moduleId: Schema.optionalKey(Schema.String),
+  clipCount: Schema.Int,
+});
+export type SessionSummary = typeof SessionSummary.Type;
+
+/** A track as the viewer needs it. URLs are short-lived links into the bucket. */
+export const TrackView = Schema.Struct({
+  trackId: Id,
+  kind: TrackKind,
+  label: Schema.String,
+  offset: Schema.Finite,
+  previewUrl: Schema.optionalKey(Schema.String),
+  width: Schema.optionalKey(Schema.Int),
+  height: Schema.optionalKey(Schema.Int),
+  fps: Schema.optionalKey(Schema.Finite),
+  hasAudio: Schema.Boolean,
+});
+export type TrackView = typeof TrackView.Type;
+
+export const Marker = Schema.Struct({
+  markerId: Id,
+  at: Seconds,
+  label: Schema.String,
+  source: Schema.Literals(["user", "detector", "seed"]),
+});
+export type Marker = typeof Marker.Type;
+
+export const ClipStatus = Schema.Literals(["rendering", "ready", "failed"]);
+
+export const ClipSummary = Schema.Struct({
+  id: Id,
+  sessionId: Id,
+  title: Title,
+  status: ClipStatus,
+  start: Seconds,
+  end: Seconds,
+  /** True when the share link works without signing in. */
+  public: Schema.Boolean,
+  createdAt: Timestamp,
+  createdByUserId: Schema.String,
+  /** Present once rendered: a short-lived link to the file. */
+  url: Schema.optionalKey(Schema.String),
+  sizeBytes: Schema.optionalKey(Schema.Int),
+  /** Present when rendering failed. */
+  failure: Schema.optionalKey(Schema.String),
+});
+export type ClipSummary = typeof ClipSummary.Type;
+
+export const SessionDetail = Schema.Struct({
+  ...SessionSummary.fields,
+  tracks: Schema.Array(TrackView),
+  markers: Schema.Array(Marker),
+  clips: Schema.Array(ClipSummary),
+});
+export type SessionDetail = typeof SessionDetail.Type;
+
+/** The body of a clip request. The server adds the id, the session and who asked. */
+export const ClipRequest = Schema.Struct({
+  title: Title,
+  start: Seconds,
+  end: Seconds,
+  layout: ClipLayout,
+});
+export type ClipRequest = typeof ClipRequest.Type;
+
+export const MarkerRequest = Schema.Struct({
+  at: Seconds,
+  label: Schema.String.check(Schema.isMaxLength(100)),
+});
+
+/** Storage used, for the admin page. */
+export const AdminOverview = Schema.Struct({
+  totalBytes: Schema.Int,
+  sessions: Schema.Array(
+    Schema.Struct({
+      id: Id,
+      title: Title,
+      startedAt: Timestamp,
+      sizeBytes: Schema.Int,
+      clips: Schema.Array(Schema.Struct({ id: Id, title: Title, sizeBytes: Schema.Int })),
+    }),
+  ),
+});
+export type AdminOverview = typeof AdminOverview.Type;
+
+/** A sign-up link. New accounts need one, so strangers cannot register. */
+export const Invite = Schema.Struct({
+  id: Schema.String,
+  role: Role,
+  createdAt: Timestamp,
+  expiresAt: Timestamp,
+  /** Set once someone has signed up with it. */
+  usedByUserId: Schema.optionalKey(Schema.String),
+});
+export type Invite = typeof Invite.Type;
+

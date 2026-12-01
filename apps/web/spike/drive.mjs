@@ -88,7 +88,7 @@ try {
         ...(fixed ? { fixed: "1" } : {}),
         ...(nodtx ? { dtx: "0" } : {}),
       });
-      await page.goto(`http://localhost:${PORT}/?${query}`);
+      await page.goto(`http://localhost:${PORT}/spike/index.html?${query}`);
       await page.waitForFunction(() => ["published", "failed"].includes(window.spike.state), null, {
         timeout: 90_000,
       });

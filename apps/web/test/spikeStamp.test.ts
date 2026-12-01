@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { BITS, CELLS, cellsOf, epochOf, readTick, TICK_MS, tickOf } from "../src/stamp.ts";
+import { BITS, CELLS, cellsOf, epochOf, readTick, TICK_MS, tickOf } from "../src/spike/stamp.ts";
 
 /** Render cells to a row of grey pixels, optionally blurred and dimmed like encoded video. */
 const render = (cells: number[], width: number, degrade = false): number[] => {

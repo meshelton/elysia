@@ -147,3 +147,22 @@ Nothing is at risk yet: there is no real data until phase 2. The event log is th
 ## D20. Sign-in starts with email and password (decided by the user 2026-11-30)
 
 DESIGN.md makes Discord OAuth the main way in, with email magic links as a fallback. Phase 2 starts with BetterAuth's email and password instead, because it can be built and tested without a Discord application or any outside service. Invites and roles are built as designed. Discord sign-in is added to the same BetterAuth setup afterwards; the "Done when" for phase 2 (the group logs in with Discord) stays as written.
+
+## D21. No upload path in phase 2 (decided by the user 2026-11-30)
+
+The current site gets its sessions from `upload.py`. 2.0 does not port it: nobody will use it once the server records sessions itself in phase 3. Phase 2 is built and tested against generated test sessions (synthetic video and audio made with ffmpeg, written through the same Session events phase 3 will write).
+
+Consequence: phase 2's "Done when" (the group uses the clip site as today, on the new stack) cannot be met with real nights until phase 3 exists. Phase 2 is done when the site works end to end on test sessions.
+
+## D22. Clips render in a DigitalOcean MicroVM that scales to zero (decided by the user 2026-11-30)
+
+DESIGN.md renders clips on the vision pool, on the media server. That server is now off most of the time (D6), so manual clips need somewhere else to render.
+
+Clip rendering goes to a DigitalOcean MicroVM: a container with ffmpeg and the clipper behind a small HTTP endpoint. It pauses itself when idle and resumes on the next request, and compute is billed per second only while it runs. The API sends it one authenticated request with short-lived links to the originals and an upload link for the result. The application never creates or destroys infrastructure.
+
+- An in-process renderer on the app server exists as well. Tests and local development use it, and it is the fallback.
+- Both sit behind the `ClipRendering` interface, so which one runs is a deployment choice.
+
+Known limits: MicroVMs are a public preview, exist only in the MKC1 region (originals are read from Spaces in NYC3 over the internet), and have no UDP or public address, so they can never host LiveKit. Resume time and ffmpeg speed there are unmeasured until the proof in `docs/spikes/microvm-renderer.md`.
+
+Options considered and set aside: starting the media server on demand from the app (the app would hold cloud credentials and create servers), rendering only on the app server (slow, competes with the site), queueing until the next game night, and Cloudflare Containers (a second provider).

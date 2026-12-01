@@ -16,10 +16,14 @@
     "@smash-clips/core": "workspace:*",
     "alchemy": "catalog:",
     "effect": "catalog:",
-    "livekit-server-sdk": "catalog:"
+    "livekit-server-sdk": "catalog:",
+    "better-auth": "catalog:",
+    "pg": "catalog:",
+    "@distilled.cloud/s3": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",
-    "typescript": "catalog:"
+    "typescript": "catalog:",
+    "@types/pg": "catalog:"
   }
 }

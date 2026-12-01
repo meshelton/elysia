@@ -10,7 +10,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { CELLS, epochOf, readTick } from "../src/stamp.ts";
+import { CELLS, epochOf, readTick } from "../src/spike/stamp.ts";
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => {
