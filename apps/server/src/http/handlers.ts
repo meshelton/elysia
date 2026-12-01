@@ -6,16 +6,16 @@
  * answer with the plain functions in `views.ts`. Failures are mapped in one
  * place, `errors.ts`.
  *
- * Reading back after a command. Commands return before the projections have
- * applied their events, and they do not return the log position that
- * `ReadModels.caughtUpTo` needs, so no handler waits on the read models.
- * Each endpoint that answers after a command says below how it builds its
- * answer instead. There are two ways:
+ * Reading back after a command. A command returns before the projections
+ * have applied its events. Every handler that changes something therefore
+ * waits for the read side with `ReadModels.caughtUp` before it answers, so
+ * its own answer and the client's next request both see the change. The wait
+ * gives up after a short timeout, so answers are still built to be right
+ * without it:
  *
  * - from the request alone (`addMarker`, `clips.create`);
  * - by reading the record and writing the change we just made on top of it
- *   (`setVisibility`, `renameSession`, `renameClip`), so the answer shows the
- *   change even if the projection is a moment behind.
+ *   (`setVisibility`, `renameSession`, `renameClip`).
  */
 import { Api, CurrentUser, newId, type Cause as EventCause, type Id, type User } from "@smash-clips/core";
 import * as Effect from "effect/Effect";
@@ -24,9 +24,9 @@ import * as Layer from "effect/Layer";
 import { Auth } from "../services/Auth.ts";
 import { ClipRendering } from "../services/Clipper.ts";
 import { ClipCommands, NotFound as CommandNotFound, SessionCommands } from "../services/Commands.ts";
-import { MediaStore, mediaKeys } from "../services/MediaStore.ts";
+import { MediaStore, mediaKeys, type MediaStoreError } from "../services/MediaStore.ts";
 import { ReadModels } from "../services/ReadModels.ts";
-import { answering, ApiNotFound, BadRequest, badRequestResponse } from "./errors.ts";
+import { answering, ApiNotFound, BadRequest } from "./errors.ts";
 import {
   clipSummary,
   requestedClip,
@@ -35,6 +35,7 @@ import {
   storageOverview,
   totalSize,
   tracksOutsideSession,
+  type Link,
 } from "./views.ts";
 
 /** Every command a person triggers through the API is recorded as caused by them. */
@@ -57,7 +58,7 @@ export const SessionsLive = HttpApiBuilder.group(Api, "sessions", (handlers) =>
     const readModels = yield* ReadModels;
     const media = yield* MediaStore;
     const sessions = yield* SessionCommands;
-    const link = (key: string) => media.urlFor(key);
+    const link: Link<MediaStoreError> = (key, options) => media.urlFor(key, options);
 
     return handlers
       .handle("list", () =>
@@ -79,6 +80,7 @@ export const SessionsLive = HttpApiBuilder.group(Api, "sessions", (handlers) =>
           const user = yield* CurrentUser;
           const marker = { at: payload.at, label: payload.label, source: "user" as const };
           const markerId = yield* sessions.addMarker(params.sessionId, marker, causedBy(user));
+          yield* readModels.caughtUp;
           return { markerId, ...marker };
         }).pipe(answering("sessions.addMarker", "change")),
       );
@@ -91,7 +93,7 @@ export const ClipsLive = HttpApiBuilder.group(Api, "clips", (handlers) =>
     const media = yield* MediaStore;
     const clips = yield* ClipCommands;
     const rendering = yield* ClipRendering;
-    const link = (key: string) => media.urlFor(key);
+    const link: Link<MediaStoreError> = (key, options) => media.urlFor(key, options);
 
     return handlers
       .handle("create", ({ params, payload }) =>
@@ -118,6 +120,8 @@ export const ClipsLive = HttpApiBuilder.group(Api, "clips", (handlers) =>
             },
             causedBy(user),
           );
+          // The renderer and the client's first poll both look the clip up.
+          yield* readModels.caughtUp;
           // Returns at once; the outcome is recorded by the renderer itself.
           yield* rendering.start(clipId);
           return requestedClip({ clipId, sessionId: session.id, request: payload, userId: user.id, now: new Date() });
@@ -135,6 +139,7 @@ export const ClipsLive = HttpApiBuilder.group(Api, "clips", (handlers) =>
         Effect.gen(function* () {
           const user = yield* CurrentUser;
           yield* clips.setVisibility(params.clipId, { public: payload.public }, causedBy(user));
+          yield* readModels.caughtUp;
           const record = yield* readModels.getClip(params.clipId).pipe(Effect.flatMap(orNotFound));
           return yield* clipSummary({ ...record, public: payload.public }, link);
         }).pipe(answering("clips.setVisibility", "change")),
@@ -167,7 +172,7 @@ export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
     const sessions = yield* SessionCommands;
     const clips = yield* ClipCommands;
     const auth = yield* Auth;
-    const link = (key: string) => media.urlFor(key);
+    const link: Link<MediaStoreError> = (key, options) => media.urlFor(key, options);
     const sizeOf = (prefix: string) => media.list(prefix).pipe(Effect.map(totalSize));
 
     /**
@@ -212,6 +217,7 @@ export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
         Effect.gen(function* () {
           const user = yield* CurrentUser;
           yield* sessions.rename(params.sessionId, { title: payload.title }, causedBy(user));
+          yield* readModels.caughtUp;
           const record = yield* readModels.getSession(params.sessionId).pipe(Effect.flatMap(orNotFound));
           return sessionSummary({ ...record, title: payload.title });
         }).pipe(answering("admin.renameSession", "change")),
@@ -226,17 +232,20 @@ export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
           const clipRecords = yield* readModels.listClips(params.sessionId);
           yield* Effect.forEach(clipRecords, (clip) => deleteListedClip(clip.id, user), { discard: true });
           yield* sessions.delete(params.sessionId, causedBy(user));
+          // The admin page reloads its overview right after this answer.
+          yield* readModels.caughtUp;
           yield* Effect.forEach(clipRecords, (clip) => media.deletePrefix(mediaKeys.clipFolder(clip.id)), {
             discard: true,
           });
           yield* media.deletePrefix(mediaKeys.session(params.sessionId));
-        }).pipe(answering("admin.deleteSession", "notFound")),
+        }).pipe(answering("admin.deleteSession", "change")),
       )
       .handle("renameClip", ({ params, payload }) =>
         // Answer: the clip's record with the new title written over it.
         Effect.gen(function* () {
           const user = yield* CurrentUser;
           yield* clips.rename(params.clipId, { title: payload.title }, causedBy(user));
+          yield* readModels.caughtUp;
           const record = yield* readModels.getClip(params.clipId).pipe(Effect.flatMap(orNotFound));
           return yield* clipSummary({ ...record, title: payload.title }, link);
         }).pipe(answering("admin.renameClip", "change")),
@@ -245,8 +254,9 @@ export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
         Effect.gen(function* () {
           const user = yield* CurrentUser;
           yield* clips.delete(params.clipId, causedBy(user));
+          yield* readModels.caughtUp;
           yield* media.deletePrefix(mediaKeys.clipFolder(params.clipId));
-        }).pipe(answering("admin.deleteClip", "notFound")),
+        }).pipe(answering("admin.deleteClip", "change")),
       )
       .handle("listUsers", () => auth.listUsers.pipe(answering("admin.listUsers", "none")))
       .handle("setRole", ({ params, payload }) =>
@@ -254,9 +264,9 @@ export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
           const user = yield* CurrentUser;
           // An admin cannot demote themselves, so the site cannot be left
           // with no admin by accident. Another admin can still do it.
-          if (params.userId === user.id && payload.role !== "admin") return yield* badRequestResponse;
+          if (params.userId === user.id && payload.role !== "admin") return yield* Effect.fail(new BadRequest());
           return yield* auth.setRole(params.userId, payload.role);
-        }).pipe(answering("admin.setRole", "notFound")),
+        }).pipe(answering("admin.setRole", "change")),
       )
       .handle("listInvites", () => auth.listInvites.pipe(answering("admin.listInvites", "none")))
       .handle("createInvite", ({ payload }) =>

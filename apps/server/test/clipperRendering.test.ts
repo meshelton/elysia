@@ -94,6 +94,7 @@ const readModelsOf = (clips: ReadonlyArray<ClipRecord>, sessions: ReadonlyArray<
       Effect.sync(() => (++lookups.clip <= state.hiddenFor ? undefined : clips.find((candidate) => candidate.id === id))),
     getPlayerByUser: () => unused,
     caughtUpTo: () => Effect.void,
+    caughtUp: Effect.void,
   };
   return { service, lookups, state };
 };
@@ -409,6 +410,8 @@ describe("choosing tracks and naming the file", () => {
       end: 4,
       cams: [{ source: `url:${camTrack.trackId}`, offset: 0.5, x: 0.1, y: 0.2, w: 0.3 }],
       audio: [],
+      // With no game in the clip, the frame comes from the session's game track.
+      canvas: { width: 320, height: 180, fps: 30 },
       outputPath: "/tmp/x.mp4",
     });
   });

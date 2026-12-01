@@ -25,8 +25,14 @@ import * as Effect from "effect/Effect";
 import type { MediaObject } from "../services/MediaStore.ts";
 import type { ClipRecord, SessionDetailRecord, SessionRecord } from "../services/ReadModels.ts";
 
-/** Makes a short-lived link for a bucket key. */
-export type Link<E> = (key: string) => Effect.Effect<string, E>;
+/** Makes a short-lived link for a bucket key. With `downloadAs`, the browser saves the file under that name. */
+export type Link<E> = (key: string, options?: { readonly downloadAs?: string }) => Effect.Effect<string, E>;
+
+/** A file name for a downloaded clip: its title, made safe, or `clip` when nothing is left. */
+export const downloadName = (title: string): string => {
+  const safe = title.replace(/[^\p{L}\p{N} ._-]+/gu, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  return `${safe === "" ? "clip" : safe}.mp4`;
+};
 
 export const sessionSummary = (record: SessionRecord): SessionSummary => ({
   id: record.id,
@@ -58,7 +64,10 @@ export const trackView = <E>(track: AssembledTrack, link: Link<E>): Effect.Effec
 export const clipSummary = <E>(record: ClipRecord, link: Link<E>): Effect.Effect<ClipSummary, E> =>
   Effect.gen(function* () {
     // Only a finished clip has a file worth linking to.
-    const url = record.status === "ready" && record.file !== undefined ? yield* link(record.file) : undefined;
+    const ready = record.status === "ready" && record.file !== undefined ? record.file : undefined;
+    const url = ready === undefined ? undefined : yield* link(ready);
+    const downloadUrl =
+      ready === undefined ? undefined : yield* link(ready, { downloadAs: downloadName(record.title) });
     return {
       id: record.id,
       sessionId: record.sessionId,
@@ -70,6 +79,7 @@ export const clipSummary = <E>(record: ClipRecord, link: Link<E>): Effect.Effect
       createdAt: Timestamp.make(record.createdAt),
       createdByUserId: record.createdByUserId,
       ...(url === undefined ? {} : { url }),
+      ...(downloadUrl === undefined ? {} : { downloadUrl }),
       ...(record.sizeBytes === undefined ? {} : { sizeBytes: record.sizeBytes }),
       ...(record.failure === undefined ? {} : { failure: record.failure }),
     };

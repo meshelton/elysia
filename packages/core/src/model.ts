@@ -74,8 +74,14 @@ export const ClipSummary = Schema.Struct({
   public: Schema.Boolean,
   createdAt: Timestamp,
   createdByUserId: Schema.String,
-  /** Present once rendered: a short-lived link to the file. */
+  /** Present once rendered: a short-lived link to the file, for playing it. */
   url: Schema.optionalKey(Schema.String),
+  /**
+   * Present once rendered: a short-lived link that makes the browser save the
+   * file under the clip's title. A plain link to the bucket would open it in
+   * the tab instead, because the bucket is on another origin.
+   */
+  downloadUrl: Schema.optionalKey(Schema.String),
   sizeBytes: Schema.optionalKey(Schema.Int),
   /** Present when rendering failed. */
   failure: Schema.optionalKey(Schema.String),

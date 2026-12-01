@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 
 export type ClipView =
   | { kind: "loading" }
-  | { kind: "ready"; title: string; url: string }
+  | { kind: "ready"; title: string; url: string; downloadUrl: string }
   | { kind: "rendering"; title: string }
   | { kind: "failed"; title: string }
   /** Never says why: a clip that is private, deleted or made up all look the same. */
@@ -18,7 +18,7 @@ export type ClipView =
 /** How long to wait before asking again about a clip that is still rendering. */
 export const POLL_MS = 3000;
 
-export function clipView(clip: Pick<ClipSummary, "status" | "title" | "url">): ClipView {
+export function clipView(clip: Pick<ClipSummary, "status" | "title" | "url" | "downloadUrl">): ClipView {
   switch (clip.status) {
     case "rendering":
       return { kind: "rendering", title: clip.title };
@@ -26,7 +26,10 @@ export function clipView(clip: Pick<ClipSummary, "status" | "title" | "url">): C
       return { kind: "failed", title: clip.title };
     case "ready":
       // A ready clip always has a link; without one there is nothing to play.
-      return clip.url === undefined ? { kind: "unreachable" } : { kind: "ready", title: clip.title, url: clip.url };
+      return clip.url === undefined
+        ? { kind: "unreachable" }
+        : // The download link saves the file; the plain link would only open it.
+          { kind: "ready", title: clip.title, url: clip.url, downloadUrl: clip.downloadUrl ?? clip.url };
   }
 }
 

@@ -168,6 +168,21 @@ export const eventStoreContract = <E>(name: string, layer: Layer.Layer<EventStor
         }),
       ));
 
+    it("reports the newest position as its head", () =>
+      run(
+        Effect.gen(function* () {
+          const store = yield* EventStore;
+          expect(yield* store.head).toBe(0);
+          const first = yield* store.append(`session/${newId()}`, 0, [renamed("one"), renamed("two")]);
+          expect(yield* store.head).toBe(first.events.at(-1)!.globalSeq);
+          const second = yield* store.append(`clip/${newId()}`, 0, [renamed("three")]);
+          expect(yield* store.head).toBe(second.events[0]!.globalSeq);
+          // A rejected append does not move it.
+          yield* Effect.exit(store.append(`clip/${newId()}`, 3, [renamed("lost")]));
+          expect(yield* store.head).toBe(second.events[0]!.globalSeq);
+        }),
+      ));
+
     it("signals that something was appended", () =>
       run(
         Effect.gen(function* () {

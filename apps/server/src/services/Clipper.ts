@@ -30,6 +30,11 @@ export interface RenderRequest {
   readonly cams: ReadonlyArray<RenderInput & { readonly x: number; readonly y: number; readonly w: number }>;
   /** Tracks whose audio is mixed in. May include the game track. */
   readonly audio: ReadonlyArray<RenderInput>;
+  /**
+   * The frame for a clip with no game picture. Without it such a clip is
+   * 1920x1080 at 30 frames a second.
+   */
+  readonly canvas?: { readonly width: number; readonly height: number; readonly fps: number };
   /** Where to write the MP4. */
   readonly outputPath: string;
 }

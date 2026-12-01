@@ -149,6 +149,10 @@ export const makeEventStorePostgres = Effect.gen(function* () {
         Effect.map((rows) => rows.map(toStoredEvent)),
         Effect.mapError(storeError),
       ),
+    head: sql<{ head: string | number }>`select coalesce(max(global_seq), 0) as head from events`.withoutTransform.pipe(
+      Effect.map((rows) => Number(rows[0]?.head ?? 0)),
+      Effect.mapError(storeError),
+    ),
     readAll: ({ after, limit }) =>
       sql<EventRow>`
         select ${eventColumns} from events

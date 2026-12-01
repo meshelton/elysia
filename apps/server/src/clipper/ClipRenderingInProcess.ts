@@ -46,6 +46,11 @@ export interface ChosenTracks {
   readonly game?: AssembledTrack & { readonly width: number; readonly height: number };
   readonly cams: ReadonlyArray<{ readonly track: AssembledTrack; readonly x: number; readonly y: number; readonly w: number }>;
   readonly audio: ReadonlyArray<AssembledTrack>;
+  /**
+   * For a clip with no game picture: the frame to put the cameras on, taken
+   * from the session's game track so the clip matches the rest of the night.
+   */
+  readonly canvas?: { readonly width: number; readonly height: number; readonly fps: number };
 }
 
 /**
@@ -64,8 +69,12 @@ export const chooseTracks = (layout: ClipLayout, tracks: ReadonlyArray<Assembled
     // The clip's frame is the game picture's size, so it has to be known.
     return `track ${gameTrack.trackId} has no picture size, so it cannot be the game picture`;
   }
+  const sessionGame = tracks.find((t) => t.kind === "game" && t.width !== undefined && t.height !== undefined);
   return {
     ...(gameTrack === undefined ? {} : { game: { ...gameTrack, width: gameTrack.width!, height: gameTrack.height! } }),
+    ...(gameTrack === undefined && sessionGame !== undefined
+      ? { canvas: { width: sessionGame.width!, height: sessionGame.height!, fps: sessionGame.fps ?? 30 } }
+      : {}),
     cams: layout.cams.map((cam) => ({ track: byId.get(cam.trackId)!, x: cam.x, y: cam.y, w: cam.w })),
     // A chosen track that recorded no sound adds nothing to the mix; asking
     // ffmpeg for its audio would fail the whole clip.
@@ -89,6 +98,7 @@ export const toRenderRequest = (
       : { game: { ...input(chosen.game), width: chosen.game.width, height: chosen.game.height } }),
     cams: chosen.cams.map((cam) => ({ ...input(cam.track), x: cam.x, y: cam.y, w: cam.w })),
     audio: chosen.audio.map(input),
+    ...(chosen.canvas === undefined ? {} : { canvas: chosen.canvas }),
     outputPath,
   };
 };
@@ -173,6 +183,8 @@ export const makeClipRenderingInProcess = (
       const findClip = (clipId: Id) =>
         Effect.gen(function* () {
           for (let attempt = 1; ; attempt++) {
+            // The request was recorded a moment ago; let the read side see it.
+            yield* readModels.caughtUp;
             const clip = yield* readModels.getClip(clipId);
             if (clip !== undefined) return clip;
             if (attempt >= lookupAttempts) return yield* new CannotRender({ reason: "the clip was not found" });

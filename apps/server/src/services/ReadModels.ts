@@ -70,6 +70,13 @@ export interface ReadModelsShape {
    * timeout rather than hang a request.
    */
   readonly caughtUpTo: (globalSeq: number) => Effect.Effect<void>;
+  /**
+   * Resolves once the projections have applied everything in the log as of
+   * this call. A handler calls it after a command, so that its own answer and
+   * the client's next request both see the change. Like `caughtUpTo`, it
+   * gives up after a short timeout rather than hang a request.
+   */
+  readonly caughtUp: Effect.Effect<void>;
 }
 
 export class ReadModels extends Context.Service<ReadModels, ReadModelsShape>()("SmashClips.ReadModels") {}

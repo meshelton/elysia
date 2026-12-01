@@ -7,7 +7,7 @@ import * as Layer from "effect/Layer";
 import type { MigrationError } from "effect/sql/Migrator";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
-import type { EventStore } from "../services/EventStore.ts";
+import { EventStore } from "../services/EventStore.ts";
 import { ReadModelError, ReadModels, type ReadModelsShape } from "../services/ReadModels.ts";
 import { clipsProjection, getClip, listClips } from "./clips.ts";
 import { migrateReadModels } from "./migrations.ts";
@@ -26,10 +26,11 @@ const readError = <A>(effect: Effect.Effect<A, SqlError>): Effect.Effect<A, Read
   effect.pipe(Effect.mapError((error) => new ReadModelError({ message: error.message })));
 
 /** The reads, given a runner to ask how far the projections are. */
-export const makeReadModels: Effect.Effect<ReadModelsShape, never, SqlClient | ProjectionRunner> = Effect.gen(
+export const makeReadModels: Effect.Effect<ReadModelsShape, never, SqlClient | ProjectionRunner | EventStore> = Effect.gen(
   function* () {
     const sql = yield* SqlClient;
     const runner = yield* ProjectionRunner;
+    const store = yield* EventStore;
     return {
       listSessions: readError(listSessions(sql)),
       getSession: (id) => readError(getSession(sql, id)),
@@ -37,6 +38,12 @@ export const makeReadModels: Effect.Effect<ReadModelsShape, never, SqlClient | P
       getClip: (id) => readError(getClip(sql, id)),
       getPlayerByUser: (userId) => readError(getPlayerByUser(sql, userId)),
       caughtUpTo: (globalSeq) => Effect.asVoid(runner.caughtUpTo(globalSeq, "2 seconds")),
+      // If the log cannot be read there is nothing to wait for; the read that
+      // follows will report the real problem.
+      caughtUp: store.head.pipe(
+        Effect.flatMap((head) => runner.caughtUpTo(head, "2 seconds")),
+        Effect.ignore,
+      ),
     };
   },
 );

@@ -46,9 +46,14 @@ export const even = (n: number): number => {
 };
 
 /** The clip's frame: the game picture's size made even, or the fallback canvas. */
-export const outputSize = (request: Pick<RenderRequest, "game">): { readonly width: number; readonly height: number } =>
+export const outputSize = (
+  request: Pick<RenderRequest, "game" | "canvas">,
+): { readonly width: number; readonly height: number } =>
   request.game === undefined
-    ? { width: fallbackCanvas.width, height: fallbackCanvas.height }
+    ? {
+        width: Math.max(2, even(request.canvas?.width ?? fallbackCanvas.width)),
+        height: Math.max(2, even(request.canvas?.height ?? fallbackCanvas.height)),
+      }
     : { width: Math.max(2, even(request.game.width)), height: Math.max(2, even(request.game.height)) };
 
 /**
@@ -122,7 +127,7 @@ export const buildFfmpegArgs = (
 
   // --- video ---
   if (hasVideo) {
-    const canvas = `color=c=black:s=${frame.width}x${frame.height}:r=${fallbackCanvas.fps}:d=${seconds(duration)}`;
+    const canvas = `color=c=black:s=${frame.width}x${frame.height}:r=${request.canvas?.fps ?? fallbackCanvas.fps}:d=${seconds(duration)}`;
     let picture: string;
     if (request.game === undefined) {
       filters.push(`${canvas}[bg]`);
@@ -194,7 +199,8 @@ export const buildFfmpegArgs = (
     ...(hasVideo
       ? ["-c:v", "libx264", "-preset", settings.preset, "-crf", String(settings.crf), "-pix_fmt", "yuv420p"]
       : ["-vn"]),
-    ...(mixed.length > 0 ? ["-c:a", "aac", "-b:a", settings.audioBitrate] : ["-an"]),
+    // Always stereo: a lone mono mic would otherwise give a mono clip.
+    ...(mixed.length > 0 ? ["-c:a", "aac", "-ac", "2", "-b:a", settings.audioBitrate] : ["-an"]),
     // Put the index at the front of the file, so playback starts before the download ends.
     "-movflags",
     "+faststart",

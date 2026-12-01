@@ -322,13 +322,15 @@ const readModelsFake: ReadModelsShape = {
   getClip: (id) => reading(() => world.clips.get(id)),
   getPlayerByUser: () => Effect.succeed(undefined),
   caughtUpTo: () => Effect.void,
+  caughtUp: Effect.void,
 };
 
 /** What the fake bucket's links look like. Nothing a real key would be mistaken for. */
-const linkTo = (key: string) => `https://media.test/signed/${encodeURIComponent(key)}`;
+const linkTo = (key: string, downloadAs?: string) =>
+  `https://media.test/signed/${encodeURIComponent(key)}${downloadAs === undefined ? "" : `?download=${encodeURIComponent(downloadAs)}`}`;
 
 const mediaFake: MediaStoreShape = {
-  urlFor: (key) => Effect.succeed(linkTo(key)),
+  urlFor: (key, options) => Effect.succeed(linkTo(key, options?.downloadAs)),
   putFile: () => Effect.fail(new MediaStoreError({ message: "not used" })),
   list: (prefix) =>
     Effect.sync(() =>
@@ -617,12 +619,15 @@ describe("clips", () => {
       createdAt: "2026-11-29T21:00:00.000Z",
       createdByUserId: "u-member",
       url: linkTo(`clips/${ids.privateClip}/triple-ko.mp4`),
+      // A second link that saves the file under the clip's title.
+      downloadUrl: linkTo(`clips/${ids.privateClip}/triple-ko.mp4`, "Triple KO.mp4"),
       sizeBytes: 400,
     });
 
     const rendering = await json(await raw("member", "GET", `/api/clips/${ids.renderingClip}`));
     expect(rendering.status).toBe("rendering");
     expect("url" in rendering).toBe(false);
+    expect("downloadUrl" in rendering).toBe(false);
     expect(leaksBucketKeys(rendering)).toBe(false);
     expect(leaksBucketKeys(await (await raw("member", "GET", `/api/clips/${ids.privateClip}`)).json())).toBe(false);
   });
@@ -978,5 +983,23 @@ describe("the sign-in endpoints", () => {
     expect((await fetch(`${baseUrl}/api/authentic`)).status).toBe(404);
     expect((await fetch(`${baseUrl}/nowhere`)).status).toBe(404);
     expect(world.authRequests).toEqual([]);
+  });
+});
+
+describe("changes the contract now declares", () => {
+  it("answers a declared 400 when an admin tries to remove their own admin role", async () => {
+    const tag = await failure("admin", (client) =>
+      client.admin.setRole({ params: { userId: "u-admin" }, payload: { role: "member" } }),
+    );
+    // The typed client recognises it as the endpoint's own error.
+    expect(tag).toBe("BadRequest");
+  });
+
+  it("names the download after the clip's title, safely", async () => {
+    const { downloadName } = await import("../src/http/views.ts");
+    expect(downloadName("Triple KO")).toBe("Triple KO.mp4");
+    expect(downloadName('a/b\\c: "quoted"\n<x>')).toBe("a b c quoted x.mp4");
+    expect(downloadName("???")).toBe("clip.mp4");
+    expect(downloadName("x".repeat(200))).toHaveLength(84);
   });
 });

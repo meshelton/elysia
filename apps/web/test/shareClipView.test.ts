@@ -8,6 +8,11 @@ describe("clipView", () => {
       kind: "ready",
       title: "T",
       url: "https://x/y.mp4",
+      // Without a separate download link, the play link is the fallback.
+      downloadUrl: "https://x/y.mp4",
+    });
+    expect(clipView({ status: "ready", title: "T", url: "https://x/y.mp4", downloadUrl: "https://x/dl" })).toMatchObject({
+      downloadUrl: "https://x/dl",
     });
     expect(clipView({ status: "rendering", title: "T" })).toEqual({ kind: "rendering", title: "T" });
     expect(clipView({ status: "failed", title: "T" })).toEqual({ kind: "failed", title: "T" });
@@ -21,7 +26,7 @@ describe("clipView", () => {
     expect(shouldPoll({ kind: "rendering", title: "T" })).toBe(true);
     for (const kind of ["loading", "notFound", "unreachable"] as const) expect(shouldPoll({ kind })).toBe(false);
     expect(shouldPoll({ kind: "failed", title: "T" })).toBe(false);
-    expect(shouldPoll({ kind: "ready", title: "T", url: "u" })).toBe(false);
+    expect(shouldPoll({ kind: "ready", title: "T", url: "u", downloadUrl: "u" })).toBe(false);
   });
 
   it("names the tab after the clip, and not at all when there is no clip", () => {

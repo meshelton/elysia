@@ -95,6 +95,12 @@ const open = async (detail: SessionDetail = session()) => {
     />,
   );
   await screen.findByRole("heading", { name: detail.title });
+  // The page attaches a player to each video just after the videos appear.
+  // Wait for that, or a test on a busy machine can ask for a player too early.
+  await waitFor(() => {
+    const videos = document.querySelectorAll("video").length;
+    if (players.size < videos) throw new Error(`${players.size} of ${videos} players attached`);
+  });
   return user;
 };
 

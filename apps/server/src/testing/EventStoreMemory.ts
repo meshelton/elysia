@@ -54,6 +54,7 @@ export const makeEventStoreMemory = Effect.gen(function* () {
         log.filter((e) => e.streamId === streamId && e.version > (options?.afterVersion ?? 0)),
       ),
     readAll: ({ after, limit }) => Effect.sync(() => log.filter((e) => e.globalSeq > after).slice(0, limit)),
+    head: Effect.sync(() => log.length),
     appended: Stream.fromPubSub(appended),
   } satisfies EventStoreShape;
 });

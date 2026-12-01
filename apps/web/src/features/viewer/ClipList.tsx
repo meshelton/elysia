@@ -63,7 +63,7 @@ function ClipRow(props: {
                 {playing ? "Close" : "Play"}
                 <span className="viewer-sr"> {clip.title}</span>
               </button>
-              <a href={clip.url} download>
+              <a href={clip.downloadUrl ?? clip.url} download>
                 Download<span className="viewer-sr"> {clip.title}</span>
               </a>
             </>

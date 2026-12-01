@@ -92,7 +92,7 @@ function Body({ view, retry }: { view: ClipView; retry: () => void }) {
           {/* No caption track exists for clips, so there is none to offer. */}
           <video className="share-video" src={view.url} controls playsInline preload="metadata" aria-label={view.title} />
           <p>
-            <a className="share-download" href={view.url} download>
+            <a className="share-download" href={view.downloadUrl} download>
               Download
             </a>
           </p>

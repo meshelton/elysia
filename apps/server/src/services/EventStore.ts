@@ -63,6 +63,9 @@ export interface EventStoreShape {
     readonly limit: number;
   }) => Effect.Effect<ReadonlyArray<StoredEvent>, EventStoreError>;
 
+  /** The `globalSeq` of the newest event in the log, or 0 when the log is empty. */
+  readonly head: Effect.Effect<number, EventStoreError>;
+
   /**
    * Emits whenever events may have been appended, by this process or another.
    * A hint to read again, not a delivery: it can fire spuriously, and a

@@ -126,7 +126,7 @@ export const AdminApi = HttpApiGroup.make("admin")
     HttpApiEndpoint.delete("deleteSession", "/api/admin/sessions/:sessionId", {
       params: sessionId,
       success: HttpApiSchema.NoContent,
-      error: NotFound,
+      error: changeErrors,
     }),
   )
   .add(
@@ -141,7 +141,7 @@ export const AdminApi = HttpApiGroup.make("admin")
     HttpApiEndpoint.delete("deleteClip", "/api/admin/clips/:clipId", {
       params: clipId,
       success: HttpApiSchema.NoContent,
-      error: NotFound,
+      error: changeErrors,
     }),
   )
   .add(HttpApiEndpoint.get("listUsers", "/api/admin/users", { success: Schema.Array(User) }))
@@ -150,7 +150,8 @@ export const AdminApi = HttpApiGroup.make("admin")
       params: { userId: Schema.String },
       payload: Schema.Struct({ role: Role }),
       success: User,
-      error: NotFound,
+      // BadRequest: an admin may not remove their own admin role.
+      error: changeErrors,
     }),
   )
   .add(HttpApiEndpoint.get("listInvites", "/api/admin/invites", { success: Schema.Array(Invite) }))
