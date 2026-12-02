@@ -1,0 +1,21 @@
+{
+  "name": "@smash-clips/relay",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "start": "node src/main.ts",
+    "bundle-page": "esbuild page/client.ts --bundle --format=iife --outfile=page/client.bundle.js"
+  },
+  "dependencies": {
+    "mediasoup": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "esbuild": "catalog:",
+    "mediasoup-client": "catalog:",
+    "playwright-core": "catalog:",
+    "typescript": "catalog:"
+  }
+}

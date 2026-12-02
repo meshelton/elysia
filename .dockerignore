@@ -15,3 +15,5 @@ packages/vision/native
 packages/vision/.spike
 # Not part of any image.
 .github
+# The relay spike's local tooling.
+apps/relay/.tools

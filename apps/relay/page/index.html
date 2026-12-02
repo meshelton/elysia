@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Relay test page</title>
+    <style>
+      body { font: 14px system-ui; margin: 16px; }
+      video { width: 240px; background: #222; margin: 4px; }
+    </style>
+  </head>
+  <body>
+    <h1>Relay test page</h1>
+    <p>
+      Driven by <code>scripts/night.mjs</code> through <code>window.relay</code>. By hand:
+      <code>await relay.join("room", "me"); await relay.publishCameraAndMic(); await relay.watchAll()</code>
+      in the console (add <code>?token=…</code> to the address if the relay's token is not the default).
+    </p>
+    <div id="videos"></div>
+    <script src="/client.bundle.js"></script>
+  </body>
+</html>

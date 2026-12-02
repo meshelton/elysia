@@ -40,3 +40,11 @@ catalog:
   vitest: 5.1.2
   "@types/node": 26.6.11
   openskill: 5.0.1
+  mediasoup: 3.32.2
+  "mediasoup-client": 3.26.0
+  esbuild: 0.28.2
+
+# mediasoup's install script downloads its prebuilt worker binary (D38).
+# Nothing else may run an install script.
+onlyBuiltDependencies:
+  - mediasoup
