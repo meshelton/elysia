@@ -1,0 +1,33 @@
+[package]
+name = "smash-detect-py"
+version = "0.1.0"
+edition = "2021"
+description = "Python bindings for smash-detect: who played which character in each game of a Smash Ultimate recording, and who won"
+publish = false
+
+# A workspace of its own, like smash-detect: built by maturin into a Python
+# wheel, and nothing else in the repository depends on it.
+[workspace]
+
+[lib]
+# Python imports the package `smash_detect` (python/smash_detect), which loads
+# this as `smash_detect._native` (pyproject.toml's module-name). The Rust
+# name differs from both so it does not clash with the smash-detect crate.
+name = "smash_detect_native"
+# cdylib is the Python extension; rlib lets `cargo test` link the Rust code.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# PyO3 0.30.1 is the latest release (crates.io, 2026-10-14). abi3-py310: one
+# extension per platform for every CPython from 3.10 on (the stable ABI).
+pyo3 = { version = "=0.30.1", features = ["abi3-py310"] }
+serde_json = "=1.0.145"
+smash-detect = { path = "../smash-detect" }
+
+[profile.release]
+opt-level = 3
+debug = false
+
+# The tests read video; unoptimised they are slow (as in smash-detect).
+[profile.dev]
+opt-level = 2

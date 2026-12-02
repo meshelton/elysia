@@ -1,0 +1,23 @@
+[build-system]
+# maturin 1.16.0 is the latest release (PyPI, 2026-10-29).
+requires = ["maturin==1.16.0"]
+build-backend = "maturin"
+
+[project]
+name = "smash-detect"
+description = "Reads Super Smash Bros. Ultimate recordings: who played which character in each game, the mode and who won"
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[tool.maturin]
+# Rust extension inside a small Python package (python/smash_detect).
+python-source = "python"
+module-name = "smash_detect._native"
+# Strip symbols: the wheel is smaller and nobody debugs it from Python.
+strip = true

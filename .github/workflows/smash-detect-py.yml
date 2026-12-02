@@ -1,0 +1,125 @@
+# Builds the Python wheels of the Smash detector (crates/smash-detect-py) for
+# Windows x64, macOS arm64 and x64, and Linux x64, and smoke-tests every one
+# on the oldest and newest Python it supports (one abi3 wheel per platform
+# covers both). A tag smash-detect-py-v<version> also publishes them as a
+# GitHub pre-release, for the clip site's uploader to install by URL.
+name: smash-detect (Python wheels)
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["smash-detect-py-v*"]
+    # Path filters are not applied to tag pushes; they are to branch pushes.
+    paths:
+      - "crates/smash-detect/**"
+      - "crates/smash-detect-py/**"
+      - ".github/workflows/smash-detect-py.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04, target: x86_64 }
+          - { name: windows-x64, os: windows-2025, target: x64 }
+          - { name: macos-arm64, os: macos-15, target: aarch64 }
+          - { name: macos-x64, os: macos-15-intel, target: x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tag matches the crate's version
+        if: startsWith(github.ref, 'refs/tags/smash-detect-py-v')
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' crates/smash-detect-py/Cargo.toml | cut -d'"' -f2)
+          test "${GITHUB_REF_NAME}" = "smash-detect-py-v${version}"
+      - name: Wheel
+        uses: PyO3/maturin-action@v1.51.0
+        with:
+          working-directory: crates/smash-detect-py
+          maturin-version: "1.16.0"
+          rust-toolchain: "1.94.0"
+          target: ${{ matrix.target }}
+          # Linux: built in the manylinux_2_28 container (glibc 2.28 and
+          # newer, so any current distribution).
+          manylinux: "2_28"
+          args: --release --locked --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.name }}
+          path: crates/smash-detect-py/dist/*.whl
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { name: linux-x64, os: ubuntu-24.04 }
+          - { name: windows-x64, os: windows-2025 }
+          - { name: macos-arm64, os: macos-15 }
+          - { name: macos-x64, os: macos-15-intel }
+        python: ["3.10", "3.14"]
+    runs-on: ${{ matrix.platform.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: crates/smash-detect-py/tests
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-${{ matrix.platform.name }}
+          path: dist
+      - name: ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: command -v ffmpeg || brew install ffmpeg
+      - name: ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress }
+      - name: Install the wheel
+        shell: bash
+        run: python -m pip install --no-index --find-links dist smash-detect
+      - name: Smoke test
+        shell: bash
+        # From outside the source tree, so the installed package is imported.
+        working-directory: ${{ runner.temp }}
+        run: |
+          ffmpeg -version | head -1
+          python -I "$GITHUB_WORKSPACE/crates/smash-detect-py/tests/smoke.py" "$GITHUB_WORKSPACE/crates/smash-detect-py/tests/fixture.mp4"
+          python -I -m smash_detect labels
+
+  release:
+    needs: smoke
+    if: startsWith(github.ref, 'refs/tags/smash-detect-py-v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist
+          merge-multiple: true
+      - name: Pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -l dist
+          gh release create "$GITHUB_REF_NAME" dist/*.whl --repo "$GITHUB_REPOSITORY" --prerelease \
+            --target "$GITHUB_SHA" --title "smash-detect for Python ${GITHUB_REF_NAME#smash-detect-py-v}" \
+            --notes "Python wheels of the Smash detector (crates/smash-detect-py), one per platform, for CPython 3.10 and newer. Needs ffmpeg on the PATH. See crates/smash-detect-py/README.md."
