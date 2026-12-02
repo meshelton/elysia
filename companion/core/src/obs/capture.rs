@@ -90,6 +90,9 @@ pub struct CapturePlan {
     pub video_kind: String,
     pub picker: Picker,
     pub audio: Audio,
+    /// Linux under X11: OBS's screen capture, for when its window capture
+    /// has no picture (see `crate::obs::picture`). `None` elsewhere.
+    pub screen_kind: Option<String>,
 }
 
 /// The input kind with this id in OBS's list. Kinds are listed with a
@@ -111,7 +114,7 @@ pub fn plan(os: Os, kinds: &[String], macos_major: Option<u32>) -> Result<Captur
                 Some(kind) => Audio::Separate { kind },
                 None => Audio::Unavailable { why: "This Windows is too old for OBS to capture one application's sound (it needs Windows 10 version 2004 or newer).".into() },
             };
-            Ok(CapturePlan { os, video_kind, picker: Picker::List { property: "window".into() }, audio })
+            Ok(CapturePlan { os, video_kind, picker: Picker::List { property: "window".into() }, audio, screen_kind: None })
         }
         Os::MacOs => {
             // ScreenCaptureKit, `plugins/mac-capture/mac-sck-video-capture.m`,
@@ -126,7 +129,7 @@ pub fn plan(os: Os, kinds: &[String], macos_major: Option<u32>) -> Result<Captur
             } else {
                 Audio::Unavailable { why: "OBS can capture an application's sound from macOS 13.".into() }
             };
-            Ok(CapturePlan { os, video_kind, picker: Picker::List { property: "window".into() }, audio })
+            Ok(CapturePlan { os, video_kind, picker: Picker::List { property: "window".into() }, audio, screen_kind: None })
         }
         Os::Linux => {
             // OBS 33 has no built-in way to capture one application's sound
@@ -146,14 +149,16 @@ pub fn plan(os: Os, kinds: &[String], macos_major: Option<u32>) -> Result<Captur
             };
             if let Some(video_kind) = find_kind(kinds, "xcomposite_input") {
                 // `plugins/linux-capture/xcomposite-input.c`.
-                return Ok(CapturePlan { os, video_kind, picker: Picker::List { property: "capture_window".into() }, audio });
+                // `plugins/linux-capture/xshm-input.c`, listed as `xshm_input_v2`.
+                let screen_kind = find_kind(kinds, "xshm_input");
+                return Ok(CapturePlan { os, video_kind, picker: Picker::List { property: "capture_window".into() }, audio, screen_kind });
             }
             // Qt on Wayland: only the portal captures exist
             // (`plugins/linux-pipewire/screencast-portal.c`).
             let video_kind = find_kind(kinds, "pipewire-window-capture-source")
                 .or_else(|| find_kind(kinds, "pipewire-screen-capture-source"))
                 .ok_or("This OBS has no window capture.")?;
-            Ok(CapturePlan { os, video_kind, picker: Picker::SystemDialog, audio })
+            Ok(CapturePlan { os, video_kind, picker: Picker::SystemDialog, audio, screen_kind: None })
         }
     }
 }
@@ -185,6 +190,15 @@ impl CapturePlan {
             (Os::Linux, Picker::List { .. }) => json!({ "capture_window": target, "show_cursor": true }),
             (Os::Linux, Picker::SystemDialog) => json!({}),
         }
+    }
+
+    /// Settings for OBS's screen capture on one screen (a value from its
+    /// `screen` list). Its default, -1, is "select a display" and shows
+    /// nothing. The part of the screen that is sent is cut out with the
+    /// scene item's crop, not with the input's own `cut_*` settings, so the
+    /// same request also scales it to fill the picture.
+    pub fn screen_settings(&self, screen: &Value) -> Value {
+        json!({ "screen": screen, "show_cursor": true })
     }
 
     /// Settings for the separate audio input, for the same window.

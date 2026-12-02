@@ -23,6 +23,7 @@ use crate::obs::capture::{Audio, Target};
 use crate::obs::director::{Director, Health, ObsError};
 use crate::obs::files::{self, Selection, StreamSettings};
 use crate::obs::install::{self, ObsInstall};
+use crate::obs::picture::{self, Picture, Rect};
 use crate::obs::ws::{ObsClient, WsError};
 use crate::obs::{wsconfig, Version};
 use crate::site::{CompanionFeed, FeedState, SiteClient, SiteError};
@@ -46,6 +47,9 @@ pub struct Options {
     pub site_poll: Duration,
     /// How long OBS gets to answer one request.
     pub obs_timeout: Duration,
+    /// How long OBS gets to show a picture of the window once it is picked,
+    /// before the companion concludes it cannot draw it.
+    pub picture_patience: Duration,
 }
 
 impl Default for Options {
@@ -56,6 +60,7 @@ impl Default for Options {
             live_patience: Duration::from_secs(30),
             site_poll: Duration::from_secs(5),
             obs_timeout: Duration::from_secs(10),
+            picture_patience: Duration::from_secs(3),
         }
     }
 }
@@ -115,6 +120,24 @@ pub enum EndReason {
     StreamLost,
 }
 
+/// What OBS is sending of the game's picture, looked at every tick
+/// (`crate::obs::picture`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Seen {
+    /// `None` when this OBS will not say.
+    pub state: Option<Picture>,
+    /// The picture changed since the look before.
+    pub moving: bool,
+    /// What the person should know: the feed is black, or it shows a part
+    /// of the screen in place of the window.
+    pub note: Option<String>,
+}
+
+const NO_PICTURE: &str = "OBS is getting no picture from this window, so the feed is black. If the window is minimized, bring it back. If it is not, OBS cannot capture windows with this computer's graphics driver.";
+const BLACK_PICTURE: &str = "The picture OBS is sending is black right now.";
+const SCREEN_PART: &str = "OBS cannot capture this window by itself on this computer, so the feed shows the part of the screen the window is on. Keep the game in front of other windows.";
+
 /// What to show. Serialized as `{ "phase": "live", … }` for the window.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "phase", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -126,7 +149,8 @@ pub enum Status {
     /// `audio` is whether the game's sound is being sent right now. When it
     /// was wanted and is not, `audio_note` says why, and `sound_apps` lists
     /// the applications playing sound for the person to pick the game from.
-    Live { feed: FeedInfo, target: String, audio: bool, audio_note: Option<String>, sound_apps: Vec<String>, health: Health },
+    /// `picture` is what OBS has of the game's picture right now.
+    Live { feed: FeedInfo, target: String, audio: bool, audio_note: Option<String>, sound_apps: Vec<String>, picture: Seen, health: Health },
     Ended { reason: EndReason, message: String },
     Failed { message: String },
 }
@@ -163,6 +187,16 @@ struct Session {
     /// Why this machine cannot send the game's sound, if it cannot.
     no_sound: Option<String>,
     sound: GameSound,
+    /// The X window whose place on the screen is shown, while the feed
+    /// shows a part of the screen in place of the window.
+    followed: Option<u64>,
+    /// The fingerprint of the picture at the last look.
+    last_print: Option<u64>,
+}
+
+/// Where an X window is and whether it can be seen, from `xwininfo`.
+fn window_place(sys: &dyn System, id: u64) -> Option<(Rect, bool)> {
+    sys.run("xwininfo", &["-id", &id.to_string()]).filter(|ran| ran.ok).and_then(|ran| picture::parse_xwininfo(&ran.out))
 }
 
 impl Session {
@@ -190,10 +224,52 @@ impl Session {
         }
     }
 
+    /// After the capture is pointed at the window: does OBS have a picture
+    /// of it? On Linux under X11, when it has none, the capture is swapped
+    /// for the part of the screen the window is on. Nothing is swapped for
+    /// a window that cannot be seen (a minimized one has no picture on any
+    /// machine), nor in a Wayland session, where OBS's screen capture sees
+    /// a black screen.
+    fn frame_picture(&mut self, sys: &dyn System, target: &Target, patience: Duration) -> Result<(), ObsError> {
+        if self.director.await_picture(patience)? {
+            return Ok(());
+        }
+        let wayland = sys.env("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty()) || sys.env("XDG_SESSION_TYPE").as_deref() == Some("wayland");
+        if sys.os() != Os::Linux || wayland || self.director.plan().screen_kind.is_none() {
+            return Ok(());
+        }
+        let Some(id) = picture::x_window_id(&target.value) else { return Ok(()) };
+        let Some((place, true)) = window_place(sys, id) else { return Ok(()) };
+        if self.director.capture_screen_part(target, place)? {
+            self.followed = Some(id);
+            self.director.await_picture(patience)?;
+        }
+        Ok(())
+    }
+
+    /// One look at the picture being sent. While a part of the screen is
+    /// shown, this is also what moves the cut when the window has moved.
+    fn tend_picture(&mut self, sys: &dyn System) -> Seen {
+        if let Some((place, _)) = self.followed.and_then(|id| window_place(sys, id)) {
+            let _ = self.director.follow_window(place);
+        }
+        let Ok(Some(look)) = self.director.look() else { return Seen::default() };
+        let moving = look.picture == Picture::Showing && self.last_print.is_some_and(|print| print != look.print);
+        self.last_print = Some(look.print);
+        let note = match look.picture {
+            Picture::None => Some(NO_PICTURE),
+            Picture::Black => Some(BLACK_PICTURE),
+            Picture::Showing if self.director.shows_screen_part() => Some(SCREEN_PART),
+            Picture::Showing => None,
+        };
+        Seen { state: Some(look.picture), moving, note: note.map(str::to_string) }
+    }
+
     /// Points the capture at the window, sets up the game's sound, and
     /// starts the stream.
-    fn put_on_air(&mut self, sys: &dyn System, target: &Target, audio: bool, sound_app: Option<String>, patience: Duration) -> Result<(), ObsError> {
+    fn put_on_air(&mut self, sys: &dyn System, target: &Target, audio: bool, sound_app: Option<String>, patience: Duration, picture_patience: Duration) -> Result<(), ObsError> {
         let own = self.director.capture(target, audio)?;
+        self.frame_picture(sys, target, picture_patience)?;
         let linux = matches!(self.director.plan().audio, Audio::GameSink { .. } | Audio::PipewireApp { .. });
         if !linux || !audio {
             self.sound = GameSound::Settled { on: own, note: None };
@@ -349,7 +425,7 @@ impl Machine {
         // Whether this machine can get at the game's sound, asked once.
         let no_sound = matches!(director.plan().audio, Audio::GameSink { .. }).then(|| sound::unavailable(self.sys.as_ref())).flatten();
         let sound = GameSound::Settled { on: false, note: None };
-        let mut session = Box::new(Session { site, feed, info, director, obs, last_site_poll: Instant::now(), no_sound, sound });
+        let mut session = Box::new(Session { site, feed, info, director, obs, last_site_poll: Instant::now(), no_sound, sound, followed: None, last_print: None });
         match session.director.targets() {
             Ok(targets) => self.choose(session, targets),
             Err(error) => self.lost_obs(session, error, Vec::new()),
@@ -423,10 +499,11 @@ impl Machine {
 
     fn go_live(&mut self, mut session: Box<Session>, target: Target, audio: bool, sound_app: Option<String>) -> State {
         self.show(Status::Working { step: Step::GoingLive, feed: Some(session.info.clone()) });
-        match session.put_on_air(self.sys.as_ref(), &target, audio, sound_app, self.options.live_patience) {
+        match session.put_on_air(self.sys.as_ref(), &target, audio, sound_app, self.options.live_patience, self.options.picture_patience) {
             Ok(()) => {
                 let (audio, audio_note, sound_apps) = session.tend_sound(self.sys.as_ref());
-                self.show(Status::Live { feed: session.info.clone(), target: target.label.clone(), audio, audio_note, sound_apps, health: Health { connected: true, ..Health::default() } });
+                let picture = session.tend_picture(self.sys.as_ref());
+                self.show(Status::Live { feed: session.info.clone(), target: target.label.clone(), audio, audio_note, sound_apps, picture, health: Health { connected: true, ..Health::default() } });
                 State::Live(session, target.label)
             }
             Err(error) => {
@@ -449,7 +526,8 @@ impl Machine {
             return self.end(session, EndReason::NightOver, false);
         }
         let (audio, audio_note, sound_apps) = session.tend_sound(self.sys.as_ref());
-        self.show(Status::Live { feed: session.info.clone(), target: target.clone(), audio, audio_note, sound_apps, health });
+        let picture = session.tend_picture(self.sys.as_ref());
+        self.show(Status::Live { feed: session.info.clone(), target: target.clone(), audio, audio_note, sound_apps, picture, health });
         State::Live(session, target)
     }
 
@@ -573,7 +651,7 @@ mod tests {
     }
 
     fn fast() -> Options {
-        Options { obs_start_patience: Duration::from_secs(5), live_patience: Duration::from_secs(5), site_poll: Duration::ZERO, ..Options::default() }
+        Options { obs_start_patience: Duration::from_secs(5), live_patience: Duration::from_secs(5), site_poll: Duration::ZERO, picture_patience: Duration::from_millis(250), ..Options::default() }
     }
 
     fn system(home: &std::path::Path) -> FakeSystem {
@@ -1061,17 +1139,111 @@ mod tests {
             audio: false,
             audio_note: Some("why".into()),
             sound_apps: vec!["Firefox".into()],
+            picture: Seen { state: Some(Picture::Black), moving: false, note: Some("black".into()) },
             health: Health { connected: true, reconnecting: false, bitrate_kbps: 7950, dropped_frames: 2, total_frames: 600, seconds: 10 },
         };
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["phase"], "live");
         assert_eq!(value["audioNote"], "why");
         assert_eq!(value["soundApps"], json!(["Firefox"]));
+        assert_eq!(value["picture"], json!({ "state": "black", "moving": false, "note": "black" }));
         assert_eq!(value["feed"]["ownerName"], "Sam");
         assert_eq!(value["health"]["bitrateKbps"], 7950);
         assert_eq!(serde_json::to_value(Status::Working { step: Step::StartingObs, feed: None }).unwrap(), json!({ "phase": "working", "step": "startingObs", "feed": null }));
         assert_eq!(serde_json::to_value(Status::ConfirmSite { host: "a".into(), origin: "https://a".into() }).unwrap()["phase"], "confirmSite");
         assert_eq!(serde_json::to_value(Status::Choose { feed: FeedInfo { label: "x".into(), owner_name: "y".into(), site_host: "z".into() }, targets: vec![], audio_note: None }).unwrap()["audioNote"], Value::Null);
+    }
+
+    /// What `xwininfo -id 4194311` prints for a window at this place.
+    fn xwininfo(x: i64, y: i64, state: &str) -> String {
+        format!("\nxwininfo: Window id: 0x400007 \"Factorio\"\n\n  Absolute upper-left X:  {x}\n  Absolute upper-left Y:  {y}\n  Width: 1280\n  Height: 720\n  Map State: {state}\n")
+    }
+
+    fn live_picture(status: &Status) -> Seen {
+        let Status::Live { picture, .. } = status else { panic!("not live: {status:?}") };
+        picture.clone()
+    }
+
+    #[test]
+    fn a_feed_obs_can_draw_says_nothing_about_its_picture_and_notices_it_moving() {
+        let mut world = world();
+        world.approve_site();
+        world.machine.handle(Input::Link(world.site.link()));
+        let first = live_picture(&world.pick_first());
+        assert_eq!(first, Seen { state: Some(Picture::Showing), moving: false, note: None });
+        assert_eq!(world.obs().inputs[crate::obs::capture::VIDEO_INPUT].kind, "xcomposite_input");
+        assert!(live_picture(&world.machine.handle(Input::Tick).clone()).moving);
+
+        // A picture that stands still is not a fault and is not remarked on.
+        world.obs.lock().unwrap().as_ref().unwrap().change(|s| s.still = true);
+        world.machine.handle(Input::Tick);
+        assert_eq!(live_picture(&world.machine.handle(Input::Tick).clone()), Seen { state: Some(Picture::Showing), moving: false, note: None });
+
+        // A black one is said.
+        world.obs.lock().unwrap().as_ref().unwrap().change(|s| s.level = 0);
+        let black = live_picture(&world.machine.handle(Input::Tick).clone());
+        assert_eq!((black.state, black.note.as_deref()), (Some(Picture::Black), Some(BLACK_PICTURE)));
+    }
+
+    #[test]
+    fn a_window_obs_cannot_draw_goes_out_as_the_part_of_the_screen_it_is_on() {
+        let place = Arc::new(Mutex::new(xwininfo(320, 180, "IsViewable")));
+        let answers = place.clone();
+        let mut world = world_with(
+            move |sys| sys.on_run(move |line| (line == "xwininfo -id 4194311").then(|| crate::system::Ran { ok: true, out: answers.lock().unwrap().clone() })),
+            |obs| obs.change(|s| s.pictureless = vec!["xcomposite_input".into()]),
+        );
+        world.approve_site();
+        world.machine.handle(Input::Link(world.site.link()));
+        let seen = live_picture(&world.pick_first());
+        assert_eq!((seen.state, seen.note.as_deref()), (Some(Picture::Showing), Some(SCREEN_PART)));
+        let obs = world.obs();
+        assert_eq!(obs.inputs[crate::obs::capture::VIDEO_INPUT].kind, "xshm_input_v2");
+        let crop = |obs: &crate::testkit::ObsState| {
+            let t = &obs.transforms.last().unwrap()["sceneItemTransform"];
+            (t["cropLeft"].as_i64().unwrap(), t["cropTop"].as_i64().unwrap(), t["cropRight"].as_i64().unwrap(), t["cropBottom"].as_i64().unwrap())
+        };
+        assert_eq!(crop(&obs), (320, 180, 320, 180));
+        assert!(obs.streaming);
+
+        // The person drags the window: the next tick moves the cut.
+        *place.lock().unwrap() = xwininfo(0, 0, "IsViewable");
+        world.machine.handle(Input::Tick);
+        assert_eq!(crop(&world.obs()), (0, 0, 640, 360));
+    }
+
+    #[test]
+    fn a_feed_with_no_picture_goes_live_and_says_so() {
+        // No `xwininfo` on this machine: the window's place is not known.
+        let mut world = world_with(|sys| sys, |obs| obs.change(|s| s.pictureless = vec!["xcomposite_input".into()]));
+        world.approve_site();
+        world.machine.handle(Input::Link(world.site.link()));
+        let seen = live_picture(&world.pick_first());
+        assert_eq!((seen.state, seen.moving, seen.note.as_deref()), (Some(Picture::None), false, Some(NO_PICTURE)));
+        assert_eq!(world.obs().inputs[crate::obs::capture::VIDEO_INPUT].kind, "xcomposite_input");
+        assert!(world.obs().streaming);
+
+        // The picture arrives (the window is brought back): the note goes.
+        world.obs.lock().unwrap().as_ref().unwrap().change(|s| s.pictureless.clear());
+        assert_eq!(live_picture(&world.machine.handle(Input::Tick).clone()).note, None);
+    }
+
+    #[test]
+    fn nothing_is_swapped_for_a_minimized_window_or_in_a_wayland_session() {
+        for (state, wayland) in [("IsUnMapped", false), ("IsViewable", true)] {
+            let mut world = world_with(
+                move |sys| {
+                    let sys = sys.with_run("xwininfo -id 4194311", true, &xwininfo(320, 180, state));
+                    if wayland { sys.with_env("WAYLAND_DISPLAY", "wayland-1") } else { sys }
+                },
+                |obs| obs.change(|s| s.pictureless = vec!["xcomposite_input".into()]),
+            );
+            world.approve_site();
+            world.machine.handle(Input::Link(world.site.link()));
+            let seen = live_picture(&world.pick_first());
+            assert_eq!(seen.state, Some(Picture::None), "{state} {wayland}");
+            assert_eq!(world.obs().inputs[crate::obs::capture::VIDEO_INPUT].kind, "xcomposite_input");
+        }
     }
 
     #[test]

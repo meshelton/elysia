@@ -26,7 +26,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 MODE=${1:-offer}
 DOCKER="docker --context default"
-IMAGE=sc-companion-obs
+# SC_COMPANION_IMAGE names the image, for a second checkout that must not
+# replace the first one's.
+IMAGE=${SC_COMPANION_IMAGE:-sc-companion-obs}
 NET=sc-companion-net
 LK_CLI=livekit/livekit-cli:v2.20.1
 

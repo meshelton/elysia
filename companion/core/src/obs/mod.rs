@@ -12,6 +12,7 @@ pub mod director;
 pub mod files;
 pub mod ini;
 pub mod install;
+pub mod picture;
 pub mod ws;
 pub mod wsconfig;
 

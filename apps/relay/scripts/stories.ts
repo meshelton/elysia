@@ -31,6 +31,7 @@ import {
   openRoom,
   pageToken,
   person,
+  pictureOf,
   probe,
   removePeer,
   SAMPLE_OFFER,
@@ -816,7 +817,7 @@ const obs = async (api: StandInApi) => {
   execFileSync("chmod", ["-R", "a+rX", dir]);
   const container = spawn(
     "docker",
-    ["--context", "default", "run", "--rm", "--name", `${settings.container}-obs`, "--network", "host", "-v", `${staged}:/companion:ro`, "-e", `WHIP_URL=${whipUrl()}`, "-e", `WHIP_KEY=${await whipToken(room, "user-alice", "alice", feedId, "Test Game")}`, "sc-companion-obs"],
+    ["--context", "default", "run", "--rm", "--name", `${settings.container}-obs`, "--network", "host", "-v", `${staged}:/companion:ro`, "-e", `WHIP_URL=${whipUrl()}`, "-e", `WHIP_KEY=${await whipToken(room, "user-alice", "alice", feedId, "Test Game")}`, process.env["SC_COMPANION_IMAGE"] ?? "sc-companion-obs"],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
   let output = "";
@@ -842,6 +843,8 @@ const obs = async (api: StandInApi) => {
   }
   const code = await exited(container);
   const verdict = output.slice(output.lastIndexOf("=== verdict"));
+  // What the companion said of the picture, and whether OBS could draw the window itself.
+  console.log(output.split("\n").filter((l) => /^picture: |^window capture refused/.test(l)).map((l) => `    ${l}`).join("\n"));
   console.log(verdict.split("\n").map((l) => `    ${l}`).join("\n"));
   check("every one of the companion's own checks passed", code === 0 && !/^FAIL/m.test(verdict), `exit ${code}`);
   check("OBS stopping ended the feed's tracks (stopped)", (await api.waitFor("track-ended", (c) => c.trackId === started.track.id, 20)).reason === "stopped");
@@ -853,6 +856,10 @@ const obs = async (api: StandInApi) => {
   const spacing = keyframes.slice(1).map((t, i) => t - keyframes[i]!);
   check("OBS's picture and sound are files without a decode error", files.length === 2 && files.every((f) => f.info.decodeErrors === 0 && f.info.frames > 500), files.map((f) => `${f.info.codec} ${f.info.frames} frames`).join(", "));
   console.log(`    ${picture?.info.width}x${picture?.info.height}; ${keyframes.length} keyframes, ${Math.min(...spacing).toFixed(3)} to ${Math.max(...spacing).toFixed(3)} s apart`);
+  // The right size, rate and keyframes say nothing about what is in the picture: D45's was black throughout.
+  const seen = picture ? pictureOf(picture.path) : { samples: 0, lit: 0, changed: 0, brightest: 0 };
+  check("the recorded picture is not black: nine in ten of its seconds show something", seen.samples > 10 && seen.lit >= seen.samples * 0.9, `${seen.lit} of ${seen.samples} sampled frames lit, brightest level ${seen.brightest}`);
+  check("and it moves: nine in ten of its seconds differ from the one before", seen.changed >= (seen.samples - 1) * 0.9, `${seen.changed} of ${seen.samples - 1} changes`);
   bob.kill();
 };
 

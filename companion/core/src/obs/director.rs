@@ -5,6 +5,7 @@
 //! `docs/generated/protocol.md`.
 
 use super::capture::{self, Audio, CapturePlan, Picker, Target, AUDIO_INPUT, VIDEO_INPUT};
+use super::picture::{self, Crop, Look, Picture, Rect, LOOK_SIZE};
 use super::files::{Selection, StreamSettings, SCENE_NAME};
 use super::ws::{status, ObsClient, WsError};
 use super::{Version, OLDEST_OBS};
@@ -72,6 +73,9 @@ pub struct Director {
     scene_item: u64,
     /// Bytes sent at the last look, for the bitrate.
     last_bytes: Option<(Instant, u64)>,
+    /// Set while the feed shows a part of the screen instead of the window
+    /// itself: the screens OBS listed, and where the window was last put.
+    screen_part: Option<(Vec<(Value, Rect)>, Rect)>,
 }
 
 /// How long to keep asking an OBS that is still loading.
@@ -153,7 +157,7 @@ impl Director {
             // Quiet until something is picked.
             client.call("SetInputMute", json!({ "inputName": VIDEO_INPUT, "inputMuted": true }))?;
         }
-        Ok(Director { client, plan, scene_item, last_bytes: None })
+        Ok(Director { client, plan, scene_item, last_bytes: None, screen_part: None })
     }
 
     fn ready_call(client: &mut ObsClient, request: &str, deadline: Instant) -> Result<Value, ObsError> {
@@ -224,17 +228,7 @@ impl Director {
     pub fn capture(&mut self, target: &Target, want_audio: bool) -> Result<bool, ObsError> {
         let settings = self.plan.video_settings(&target.value);
         self.client.call("SetInputSettings", json!({ "inputName": VIDEO_INPUT, "inputSettings": settings }))?;
-
-        // Fit the window inside the picture whatever its size
-        // (`SetSceneItemTransform`; bounds types are libobs's `obs_bounds_type`).
-        let video = self.client.call("GetVideoSettings", Value::Null)?;
-        let transform = json!({
-            "positionX": 0, "positionY": 0,
-            "boundsType": "OBS_BOUNDS_SCALE_INNER", "boundsAlignment": 0,
-            "boundsWidth": video["baseWidth"].as_u64().unwrap_or(1920),
-            "boundsHeight": video["baseHeight"].as_u64().unwrap_or(1080),
-        });
-        self.client.call("SetSceneItemTransform", json!({ "sceneName": SCENE_NAME, "sceneItemId": self.scene_item, "sceneItemTransform": transform }))?;
+        self.fit(None)?;
 
         match self.plan.audio.clone() {
             Audio::Separate { kind } => {
@@ -256,6 +250,108 @@ impl Director {
             }
             Audio::Unavailable { .. } => Ok(false),
         }
+    }
+
+    /// Fits the capture inside the picture whatever its size, after cutting
+    /// `crop` off its sides (`SetSceneItemTransform`; bounds types are
+    /// libobs's `obs_bounds_type`).
+    fn fit(&mut self, crop: Option<Crop>) -> Result<(), ObsError> {
+        let video = self.client.call("GetVideoSettings", Value::Null)?;
+        let crop = crop.unwrap_or(Crop { left: 0, top: 0, right: 0, bottom: 0 });
+        let transform = json!({
+            "positionX": 0, "positionY": 0,
+            "cropLeft": crop.left, "cropTop": crop.top, "cropRight": crop.right, "cropBottom": crop.bottom,
+            "boundsType": "OBS_BOUNDS_SCALE_INNER", "boundsAlignment": 0,
+            "boundsWidth": video["baseWidth"].as_u64().unwrap_or(1920),
+            "boundsHeight": video["baseHeight"].as_u64().unwrap_or(1080),
+        });
+        self.client.call("SetSceneItemTransform", json!({ "sceneName": SCENE_NAME, "sceneItemId": self.scene_item, "sceneItemTransform": transform }))?;
+        Ok(())
+    }
+
+    /// Whether OBS can draw the capture: a source it cannot draw has no
+    /// size, and that is the only place OBS says so.
+    pub fn has_picture(&mut self) -> Result<bool, ObsError> {
+        let answer = self.client.call("GetSceneItemTransform", json!({ "sceneName": SCENE_NAME, "sceneItemId": self.scene_item }))?;
+        let side = |name: &str| answer["sceneItemTransform"][name].as_f64().unwrap_or(0.0);
+        Ok(side("sourceWidth") >= 1.0 && side("sourceHeight") >= 1.0)
+    }
+
+    /// Waits a short while for the capture to have a picture. A capture
+    /// that works has one within a frame or two of being pointed.
+    pub fn await_picture(&mut self, patience: Duration) -> Result<bool, ObsError> {
+        let deadline = Instant::now() + patience;
+        loop {
+            if self.has_picture()? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// One look at what is being sent: a small screenshot of the scene.
+    /// `Ok(None)` when this OBS will not say (it cannot make the screenshot).
+    pub fn look(&mut self) -> Result<Option<Look>, ObsError> {
+        if !self.has_picture()? {
+            return Ok(Some(Look { picture: Picture::None, brightest: 0, print: 0 }));
+        }
+        let request = json!({ "sourceName": SCENE_NAME, "imageFormat": "bmp", "imageWidth": LOOK_SIZE.0, "imageHeight": LOOK_SIZE.1 });
+        match self.client.call("GetSourceScreenshot", request) {
+            Ok(answer) => Ok(answer["imageData"].as_str().and_then(picture::data_uri_bytes).and_then(|bytes| picture::look_at(&bytes))),
+            Err(WsError::Refused { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Whether the feed shows a part of the screen in place of the window.
+    pub fn shows_screen_part(&self) -> bool {
+        self.screen_part.is_some()
+    }
+
+    /// Swaps the window capture for OBS's screen capture, cut down to where
+    /// the window is: for a machine on which OBS cannot draw the window
+    /// itself (`crate::obs::picture`). Answers false, with the window capture
+    /// back in place, when this OBS has no screen capture or the window is
+    /// on none of its screens.
+    pub fn capture_screen_part(&mut self, target: &Target, window: Rect) -> Result<bool, ObsError> {
+        let Some(kind) = self.plan.screen_kind.clone() else { return Ok(false) };
+        Self::remove_input(&mut self.client, VIDEO_INPUT)?;
+        let created = Self::create_input(&mut self.client, VIDEO_INPUT, &kind, json!({ "show_cursor": true }))?;
+        self.scene_item = created["sceneItemId"].as_u64().unwrap_or(0);
+        // This list holds numbers, so asking for it is safe (see `capture`).
+        let listed = self.client.call("GetInputPropertiesListPropertyItems", json!({ "inputName": VIDEO_INPUT, "propertyName": "screen" }))?;
+        let screens = picture::parse_screens(listed["propertyItems"].as_array().map(Vec::as_slice).unwrap_or_default());
+        let Some((screen, crop)) = picture::region_of(window, &screens) else {
+            // Back to the window capture, which starts drawing by itself if
+            // whatever kept it from drawing goes away.
+            Self::remove_input(&mut self.client, VIDEO_INPUT)?;
+            let created = Self::create_input(&mut self.client, VIDEO_INPUT, &self.plan.video_kind.clone(), self.plan.video_settings(&target.value))?;
+            self.scene_item = created["sceneItemId"].as_u64().unwrap_or(0);
+            self.fit(None)?;
+            return Ok(false);
+        };
+        self.client.call("SetInputSettings", json!({ "inputName": VIDEO_INPUT, "inputSettings": self.plan.screen_settings(&screen) }))?;
+        self.fit(Some(crop))?;
+        self.screen_part = Some((screens, window));
+        Ok(true)
+    }
+
+    /// While a part of the screen is shown: the window is now at `window`.
+    /// Moves the cut with it. Nothing happens when it has not moved.
+    pub fn follow_window(&mut self, window: Rect) -> Result<(), ObsError> {
+        let Some((screens, last)) = self.screen_part.clone() else { return Ok(()) };
+        if last == window {
+            return Ok(());
+        }
+        if let Some((screen, crop)) = picture::region_of(window, &screens) {
+            self.client.call("SetInputSettings", json!({ "inputName": VIDEO_INPUT, "inputSettings": self.plan.screen_settings(&screen) }))?;
+            self.fit(Some(crop))?;
+            self.screen_part = Some((screens, window));
+        }
+        Ok(())
     }
 
     /// Records a sound device that holds the game's sound and nothing else
@@ -541,6 +637,78 @@ mod tests {
         let target = director.targets().unwrap().remove(0);
         director.capture(&target, false).unwrap();
         assert!(matches!(director.start(Duration::from_secs(5)), Err(ObsError::DidNotStart(_))));
+    }
+
+    #[test]
+    fn a_capture_obs_can_draw_has_a_picture_and_a_look_tells_black_from_moving() {
+        let obs = FakeObs::start(None);
+        let mut director = Director::prepare(connect(&obs), Os::Linux, None, &settings()).unwrap();
+        // Before a window is picked there is nothing to draw.
+        assert!(!director.has_picture().unwrap());
+        assert_eq!(director.look().unwrap().unwrap().picture, Picture::None);
+
+        let target = director.targets().unwrap().remove(0);
+        director.capture(&target, false).unwrap();
+        assert!(director.await_picture(Duration::from_secs(1)).unwrap());
+        let (first, second) = (director.look().unwrap().unwrap(), director.look().unwrap().unwrap());
+        assert_eq!(first.picture, Picture::Showing);
+        assert_ne!(first.print, second.print, "the fake's picture moves");
+
+        obs.change(|s| s.still = true);
+        let (first, second) = (director.look().unwrap().unwrap(), director.look().unwrap().unwrap());
+        assert_eq!(first.print, second.print);
+
+        obs.change(|s| s.level = 0);
+        assert_eq!(director.look().unwrap().unwrap().picture, Picture::Black);
+    }
+
+    #[test]
+    fn a_window_obs_cannot_draw_is_swapped_for_its_part_of_the_screen() {
+        let obs = FakeObs::start(None);
+        obs.change(|s| {
+            s.pictureless = vec!["xcomposite_input".into()];
+            s.screens = vec![("DP-1 (2560x1440 @ 0,0)".into(), json!(0)), ("HDMI-1 (1920x1080 @ 2560,0)".into(), json!(1))];
+        });
+        let mut director = Director::prepare(connect(&obs), Os::Linux, None, &settings()).unwrap();
+        let target = director.targets().unwrap().remove(0);
+        director.capture(&target, false).unwrap();
+        assert!(!director.await_picture(Duration::from_millis(150)).unwrap());
+
+        // The window is on the second screen.
+        let window = Rect { x: 2660, y: 50, width: 1280, height: 720 };
+        assert!(director.capture_screen_part(&target, window).unwrap());
+        assert!(director.shows_screen_part());
+        assert!(director.await_picture(Duration::from_secs(1)).unwrap());
+        let state = obs.state();
+        assert_eq!(state.inputs[VIDEO_INPUT].kind, "xshm_input_v2");
+        assert_eq!(state.inputs[VIDEO_INPUT].settings["screen"], 1);
+        let transform = &state.transforms.last().unwrap()["sceneItemTransform"];
+        assert_eq!((transform["cropLeft"].as_i64(), transform["cropTop"].as_i64(), transform["cropRight"].as_i64(), transform["cropBottom"].as_i64()), (Some(100), Some(50), Some(540), Some(310)));
+        assert_eq!(transform["boundsType"], "OBS_BOUNDS_SCALE_INNER");
+
+        // The window is dragged to the first screen: the cut goes with it.
+        let before = state.transforms.len();
+        director.follow_window(Rect { x: 0, y: 0, width: 1280, height: 720 }).unwrap();
+        let state = obs.state();
+        assert_eq!(state.inputs[VIDEO_INPUT].settings["screen"], 0);
+        assert_eq!(state.transforms.last().unwrap()["sceneItemTransform"]["cropRight"], 1280);
+        // A window that has not moved changes nothing.
+        director.follow_window(Rect { x: 0, y: 0, width: 1280, height: 720 }).unwrap();
+        assert_eq!(obs.state().transforms.len(), before + 1);
+    }
+
+    #[test]
+    fn a_window_on_no_screen_keeps_the_window_capture() {
+        let obs = FakeObs::start(None);
+        obs.change(|s| s.pictureless = vec!["xcomposite_input".into()]);
+        let mut director = Director::prepare(connect(&obs), Os::Linux, None, &settings()).unwrap();
+        let target = director.targets().unwrap().remove(0);
+        director.capture(&target, false).unwrap();
+        assert!(!director.capture_screen_part(&target, Rect { x: 9000, y: 9000, width: 640, height: 360 }).unwrap());
+        assert!(!director.shows_screen_part());
+        let state = obs.state();
+        assert_eq!(state.inputs[VIDEO_INPUT].kind, "xcomposite_input");
+        assert_eq!(state.inputs[VIDEO_INPUT].settings["capture_window"], "4194311\r\nFactorio\r\nfactorio");
     }
 
     #[test]

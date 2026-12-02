@@ -349,6 +349,29 @@ export const probe = (file: string): { codec: string; frames: number; width?: nu
   };
 };
 
+/**
+ * What a recorded picture shows, from one small grey frame a second: how
+ * many of those frames are not black (their brightest tenth is above video
+ * black) and how many differ from the one before. A feed that was black, or
+ * a frozen one, shows here whatever its size, rate and keyframes say.
+ */
+export const pictureOf = (file: string): { samples: number; lit: number; changed: number; brightest: number } => {
+  const [width, height] = [64, 36];
+  const raw = execFileSync("ffmpeg", ["-v", "error", "-i", file, "-vf", `fps=1,scale=${width}:${height},format=gray`, "-f", "rawvideo", "-"], { maxBuffer: 256 * 1024 * 1024 });
+  const frames: Buffer[] = [];
+  for (let at = 0; at + width * height <= raw.length; at += width * height) frames.push(raw.subarray(at, at + width * height));
+  let [lit, changed, brightest] = [0, 0, 0];
+  frames.forEach((frame, i) => {
+    const sorted = [...frame].sort((a, b) => a - b);
+    const bright = sorted[Math.floor(sorted.length * 0.9)]!;
+    brightest = Math.max(brightest, sorted.at(-1)!);
+    if (bright > 32) lit += 1;
+    const before = frames[i - 1];
+    if (before && frame.reduce((sum, value, at) => sum + Math.abs(value - before[at]!), 0) / frame.length > 1) changed += 1;
+  });
+  return { samples: frames.length, lit, changed, brightest };
+};
+
 /** The per-frame checksums of a file's first stream, to compare what was recorded with what was sent. */
 export const frameHashes = (file: string, kind: "video" | "audio"): string[] =>
   execFileSync("ffmpeg", ["-v", "error", "-i", file, "-map", kind === "video" ? "0:v:0" : "0:a:0", ...(kind === "video" ? ["-fps_mode", "passthrough"] : ["-c", "copy"]), "-f", "framemd5", "-"], { maxBuffer: 256 * 1024 * 1024 })

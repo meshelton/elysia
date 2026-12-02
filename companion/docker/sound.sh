@@ -29,7 +29,12 @@ pactl load-module module-null-sink sink_name=speakers sink_properties=device.des
 for _ in $(seq 50); do pactl set-default-sink speakers 2>/dev/null && break; sleep 0.2; done
 sleep 1
 
-ffplay -loglevel error -window_title "Test Game" -x 640 -y 360 -f lavfi \
+# The game stays in front of every other window, OBS's included, as a game
+# being played is. It matters here: OBS cannot draw a window by itself with
+# this container's software graphics (its window capture needs
+# EGL_KHR_image_pixmap, D46), so the companion sends the part of the screen
+# the window is on, and that shows whatever is in front.
+ffplay -loglevel error -alwaysontop -window_title "Test Game" -x 640 -y 360 -f lavfi \
   "testsrc2=size=640x360:rate=30[out0];sine=frequency=$GAME_HZ:sample_rate=48000,volume=4[out1]" >/tmp/game.log 2>&1 &
 GAME_PID=$!
 ffmpeg -loglevel error -re -f lavfi -i "sine=frequency=$ROOM_HZ:sample_rate=48000,volume=4" -f pulse -name "Room voices" room >/tmp/room.log 2>&1 &

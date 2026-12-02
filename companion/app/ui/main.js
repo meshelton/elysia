@@ -63,6 +63,10 @@ function show(status) {
   } else if (status.phase === "live") {
     const health = status.health;
     $("liveTarget").textContent = `${status.target} · ${status.audio ? "with the game's sound" : "picture only"}`;
+    // What OBS has of the picture: said when the feed is black, or shows a
+    // part of the screen in place of the window.
+    $("pictureNote").hidden = !status.picture.note;
+    $("pictureNote").textContent = status.picture.note ?? "";
     // On Linux the game's sound may not have been found from the window:
     // say so, and offer the applications that are playing sound.
     $("soundNote").hidden = !status.audioNote;

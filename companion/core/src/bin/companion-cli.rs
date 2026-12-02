@@ -22,7 +22,8 @@
 //! `sound` (Linux) lists the applications playing sound, after putting
 //! right whatever a run that crashed left behind, as every start does.
 
-use companion_core::feed::{spawn, Input, Machine, Options, Status};
+use companion_core::feed::{spawn, Input, Machine, Options, Seen, Status};
+use companion_core::obs::picture::Picture;
 use companion_core::link::looks_like_link;
 use companion_core::obs::install::{find_obs, launch_command, obs_dirs, obs_is_running};
 use companion_core::obs::wsconfig;
@@ -173,6 +174,7 @@ fn go_live(args: Args) -> ExitCode {
     let mut last_health = Instant::now() - Duration::from_secs(60);
     // What was last said about the sound, to say it again only when it changes.
     let mut sound_said: Option<(bool, Vec<String>)> = None;
+    let mut picture_said: Option<Seen> = None;
 
     loop {
         let line = if live_since.is_some() { typed.try_recv().ok() } else { None };
@@ -230,7 +232,22 @@ fn go_live(args: Args) -> ExitCode {
                     }
                 }
             }
-            Status::Live { feed, target, audio, audio_note, sound_apps, health } => {
+            Status::Live { feed, target, audio, audio_note, sound_apps, picture, health } => {
+                // What OBS has of the picture, said when it changes.
+                if picture_said.as_ref() != Some(&picture) {
+                    let state = match picture.state {
+                        Some(Picture::Showing) if picture.moving => "showing, and it moves",
+                        Some(Picture::Showing) => "showing",
+                        Some(Picture::Black) => "black",
+                        Some(Picture::None) => "none",
+                        None => "OBS does not say",
+                    };
+                    println!("picture: {state}");
+                    if let Some(note) = picture.note.as_ref().filter(|note| picture_said.as_ref().and_then(|said| said.note.as_ref()) != Some(note)) {
+                        println!("picture: {note}");
+                    }
+                    picture_said = Some(picture);
+                }
                 if live_since.is_none() {
                     println!("LIVE: \"{target}\" as \"{}\", {}", feed.label, if audio { "with the game's sound" } else { "picture only" });
                     println!("press Enter to stop");

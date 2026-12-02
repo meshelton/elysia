@@ -72,7 +72,7 @@ curl -s -b jar -H 'content-type: application/json' -H "origin: $BASE_URL" -d '{"
 SC_COMPANION_NETWORK=host companion/docker/run.sh site '<link>' 40
 ```
 
-`SC_COMPANION_NETWORK=host` puts the container on this machine's network, where the local site and relay listen. The feed's recording must hold the 440 Hz game tone and not the 1000 Hz "room voices" tone.
+`SC_COMPANION_NETWORK=host` puts the container on this machine's network, where the local site and relay listen. The feed's recording must hold the 440 Hz game tone and not the 1000 Hz "room voices" tone, and the run fails when the companion saw OBS's picture black, missing or standing still (D46). `SC_COMPANION_IMAGE=<name>` builds and uses an image of another name, for a second checkout.
 
 The API's settings, which `relay` writes into `.env.dev`:
 
@@ -206,6 +206,8 @@ docker/run.sh live plugin                    # the same with OBS's PipeWire audi
 - `go-live --no-audio` sends picture only.
 - `go-live --audio-app NAME` names the application whose sound to send, when the companion does not find it from the window. `companion-cli sound` lists the names. While live, the command line and the window both list them to pick from if nothing was found.
 - With the OBS plugin obs-pipewire-audio-capture installed, the companion uses that and moves nothing.
+
+**The game's picture** (D46). After a window is picked, and every two seconds while live, the companion looks at what OBS is sending (the capture's size and a small screenshot of the scene) and says when the picture is missing or black: `picture: none` or `picture: black` on the command line, a note in the window. On Linux under X11, when OBS's window capture has no picture at all (OBS's log then says "Cannot create EGLImage": its window capture needs `EGL_KHR_image_pixmap`, which a machine with only Mesa's software renderer, such as the Docker test's, lacks), the companion swaps it for OBS's screen capture cut down to where the window is, and moves the cut when the window moves; the game must then stay in front. The Docker tests fail on a picture that is black, missing or frozen.
 
 - `SMASHCLIPS_COMPANION_TRACE=1` prints each request to OBS (names only, never keys).
 - `smashclips-companion --register` makes this copy the handler for `smashclips://` links without installing it.

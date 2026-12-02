@@ -329,6 +329,34 @@ pub struct ObsState {
     pub requests: Vec<String>,
     /// Every property a list was asked for.
     pub list_requests: Vec<String>,
+    /// Input kinds this OBS cannot draw: their sources have no size and
+    /// the scene is black, as `xcomposite_input` is without a graphics
+    /// driver that can read a window's picture.
+    pub pictureless: Vec<String>,
+    /// How bright the captured picture is; 0 is a black picture.
+    pub level: u8,
+    /// The captured picture does not change from one look to the next.
+    pub still: bool,
+    /// How many screenshots were asked for.
+    pub shots: u32,
+    /// What the screen capture's `screen` list offers: (name, value).
+    pub screens: Vec<(String, Value)>,
+}
+
+impl ObsState {
+    /// Whether the video input has a picture: OBS can draw its kind, and it
+    /// has been pointed at something.
+    fn video_has_picture(&self) -> bool {
+        let Some(input) = self.inputs.get(crate::obs::capture::VIDEO_INPUT) else { return false };
+        if self.pictureless.contains(&input.kind) {
+            return false;
+        }
+        match input.kind.as_str() {
+            "xcomposite_input" => input.settings["capture_window"].as_str().is_some_and(|w| !w.is_empty() && w != crate::obs::capture::NO_WINDOW_YET),
+            kind if kind.starts_with("xshm_input") => input.settings["screen"].as_i64().is_some_and(|screen| screen >= 0),
+            _ => true,
+        }
+    }
 }
 
 pub struct FakeObs {
@@ -380,6 +408,11 @@ impl FakeObs {
             not_ready: 0,
             requests: Vec::new(),
             list_requests: Vec::new(),
+            pictureless: Vec::new(),
+            level: 120,
+            still: false,
+            shots: 0,
+            screens: vec![("screen (1920x1080 @ 0,0)".into(), json!(0))],
         }));
         let quit = Arc::new(AtomicBool::new(false));
         let password = password.map(str::to_string);
@@ -587,6 +620,12 @@ fn handle_request(state: &mut ObsState, request: &str, data: &Value, events: &mu
                 return refuse(600, "No source was found by that name.");
             }
             state.list_requests.push(text("propertyName"));
+            if text("propertyName") == "screen" {
+                // As `xshm_input` lists them: a disabled "select a display" first.
+                let mut items = vec![json!({ "itemName": "[Select a display to capture]", "itemValue": -1, "itemEnabled": false })];
+                items.extend(state.screens.iter().map(|(name, value)| json!({ "itemName": name, "itemValue": value, "itemEnabled": true })));
+                return ok(json!({ "propertyItems": items }));
+            }
             // A real OBS crashes here when the list has an item with a null
             // string value: `xcomposite_input` with no window set, and the
             // macOS application and display lists always. Refuse loudly.
@@ -612,6 +651,24 @@ fn handle_request(state: &mut ObsState, request: &str, data: &Value, events: &mu
         "SetSceneItemTransform" => {
             state.transforms.push(data.clone());
             ok(Value::Null)
+        }
+        // A source OBS cannot draw has no size, and that is all OBS says.
+        "GetSceneItemTransform" => {
+            let (width, height) = if state.video_has_picture() { (1280.0, 720.0) } else { (0.0, 0.0) };
+            ok(json!({ "sceneItemTransform": { "sourceWidth": width, "sourceHeight": height } }))
+        }
+        "GetSourceScreenshot" => {
+            if text("imageFormat") != "bmp" {
+                return refuse(400, "The fake OBS only makes BMP screenshots.");
+            }
+            let size = |name: &str| data[name].as_u64().unwrap_or(64) as u32;
+            if !state.still {
+                state.shots += 1;
+            }
+            let level = if state.video_has_picture() { state.level } else { 0 };
+            let bmp = crate::obs::picture::test_bmp(size("imageWidth"), size("imageHeight"), level, state.shots * 37);
+            use base64::Engine;
+            ok(json!({ "imageData": format!("data:image/bmp;base64,{}", base64::engine::general_purpose::STANDARD.encode(bmp)) }))
         }
         "StartStream" => {
             if state.streaming {

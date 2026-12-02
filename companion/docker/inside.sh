@@ -162,6 +162,15 @@ need /tmp/site.log 'code traded in' "the code was traded in at the site"
 if [ -n "${WHIP_URL:-}" ]; then
   need /tmp/cli.log '^LIVE:' "the feed went live into the media server"
   need /tmp/cli.log 'connected · [1-9][0-9]* kbit/s' "data was flowing"
+  # What OBS is sending, from the companion's own look at OBS's scene every
+  # two seconds: a black or frozen picture fails here. OBS's window capture
+  # has no picture in this container ("Cannot create EGLImage" in its log),
+  # so the picture must have come by way of the screen.
+  need /tmp/cli.log '^picture: showing, and it moves' "OBS was sending a picture of the game, and it moved"
+  check "the picture was never black and never missing" "! grep -q '^picture: \(black\|none\)' /tmp/cli.log"
+  if grep -q 'Cannot create EGLImage' "$LOG"; then
+    need /tmp/cli.log '^picture: OBS cannot capture this window by itself' "OBS could not draw the window here, and the companion sent its part of the screen instead"
+  fi
   need /tmp/cli.log '^ended: The feed is stopped' "Stop ended it"
   need /tmp/cli.log "with the game's sound\|^sound: the game's sound is being sent" "the companion found the game's sound by itself"
   if [ "$SOUND" = sink ]; then
