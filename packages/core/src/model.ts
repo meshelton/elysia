@@ -117,6 +117,18 @@ export const SessionDetail = Schema.Struct({
   /** In order of start time. */
   matches: Schema.Array(Match),
   clips: Schema.Array(ClipSummary),
+  /**
+   * Moments the session's game module thinks are worth a clip (a KO, a
+   * death), in time order. Empty for a session with no module.
+   */
+  highlights: Schema.Array(
+    Schema.Struct({
+      at: Seconds,
+      label: Schema.String,
+      /** The tracks worth showing, e.g. the cameras of the players involved. Empty: all of them. */
+      trackIds: Schema.Array(Id),
+    }),
+  ),
 });
 export type SessionDetail = typeof SessionDetail.Type;
 

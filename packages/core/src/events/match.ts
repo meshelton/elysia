@@ -42,7 +42,19 @@ export const MatchEnded = defineEvent("MatchEnded", {
   }),
 });
 
-/** A person fixed the match. Corrections survive projection replays and detector re-runs. */
+/**
+ * A person fixed the match. Corrections survive projection replays and
+ * detector re-runs: they are applied on top of whichever run is current.
+ *
+ * The core knows four fields (`matchRuns.ts`):
+ *
+ * - `deleted` (boolean): this is not a match (a false detection). `false` brings it back.
+ * - `mode` (string): the mode it was really played in.
+ * - `startedAt`, `endedAt` (seconds on the session's timeline): when it really started and ended.
+ *
+ * Everything else belongs to the game module and is namespaced, e.g.
+ * `smash/stage`. A later correction of the same field wins.
+ */
 export const MatchCorrected = defineEvent("MatchCorrected", {
   schema: Schema.Struct({
     correctedByUserId: Schema.String,
@@ -51,9 +63,34 @@ export const MatchCorrected = defineEvent("MatchCorrected", {
   }),
 });
 
-/** A new offline run replaced an earlier one; projections drop the old run's events. */
+/**
+ * A new detector run replaced an earlier one; projections drop the old run's
+ * events and keep the new run's.
+ *
+ * Written to the session's `detection` stream, and to the stream of every
+ * match the old run found. A match the new run also finds keeps its id (and
+ * so its corrections); one it does not find is no longer a match.
+ */
 export const DetectionRunSuperseded = defineEvent("DetectionRunSuperseded", {
   schema: Schema.Struct({ runId: RunId, supersededByRunId: RunId }),
+});
+
+/**
+ * A detector run found the start of a match. Written to the session's
+ * `detection` stream before anything is written to the match's own stream,
+ * so the list of "which run found which match, starting when" has one writer
+ * per session. A later run that finds a start close to this one reuses
+ * `matchId`.
+ */
+export const MatchDetected = defineEvent("MatchDetected", {
+  schema: Schema.Struct({
+    matchId: Id,
+    runId: RunId,
+    /** The game feed the run was watching. */
+    feedId: Id,
+    /** Seconds on the session's timeline. */
+    startedAt: Seconds,
+  }),
 });
 
 export const matchEvents = [
@@ -62,4 +99,5 @@ export const matchEvents = [
   MatchEnded,
   MatchCorrected,
   DetectionRunSuperseded,
+  MatchDetected,
 ] as const;

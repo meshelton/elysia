@@ -39,3 +39,4 @@ catalog:
   vite: 8.4.0
   vitest: 5.1.2
   "@types/node": 26.6.11
+  openskill: 5.0.1

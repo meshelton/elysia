@@ -108,6 +108,14 @@ export const SessionRenamed = defineEvent("SessionRenamed", {
   schema: Schema.Struct({ title: Title }),
 });
 
+/**
+ * The night turned out to be a night of this game. A live session starts
+ * with no module; the first observations from a module's detector name it.
+ */
+export const SessionModuleSet = defineEvent("SessionModuleSet", {
+  schema: Schema.Struct({ moduleId: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64)) }),
+});
+
 /** The session and its media are gone. Its stream accepts nothing after this. */
 export const SessionDeleted = defineEvent("SessionDeleted", {
   schema: Schema.Struct({}),
@@ -122,5 +130,6 @@ export const sessionEvents = [
   SessionEnded,
   SessionAssembled,
   SessionRenamed,
+  SessionModuleSet,
   SessionDeleted,
 ] as const;

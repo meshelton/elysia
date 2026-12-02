@@ -12,8 +12,13 @@ export type Id = typeof Id.Type;
 
 export const newId = (): Id => Id.make(crypto.randomUUID());
 
-/** The kinds of event stream. Each stream is written by exactly one entity. */
-export const StreamKind = Schema.Literals(["session", "match", "player", "clip"]);
+/**
+ * The kinds of event stream. Each stream is written by exactly one entity.
+ *
+ * A `detection` stream has its session's id: it is the record of which
+ * detector run found which match in that session (see `events/match.ts`).
+ */
+export const StreamKind = Schema.Literals(["session", "match", "player", "clip", "detection"]);
 export type StreamKind = typeof StreamKind.Type;
 
 /** `<kind>/<uuid>`, e.g. `session/0193f1a0-…`. */
