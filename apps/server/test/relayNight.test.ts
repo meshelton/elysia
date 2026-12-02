@@ -714,8 +714,10 @@ describe("the relay's callbacks", () => {
     const api = await startApi(world);
     const mel = await enter(world, api, "mel");
     world.relay.holdCallbacks = true;
-    const game = await publish(world, mel, { source: "game", origin: "device", label: "Switch", startedAtMs: world.relay.now() - 5000 });
-    const mic = await publish(world, mel, { source: "mic", startedAtMs: world.relay.now() - 3000 });
+    // One reading of the clock for both, so the two starts are exactly two seconds apart.
+    const now = world.relay.now();
+    const game = await publish(world, mel, { source: "game", origin: "device", label: "Switch", startedAtMs: now - 5000 });
+    const mic = await publish(world, mel, { source: "mic", startedAtMs: now - 3000 });
     await world.relay.closeRoom(mel.room);
     // Sent backwards: the report, then the ends, then the starts.
     await world.relay.release((all) => [...all].reverse());
