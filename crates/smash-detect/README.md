@@ -13,7 +13,7 @@ target/release/smash-detect recording.mp4 --from 4100 --to 4500   # part of it
 target/release/smash-detect --help
 ```
 
-It needs `ffmpeg` on the path to decode (video at 5 frames a second scaled to 1280x720, sound at 16 kHz mono, both through pipes) and nothing else at run time: no network, no model. A 114-minute 720p recording takes about four minutes with `--threads 4`; nearly all of that is ffmpeg decoding.
+It needs `ffmpeg` on the path to decode (video at 5 frames a second scaled to 1280x720, sound at 16 kHz mono, both through pipes) and nothing else at run time: no network, no model. A 114-minute 720p recording takes a little over three minutes with `--threads 4`; nearly all of that is ffmpeg decoding.
 
 The recording has to be framed like the footage this was measured on (the game inside a thin black border); for anything else pass `--picture x,y,w,h` with where the game's picture is. See `src/layout.rs`.
 

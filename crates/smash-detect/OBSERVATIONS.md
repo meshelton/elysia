@@ -74,7 +74,7 @@ A player lost a stock.
 | `port` | Who. |
 | `stocks_left` | How many they have now. |
 
-`at` is the first frame the stock icon was gone. Two stocks lost in one go are two observations with the same `at`. Who scored the KO is not read.
+`at` is the first frame the stock icon was gone. The stock that ends a game is dated at the "GAME!" call. Two stocks lost in one go are two observations with the same `at`. A stock lost while the HUD could not be seen is dated when the HUD came back. Who scored the KO is not read.
 
 ## `percent`
 
@@ -85,7 +85,7 @@ A player's damage number changed.
 | `port` | Who. |
 | `percent` | The whole part of the number (the decimal is not read). |
 
-Sent when the same number has been read twice in a row (0.4 s apart) and differs from the last one sent. `at` is the first of the two reads. Numbers the player passed through in under a second are skipped.
+Sent when the same number has been read twice in a row (0.4 s apart) and differs from the last one sent. `at` is the first of the two reads. Numbers the player passed through in under a second are skipped. A number lower than the last one sent, other than 0, needs four reads in a row (a heal is rare; a misread hundreds digit is not), so a real heal arrives about 1.6 s late. After a KO the number goes to 0.
 
 ## `results`
 

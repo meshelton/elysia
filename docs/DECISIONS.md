@@ -582,3 +582,47 @@ Phase 6 opens with two spikes. This is the one that needs no Smash footage: "tes
 **Not built:** the live pass (`@livekit/rtc-node`). The spike report says how it plugs into the same detector interface and what it still needs: a way to cut and scale live frames to what the detector asked for, and a mapping from live time to the recording's time.
 
 **To confirm:** sound in the interface; the child process as the stand-in for the vision pool; the MicroVM for the offline pass (it needs cloud resources, so it waits for the user, as the renderer does).
+
+## D36. The Smash detector, first version (decided alone, 2026-12-01; to confirm)
+
+A first real detector exists: `crates/smash-detect`, built from the one night of footage there is (2026-11-30, 30 games). It reads a recording through ffmpeg pipes and prints timed observations as JSON lines. On that night it finds all 30 games, their players, characters, KOs and results. What was measured, how, and where it fails is in `docs/spikes/smash-detector.md`; the short version is that it works on the night it was built from and has not been tried on another night or on a feed that has been through the room.
+
+This is phase 6 work done early. CLAUDE.md says no Smash or detector code before phase 6; this was asked for as a spike on footage ahead of that, the same way phase 6 itself begins with spikes. It lives in its own crate, nothing else imports it, and nothing in phases 1 to 5 depends on it.
+
+**Choices**
+
+- **Its own crate and Cargo workspace**, apart from the generic vision plumbing another agent is building. The readers take plain RGB frames and PCM samples; only two files know about ffmpeg. An adapter joins the two later.
+- **Sound and picture both, merged.** A start or end is one observation that says whether it rests on the countdown or "GAME!" being heard, the splash being seen, or both. When both are there the sound gives the time (it is about 0.2 s nearer the truth for "GAME!", whose splash fades in).
+- **Templates cut from footage, no OCR and no trained model.** Every reading is a small picture compared with the same place on screen, or a colour test. Three pinned crates (`png`, `serde`, `serde_json`); the FFT is 40 lines of our own.
+- **Stock icons are learned per game**, from the first three seconds, so no icon library is needed.
+- **The reference data is in git** (about 2 MB of small PNGs and two sound fingerprints), with the script that rebuilds it from the footage. The footage is not.
+- **Five frames a second at 1280x720.** The whole night takes a little over three minutes; ffmpeg's decoding is nearly all of it.
+- **The observation vocabulary is the detector's own** (`screen`, `go`, `game-set`, `hud`, `ko`, `percent`, `results`), written down in `crates/smash-detect/OBSERVATIONS.md`. It has to be reconciled with the Smash module's schemas, which were being defined at the same time.
+
+**Where this departs from DESIGN.md**
+
+- **Names are not read as text.** DESIGN says OCR, fuzzy-matched to known online names. Here a nickname is known by a picture of its name plate, cut once from footage; an unseen nickname reads as "unknown" (which is the "who is this?" prompt DESIGN wants), but it cannot be matched to a name somebody typed in. With a handful of players this is simpler and was right 66 times out of 66. If typed names have to work, a small glyph reader for the name plate is the next step.
+- **Start and end also come from sound.** DESIGN lists the splashes and the HUD. The old site's idea of fingerprinting the countdown and the "GAME!" call was kept as a second witness.
+- **Mode cannot be told from meter colours alone.** DESIGN says matching colours in pairs mean 2v2. This group plays team battles with teams of one, so three players show red, blue and green and the victory banner says "RED TEAM". The detector reports the colours and calls three different ones "ffa".
+- **"The results screen always wins" needs a fallback.** In 2 of 30 games nobody called the results panels up and no placements were ever on screen. The player left with stocks when "GAME!" is called was the winner in all 30 games, and is reported with every `game-set`.
+- **Not done:** stage, who scored each KO, the detailed results (KOs, falls, damage), four or more players. Five frames a second, not four.
+
+**Things found that matter beyond the detector**
+
+- The old site's `session.json` has the mode wrong for 2 of 30 games (unlabelled games default to "1v1"; two were three-player), and its start and end markers sit 3.58 s before "GO!" and about 1.27 s before "GAME!". Anything that imports its games should not trust `mode` or treat `end` as the end.
+- Characters are read from the HUD portrait, and every costume needs its own portrait (a Mii one per team colour): 30 portraits for 26 characters after one night. The versus screen before each game prints the character's name whatever the costume and would be a steadier source.
+
+**What was tested, and how**
+
+- **The whole night against what is known of it** (`smash-eval`, re-runnable; a skip message without the footage). All 30 games found, none extra, every start and end by both sound and picture. Players 66/66 ports and characters 66/66 against by-eye readings of all 30 games (of those, 62 and 36 are in games the templates were not cut from); the 12 games people labelled agree too, and all 8 labelled winners. Placements 28/28 where results were shown. KO lists fit every game's outcome (153 KOs); 16 picked at random were checked by eye, all real, timed within 0.3 s. Damage numbers: 48 of 48 picked at random were right.
+- **Honest limits of those numbers:** one night, the same night the templates and sound references came from; thresholds were chosen looking at all of it; "other games" is the only hold-out there is.
+- **Worse feeds** (`eval/feed-quality.sh`): three stretches re-encoded at 720p 7, 2.5 and 1.2 Mbit/s and 540p 1.5 Mbit/s with Opus sound. Players, characters, starts, ends and results were the same at every quality. KOs were not: 26 of 26 at 7 Mbit/s, one mistimed at 2.5, and at 1.2 five of 26 lost or mistimed with seven false ones. "GAME!" by sound lost most of its margin at Opus 32 kbit/s and missed one of five (the picture still caught it).
+- 24 unit tests and 4 tests on small real crops (`cargo test`, no footage needed). `pnpm check` passes.
+- 192 s for the 114-minute night with four decoding threads.
+
+**Not tested**
+
+- Any other night, console or capture setup; a feed that has been through the room and re-recorded; dropped frames, resolution switches, packet loss.
+- An unknown player or character for real (only shown indirectly: no second-best label ever came near being voted in).
+- Four or more players, a free-for-all that is not teams of one, timed battles, other languages.
+- The crate inside the vision runner or behind Neon.

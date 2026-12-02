@@ -18,14 +18,18 @@ pub enum LineColour {
     Green,
 }
 
-/// Which line colour a pixel is, if any: it has to be clearly coloured and
-/// its hue has to fall in one of four bands.
+/// Which line colour a pixel is, if any: it has to be coloured (not grey,
+/// not dark) and its hue has to fall in one of four bands. The bars are low
+/// on purpose: at 540p or a low bitrate the three-pixel line arrives washed
+/// out (a blue of 104/124/164 was seen), and a stricter test lost the HUD on
+/// a third of such frames. The line test around it (`read_line`) is what
+/// keeps a merely colourful stage from passing.
 fn pixel_colour(p: [u8; 3]) -> Option<LineColour> {
     let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
     let spread = max - min;
-    if max < 100.0 || spread < 55.0 {
+    if max < 95.0 || spread < 38.0 {
         return None;
     }
     let hue = if max == r {
@@ -37,7 +41,7 @@ fn pixel_colour(p: [u8; 3]) -> Option<LineColour> {
     };
     let hue = if hue < 0.0 { hue + 360.0 } else { hue };
     match hue {
-        h if !(18.0..345.0).contains(&h) => Some(LineColour::Red),
+        h if !(20.0..335.0).contains(&h) => Some(LineColour::Red),
         h if (38.0..72.0).contains(&h) => Some(LineColour::Yellow),
         h if (95.0..170.0).contains(&h) => Some(LineColour::Green),
         h if (195.0..250.0).contains(&h) => Some(LineColour::Blue),
