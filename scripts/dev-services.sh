@@ -4,6 +4,11 @@
 #
 #   scripts/dev-services.sh up     start both and write .env.dev
 #   scripts/dev-services.sh live   also start LiveKit, Egress, Ingress and Redis (run after "up")
+#   scripts/dev-services.sh relay [address]
+#                                  instead of "live": run the live room on the media relay
+#                                  (D40, D43). Writes the API's settings for a relay at
+#                                  <address> (default http://127.0.0.1:8787) into .env.dev.
+#                                  It does not start the relay: see the hook below.
 #   scripts/dev-services.sh down   stop everything and delete its data
 #
 # Then:  set -a; source .env.dev; set +a
@@ -29,6 +34,8 @@ WHIP_PORT=8085
 # Development-only values. Nothing here is a real secret.
 LK_KEY=devkey
 LK_SECRET=dev-only-livekit-secret-dev-only-0000
+# The secret the API and the relay share locally (RELAY_SECRET, 32 characters or more).
+RELAY_DEV_SECRET=dev-only-relay-secret-dev-only-relay-0000
 
 case "${1:-}" in
   up)
@@ -90,7 +97,8 @@ ENV
       curl -sf http://127.0.0.1:7880 >/dev/null && break
       sleep 0.5
     done
-    grep -v '^LIVEKIT_' .env.dev > .env.dev.tmp && mv .env.dev.tmp .env.dev
+    # Also drops the relay's settings, so "live" after "relay" is LiveKit again.
+    grep -v -e '^LIVEKIT_' -e '^LIVE_BACKEND=' -e '^RELAY_' .env.dev > .env.dev.tmp && mv .env.dev.tmp .env.dev
     cat >> .env.dev <<ENV
 LIVEKIT_API_KEY=$LK_KEY
 LIVEKIT_API_SECRET=$LK_SECRET
@@ -99,6 +107,35 @@ LIVEKIT_URL=ws://localhost:7880
 ENV
     echo "LiveKit on ws://localhost:7880, recording to the dev bucket; WHIP ingest on http://127.0.0.1:$WHIP_PORT/w. Settings added to .env.dev; restart the API."
     ;;
+  relay)
+    # The live room on the relay instead of LiveKit. Only the API's side is
+    # here: which backend, where the relay is, and the shared secret.
+    [ -f .env.dev ] || { echo "run '$0 up' first" >&2; exit 1; }
+    RELAY_ADDRESS="${2:-http://127.0.0.1:8787}"
+    RELAY_ADDRESS="${RELAY_ADDRESS%/}"
+    case "$RELAY_ADDRESS" in
+      http://*|https://*) ;;
+      *) echo "the relay's address must start with http:// or https://, e.g. http://127.0.0.1:8787" >&2; exit 2 ;;
+    esac
+    grep -v -e '^LIVE_BACKEND=' -e '^RELAY_' .env.dev > .env.dev.tmp && mv .env.dev.tmp .env.dev
+    cat >> .env.dev <<ENV
+LIVE_BACKEND=relay
+RELAY_PUBLIC_URL=$RELAY_ADDRESS
+RELAY_INTERNAL_URL=$RELAY_ADDRESS
+RELAY_SECRET=$RELAY_DEV_SECRET
+ENV
+    # ---- RELAY START HOOK ------------------------------------------------
+    # At integration, the relay's own start command goes here, e.g.
+    #   RELAY_SECRET=$RELAY_DEV_SECRET RELAY_API_URL=http://127.0.0.1:3000 \
+    #     RELAY_S3_ENDPOINT=http://127.0.0.1:9009 RELAY_S3_REGION=us-east-1 \
+    #     RELAY_S3_BUCKET=$BUCKET RELAY_S3_ACCESS_KEY=devaccess RELAY_S3_SECRET_KEY=devsecret123 \
+    #     apps/relay/scripts/dev.sh
+    # Until then the relay is started by hand with those settings: the same
+    # secret, the API's address for its callbacks, and the same bucket.
+    # ----------------------------------------------------------------------
+    echo "The API will run the live room on the relay at $RELAY_ADDRESS. Settings added to .env.dev; restart the API."
+    echo "This did not start the relay. Start it with RELAY_SECRET=$RELAY_DEV_SECRET, RELAY_API_URL=http://127.0.0.1:3000 and the bucket in .env.dev."
+    ;;
   down)
     docker rm -f "$LK" "$EG" "$IN" "$RD" >/dev/null 2>&1 || true
     docker rm -f "$PG" "$S3" >/dev/null 2>&1 || true
@@ -106,7 +143,7 @@ ENV
     echo "Stopped and removed."
     ;;
   *)
-    echo "usage: $0 up|live|down" >&2
+    echo "usage: $0 up|live|relay [address]|down" >&2
     exit 2
     ;;
 esac

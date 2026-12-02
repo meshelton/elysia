@@ -44,6 +44,28 @@ The renderer prints a line when each render starts and ends, and the API logs `c
 
 **The match workflow** (D39). `export MATCH_WORKFLOW=on` before starting the API, and every match that ends from then on gets a clip of the whole match and one of each of its first five highlights, made by the system. `node apps/server/src/app/seed-smash.ts` with the API running shows it: seven runs and nineteen clips in about half a minute.
 
+**The live room on the relay** (D40, D41, D43). LiveKit runs the live room unless the API is told otherwise. To run it on the media relay (`apps/relay`) instead, skip the `live` step and write the API's settings for a relay at an address:
+
+```sh
+scripts/dev-services.sh up
+scripts/dev-services.sh relay http://127.0.0.1:8787   # the address is the relay's HTTP port; this is the default
+set -a; source .env.dev; set +a
+node apps/server/src/app/main.ts
+```
+
+That adds four settings to `.env.dev` and starts nothing:
+
+| Setting | What it is |
+| --- | --- |
+| `LIVE_BACKEND=relay` | Which media server runs the room. Unset or `livekit` is LiveKit. Anything else and the API refuses to start. |
+| `RELAY_PUBLIC_URL` | The relay as browsers and OBS reach it, an origin with no path. The room page is sent to `ws(s)://…/v1/signal`, OBS to `…/v1/whip`. |
+| `RELAY_INTERNAL_URL` | The relay as the API reaches it for commands. The public address when unset. |
+| `RELAY_SECRET` | Shared with the relay, 32 characters or more. The API refuses to start without it when the relay is chosen. |
+
+The relay is started separately, with the same `RELAY_SECRET`, `RELAY_API_URL` set to the API's own address (`http://127.0.0.1:3000`; its callbacks go to `/api/webhooks/relay` there) and the bucket of `.env.dev` in its `RELAY_S3_*` settings. The `relay` step of `scripts/dev-services.sh` has a marked place where that start command goes once the relay's `apps/relay/scripts/dev.sh` is in.
+
+What to expect: `GET /api/live` says `available` once the relay's `/v1/health` answers. The API starts whether or not the relay is up, and looks at the relay's rooms when either of them starts. If joining answers 503 while the relay is up, the API's log says which command the relay refused; a 401 there means the two secrets differ. Three more kinds of durable run show under `/api/admin/workflows` (below): `RelayEmptyRoom` (a room that emptied is closed after five minutes), `RelayRoomClose` (a close is asked for again every minute until the relay has reported the room's files) and, as before, `SessionAssembly`, which on the relay waits for that report. With `MATCH_WORKFLOW=on`, a match that ends during the night is also cut from the relay's live pieces to `sessions/<session>/matches/<match>.mp4` in the bucket.
+
 `pnpm check` runs the pin check, the typecheck and every test. It needs Docker for one throwaway Postgres.
 
 ## Durable work: what is running, stuck or failed

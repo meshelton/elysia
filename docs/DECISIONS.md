@@ -925,3 +925,59 @@ The room page has a second `LiveRoom`, built on the contract of D41 with mediaso
 - The snapshot must include the asking peer, as the contract says: the page takes its own name and, after a resume, its own tracks from there.
 - "Closing the tab is not losing the socket" only holds because the page sends `leave` on `pagehide`. A browser that is killed still looks like a drop.
 - `RelayTrack` could say how many sizes a track is sent in. Nothing needs it today.
+
+## D43. The site's API on the relay (decided alone, 2026-12-02; to confirm)
+
+The API can now run the live room on the relay as a second backend beside LiveKit, to the contract of D41 (`packages/core/src/relay.ts`, which this work did not change). `LIVE_BACKEND` chooses; unset is LiveKit, and LiveKit's path does what it did, call for call: every test from before passes unchanged. The real relay and the room page's relay client did not exist while this was built, so everything here is tested against a fake relay in the test suite. Nothing is deployed.
+
+**The seam**
+
+One service, `LiveRoom` (`apps/server/src/services/LiveRoom.ts`), between the room's handlers and the media server. The handlers (`http/live.ts`, `http/companion.ts`) keep every rule and are written once: who may join, that the night's room is the session's id, the server's clock for markers and matches, admin-only stop, a code that a 503 does not use up. `LiveRoom` is only what differs: whether the media server is there, the room for tonight, the answer that lets a person in, where OBS sends a feed and how the feed is stopped, whether a feed's night is still on, and closing the room. Two implementations: `livekit/liveRoom.ts`, which is the code that used to be in the handlers, and `relay/liveRoom.ts`.
+
+Two thin paths were the alternative. They were not cleaner: the two backends differ in ten lines per endpoint and share fifty, and the rules would have been written twice.
+
+Three things sit outside the seam because they are not shared at all:
+
+- **Webhooks.** LiveKit's route and `commandsFor` are untouched. The relay has its own route and its own decision (`relay/callbacks.ts`, `commandsForCallback`): the two speak of different facts (an egress per track against one report per room).
+- **Assembly's "is anything still being recorded".** One option, `recorder`, on the assembly workflow.
+- **Wiring.** `serveSite` and `services(config)` are LiveKit's as before. `serveRelaySite` and `relayServices(config)` are the relay's, and `main.ts` picks by `config.liveBackend`. With the relay chosen, the `LiveKit` service is still there, unconfigured, so its webhook route lets nothing through and nothing else had to change shape.
+
+**Choices, each one mine**
+
+- **The room for tonight** (`relayRoomToJoin`): the session being recorded, whether or not the relay still has its room; else a room the relay has open with no session; else a new id. Then `PUT`, always. A 409 there is answered 503.
+- **Tokens.** A page token carries the user's id and name, every source and `watch: true`: who gets less (guests) is still undecided, as D41 says. Names are cut to the contract's 200 characters and an empty one becomes "Someone".
+- **The feed id.** The API draws a random UUID when the companion trades its code in. It goes into the WHIP token (`streamKey`) and into the companion's feed token, whose claims are now `{room, userId}` plus exactly one of `ingressId` (LiveKit) or `feedId` (relay). `CompanionFeed` is unchanged, and feed tokens handed out before still read. Stopping a feed is `DELETE …/peers/feed:<user>:<feed id>`. A code traded in twice (after a 503) draws a second feed id; the first was never given to anyone.
+- **The companion's status poll** opens the room (`PUT`) while the night is on, as the contract asks. Without a session, an open room is `live` and a 409 is `ended`. With a session being recorded the session decides, and a relay that does not answer for a moment does not end the feed.
+- **A session's time zero** is the `startedAtMs` of the first track the API hears of, on the relay's clock. A recorded track's `startedAt` and `endedAt` are its first and last frame. Assembly's existing `offsetOf` gives the same number as `relayTrackOffsetSeconds`, and a test holds the two together. Markers and matches are still placed with the API's clock against that zero, so they are off by whatever the two clocks differ by (the same machine in the plan; NTP otherwise).
+- **`track-ended` changes nothing.** The log has no event for a feed that stopped, and adding one is a change to `packages/core`. It is acknowledged.
+- **`room-closed` alone makes a night.** With no session it starts one at its earliest track, publishes every feed (under each track's own `track-started` key, so the two tellings of a feed are one command), records every file with its kind, label and owner said outright, ends the session at `closedAtMs` and starts assembly. A file outside `raw/<room>/files/` is not recorded.
+- **How the API knows `room-closed` arrived** (`roomClosedReported`). The log has no event for the report, and a night that recorded nothing leaves no event at all. So it is read from what the report leaves: `recorded.json` exists, and every key under `raw/<room>/files/` is a recorded track of an ended session. Until then the close is asked for again and assembly waits.
+- **The waits are workflows** (`relay/RoomWorkflows.ts`), as D39 asks. `RelayEmptyRoom`, one run per room and moment: a durable five-minute timer, `GET` the room, and if nobody is there (or the relay no longer has it) end the session and start the close. If the relay cannot be asked the run ends as `unknown`: the relay's next start looks at every room again. `RelayRoomClose`, one run per room: look for the report, ask for the close if it is not there, wait a minute, again; parked for a person after 240 asks. It is started by the admin's stop and by the empty-room run, and by a trigger on `SessionEnded` (from the end of the log), which is what makes it certain. The admin's stop therefore answers at once and never fails on the relay being away.
+- **Reconciliation** (`relay/reconcile.ts`, `afterLookingAtRelay`) runs in the background when the API starts and inside the `relay-started` callback. Every night being recorded has its room opened again; an empty one starts the empty-room wait; one the relay refuses (409) or shows as closing starts the close. The relay's other rooms are looked at too: an ended night's room is closed, an empty room nobody published in waits. If the relay cannot be asked during `relay-started`, the callback is answered 503 and comes again.
+- **Callback statuses.** 401 before anything is parsed. 400 for a body that is not JSON or names another protocol version; 422 for a known event in the wrong shape; both logged as errors. 200 for an event the API does not know, a duplicate, and a room it has no session for. 500 when our storage fails and 503 when reconciliation could not reach the relay, both of which the relay retries.
+- **Assembly on the relay.** The look step lists only `recorded.json` and `raw/<session>/files/`; the packet log and the manifests are never counted. LiveKit's rule "files the log never heard of park the run" becomes "wait, the close is being asked for again", bounded by the same 2000 looks. A night that recorded nothing is deleted as before, and its `raw/` and `live/` folders with it.
+- **Deleting a session** also deletes `raw/<id>/` and `live/<id>/` when its files are the relay's, or when the relay is the backend and the session is not assembled yet. A session LiveKit recorded keeps its raw files, as it always has.
+- **A match during the night** (`MATCH_WORKFLOW=on`, relay only). `source/<n>` has a second answer, `Live`: the session is still being recorded and the live pieces cover the match (`liveSourceFor`: the first game picture with any of the range, and every sound; a track is done when its pieces reach the range's end or it has stood still for 30 seconds). A new step, `encode-live`, cuts the range into `sessions/<session>/matches/<match>.mp4`: pieces joined per part, timestamps moved to near zero, re-encoded to the frame, a gap between parts black, sounds mixed at their own times. It runs once; the run then waits for the assembled session and makes its clips as before. The helpers are `relay/livePieces.ts` (plain) and `relay/liveCut.ts`.
+- **Epoch-sized timestamps.** ffprobe reports a fragmented MP4 that carries Unix time as lasting until its end timestamp (56 years). `readProbe` now takes the start time off when the start is Unix-sized.
+
+**What the relay's files were assumed to be.** `relay.ts` says "H.264 or Opus in fragmented MP4" and nothing about the timestamps inside `raw/<room>/files/<track>.mp4`. Tests generate both shapes (starting at zero, and carrying Unix time, with no `mfra`) with ffmpeg 9.1 and run measuring, both previews and the clipper on each: all pass, picture and sound together, once the length is read correctly. The spike's mis-cut was not reproduced with `-ss` before `-i` on single-track files; it was seen with joined pieces under `-copyts`, which the live cut avoids by moving timestamps first. Assumed and not checked against a real file: one track per file, 64-bit or 32-bit `tfdt`, sizes that fit 32-bit box headers, B-frame-free H.264, and that ffmpeg can find a night-long fragmented file's length and seek in it over HTTP without an index.
+
+**The fake relay** (`apps/server/src/testing/fakeRelay.ts`) is an HTTP server with the contract's command endpoints, signature check and statuses; rooms, peers and tracks changed by methods that stand for the page and OBS and check the API's tokens with `verifyRelayToken`; signed callbacks with the contract's ids; and the storage layout (manifests, files, `recorded.json`). It has no socket, signalling, WHIP or media, does not retry callbacks on the contract's schedule (tests send again themselves), and its files are placeholder bytes.
+
+**Tested** (`relayDecisions`, `relayNight`, `relayMedia`, `relayMatchLive`, `relayWiring` under `apps/server/test`): every decision as a plain function; D41's eight stories over real HTTP on Postgres with the real workflows; callbacks twice, backwards, unsigned, signed for the other direction, stale, malformed, unknown, and for rooms that are not ours; `room-closed` before `track-ended`; a relay that dies while making files; a relay that is away or has another secret; a night that recorded nothing; the real wiring from settings.
+
+**Not tested until the real relay and page exist**
+
+- Anything against the real relay: its answers, its callback retries, its files, its clock, its `recorded.json`.
+- The room page joining with a `RelayJoin`, and OBS or the companion against a relay `whipUrl`.
+- A real night's files through assembly and the clipper, over signed links rather than local paths; a night-long file.
+- The live cut on GStreamer's pieces, including a change of resolution inside a track.
+- Any of it deployed: the stack does not set these settings.
+
+**Known gaps**
+
+- A match cut from live pieces is a file in the bucket and nothing more. No event says it exists, so the site cannot show it. That needs an event in `packages/core`.
+- Deleting a session while it is being recorded leaves its room open on the relay, and the next join is sent back into it, where nothing can be recorded. LiveKit has the same hole.
+- Switch backends between nights. A night that ended under LiveKit and is still waiting for its recordings when the API restarts on the relay waits for a report that will not come, and is parked after its 2000 looks.
+- The API's memory of nothing: a feed removed before a relay restart can stream again (D41's open point stands).
+- `GET /v1/health` is unsigned, so `available` is true for a relay with another secret; joining then answers 503 and the log says why.
