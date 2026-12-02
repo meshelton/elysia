@@ -95,7 +95,8 @@ export const listObjects = async (config: S3Config, prefix: string): Promise<{ k
  * lifecycle rule, or `abort`, removes them).
  */
 export type MultipartUpload = {
-  part: (body: Uint8Array) => Promise<void>;
+  /** Uploads part `number` (from 1). Parts may be sent in any order; the file is their bodies in number order. */
+  part: (number: number, body: Uint8Array) => Promise<void>;
   complete: () => Promise<void>;
   abort: () => Promise<void>;
 };
@@ -107,9 +108,7 @@ export const startMultipartUpload = async (config: S3Config, key: string): Promi
   const id = unescapeXml(uploadId);
   const etags: string[] = [];
   return {
-    part: async (body) => {
-      const number = etags.length + 1;
-      etags.push(""); // keeps the number even if two parts were ever sent at once
+    part: async (number, body) => {
       const response = await ok(await request(config, "PUT", key, { partNumber: String(number), uploadId: id }, body), `upload part ${number} of ${key}`);
       await response.arrayBuffer();
       const etag = response.headers.get("etag");
@@ -117,6 +116,7 @@ export const startMultipartUpload = async (config: S3Config, key: string): Promi
       etags[number - 1] = etag;
     },
     complete: async () => {
+      for (let i = 0; i < etags.length; i++) if (!etags[i]) throw new Error(`complete upload ${key}: part ${i + 1} was never uploaded`);
       const xml = `<CompleteMultipartUpload>${etags.map((etag, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${etag}</ETag></Part>`).join("")}</CompleteMultipartUpload>`;
       const answer = await (await ok(await request(config, "POST", key, { uploadId: id }, xml), `complete upload ${key}`)).text();
       // S3 can answer 200 with an error inside.

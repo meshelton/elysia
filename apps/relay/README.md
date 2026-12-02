@@ -23,7 +23,7 @@ In the media bucket, as `relayKeys` in the contract names them:
 - `raw/<room>/pcap/<run>/000001.pcap`, ...: **the packet log, the record of the night.** Every RTP packet of every track as it arrived, a complete pcap file every two seconds. A relay that is killed loses what it had not yet uploaded, under two seconds.
 - `raw/<room>/tracks/<track>.json`: what the log's ports mean, rewritten every 30 seconds.
 - `live/<room>/<track>/<part>/00000.m4s`, ... and `index.json`: **the live pieces**, for reading a time range while the night goes on. Each piece plays by itself. They start a second or two into a track and have a hole of a few seconds if the recorder dies.
-- `raw/<room>/files/<track>.mp4`: each track as one fragmented MP4, made from the packet log when the API closes the room. It starts at timestamp zero and ends with an index of its fragments (`mfra`), so a reader can seek in it over HTTP without fetching it all.
+- `raw/<room>/files/<track>.mp4`: each track as one fragmented MP4, made from the packet log when the API closes the room. It starts at timestamp zero and carries an index of its fragments (`sidx`) in front of the first, so a reader can seek in it over HTTP without fetching it all.
 - `raw/<room>/recorded.json`: the body of `room-closed`, written last.
 
 ## How it is put together
@@ -42,6 +42,7 @@ src/liveRecorder.ts  starts, restarts and instructs the recorder; uploads its pi
 src/liveIndex.ts     a track's index of live pieces (plain data)
 src/convert.ts       packet log -> one file per track, streaming
 src/packets.ts       ordering and timing of a track's packets (plain functions)
+src/sidx.ts          the fragment index put into each file
 src/finish.ts        a closed room: manifests in, files and recorded.json out
 src/s3.ts            the S3 calls, signed by hand
 recorder/recorder.py the GStreamer recorder: a pipeline per track
@@ -111,8 +112,9 @@ apps/relay/scripts/assets.sh                         # test media, into apps/rel
 pnpm --filter @smash-clips/relay bundle-page
 cd apps/relay
 scripts/test-env.sh scripts/dev.sh up
-scripts/test-env.sh node scripts/stories.ts all      # or one of: night reload replace feed recorder-kill relay-restart api-down
+scripts/test-env.sh node scripts/stories.ts all      # or one of: night reload replace feed recorder-kill relay-restart sigterm api-down
 scripts/test-env.sh node scripts/stories.ts seek     # four minutes: a long file, read by seeking over HTTP
+scripts/test-env.sh node scripts/stories.ts obs      # a real OBS driven by the companion (needs its image and binaries)
 scripts/test-env.sh node scripts/measure.ts          # CPU and memory of a five-person night
 scripts/test-env.sh scripts/dev.sh down
 ```

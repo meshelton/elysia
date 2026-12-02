@@ -6,8 +6,10 @@
 // track's packets are put back in sending order within a two-second window
 // and placed on the relay's clock (src/packets.ts), written as a pcap stream
 // into a `gst-launch-1.0` of the track's own, whose output goes to the bucket
-// as a multipart upload while it is produced. Nothing is held but the piece
-// being read, each track's window and one part of each upload. GStreamer does
+// as a multipart upload while it is produced, with an index of its fragments
+// put in front at the end (src/sidx.ts) so that the file can be seeked over
+// HTTP. Nothing is held but the piece being read, each track's window and two
+// parts of each upload (the first, which goes up last, and the current one). GStreamer does
 // the media work: `pcapparse` reads our stream, `rtph264depay`/`rtpopusdepay`
 // take the media out of RTP, `isofmp4mux` writes the file.
 //
@@ -29,6 +31,7 @@ import {
 import { PacketOrderer, Retimer, type RtpPacket } from "./packets.ts";
 import { fileHeader, isRtcp, readRecords, RECORD_OVERHEAD, withoutHeaderExtension, writeRecord } from "./pcap.ts";
 import type { MultipartUpload, Storage } from "./s3.ts";
+import { FragmentIndexer } from "./sidx.ts";
 
 /** How much of a track is looked at before its clock is placed on the relay's. */
 const ANCHOR_SPAN_MICROS = 5_000_000;
@@ -44,12 +47,10 @@ export const converterArguments = (manifest: Pick<RelayTrackManifest, "logPort" 
   // avc3 keeps the H.264 parameter sets in the stream, so a camera that changes
   // resolution part-way (browsers do, and simulcast starts small) stays one file.
   const depay = video ? "rtph264depay ! h264parse config-interval=-1 ! video/x-h264,stream-format=avc3 ! h264timestamper" : "rtpopusdepay ! opusparse";
-  // write-mfra: the file ends with an index of its fragments, so a reader can seek in it over HTTP range requests
-  // without reading it all (ffmpeg looks for it at the end of a fragmented file).
   // The jitter buffer is here for one thing: it gives each buffer its time from
   // the RTP timestamp (mode=none: from that alone). Without it the muxer
   // refuses the stream. The packets already arrive in order, so it holds nothing.
-  const pipeline = `fdsrc fd=0 ! pcapparse dst-port=${manifest.logPort} caps=${caps} ! rtpjitterbuffer mode=none latency=0 ! ${depay} ! isofmp4mux fragment-duration=2000000000 write-mfra=true ! fdsink fd=1`;
+  const pipeline = `fdsrc fd=0 ! pcapparse dst-port=${manifest.logPort} caps=${caps} ! rtpjitterbuffer mode=none latency=0 ! ${depay} ! isofmp4mux fragment-duration=2000000000 ! fdsink fd=1`;
   return ["-q", ...pipeline.split(" ")];
 };
 
@@ -228,29 +229,41 @@ export const gstFileSink =
     child.stdin!.on("error", () => {}); // the process died; its exit says why
     const exited = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
 
+    // The file goes up in parts as GStreamer writes it, except its start: the init boxes and the first part's worth
+    // of fragments are held back and uploaded last, as part 1, with the fragment index (`sidx`) put between them.
     let upload: MultipartUpload | undefined;
     let uploadError: string | undefined;
+    const indexer = new FragmentIndexer();
+    let seen = 0;
+    const init: Buffer[] = [];
+    const first: Buffer[] = [];
+    let firstBytes = 0;
+    let firstFull = false;
     let pending: Buffer[] = [];
     let pendingBytes = 0;
+    let nextPart = 2;
     let bytes = 0;
     let head = Buffer.alloc(0);
     let work: Promise<void> = Promise.resolve();
-    const sendPart = (body: Buffer) => {
+    const sendPart = (number: number, body: Buffer) => {
       work = work.then(async () => {
         if (uploadError) return;
         try {
           upload ??= await storage.multipart(key);
-          await upload.part(body);
+          await upload.part(number, body);
         } catch (error) {
           uploadError = error instanceof Error ? error.message : String(error);
         }
       });
       return work;
     };
-    child.stdout!.on("data", (chunk: Buffer) => {
-      bytes += chunk.length;
-      // The start of the file, for its first fragment's time.
-      if (head.length < 256 * 1024) head = Buffer.concat([head, chunk]);
+    const takeMedia = (chunk: Buffer) => {
+      if (!firstFull) {
+        first.push(chunk);
+        firstBytes += chunk.length;
+        firstFull = firstBytes >= PART_BYTES;
+        return;
+      }
       pending.push(chunk);
       pendingBytes += chunk.length;
       if (pendingBytes >= PART_BYTES) {
@@ -259,8 +272,20 @@ export const gstFileSink =
         pendingBytes = 0;
         // Hold GStreamer back while the part goes up, so parts do not pile up in memory.
         child.stdout!.pause();
-        void sendPart(body).then(() => child.stdout!.resume());
+        void sendPart(nextPart++, body).then(() => child.stdout!.resume());
       }
+    };
+    child.stdout!.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+      // The start of the file, for its first fragment's time.
+      if (head.length < 256 * 1024) head = Buffer.concat([head, chunk]);
+      indexer.push(chunk);
+      const start = seen;
+      seen += chunk.length;
+      // Everything before the first fragment is the init boxes.
+      const initBytes = indexer.firstFragmentAt === undefined ? chunk.length : Math.max(0, Math.min(chunk.length, indexer.firstFragmentAt - start));
+      if (initBytes > 0) init.push(chunk.subarray(0, initBytes));
+      if (initBytes < chunk.length) takeMedia(chunk.subarray(initBytes));
     });
 
     return {
@@ -282,7 +307,10 @@ export const gstFileSink =
         // Nothing is put at the key for a track that produced no frame.
         const start = firstFragmentSeconds(head);
         if (start === undefined) return fail("no playable media in what arrived (no complete frame)");
-        if (pendingBytes > 0) await sendPart(Buffer.concat(pending, pendingBytes));
+        if (pendingBytes > 0) await sendPart(nextPart++, Buffer.concat(pending, pendingBytes));
+        const sidx = indexer.sidx() ?? Buffer.alloc(0);
+        bytes += sidx.length;
+        await sendPart(1, Buffer.concat([...init, sidx, ...first]));
         if (uploadError || !upload) return fail(`upload failed: ${uploadError ?? "nothing was uploaded"}`);
         try {
           await upload!.complete();

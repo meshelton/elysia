@@ -348,18 +348,33 @@ export const frameHashes = (file: string, kind: "video" | "audio"): string[] =>
     .filter((line) => line && !line.startsWith("#"))
     .map((line) => line.split(",")[5]!.trim()); // the sixth column; side data, when a packet has any, follows it
 
-/** How many of `recorded`'s frames are, in order, a run of `sent`'s (the recording may start late and end early). */
-export const matchingRun = (sent: string[], recorded: string[]): { matched: number; offset: number } => {
-  if (recorded.length === 0) return { matched: 0, offset: -1 };
-  for (let offset = sent.indexOf(recorded[0]!); offset >= 0; offset = sent.indexOf(recorded[0]!, offset + 1)) {
-    let matched = 0;
-    while (matched < recorded.length && sent[(offset + matched) % sent.length] === recorded[matched]) matched++;
-    if (matched === recorded.length) return { matched, offset };
+/**
+ * Compares what was recorded with what was sent, frame by frame: `matched`
+ * recorded frames are the source's, in order, starting at the source's frame
+ * `offset`; `skipped` source frames in between are not in the recording (lost
+ * on the way); `foreign` recorded frames are not the source's next ones at all
+ * (damaged, or not from it). A recording may start late and end early.
+ */
+export const matchingRun = (sent: string[], recorded: string[]): { matched: number; offset: number; skipped: number; foreign: number } => {
+  const offset = recorded.length > 0 ? sent.indexOf(recorded[0]!) : -1;
+  if (offset < 0) return { matched: 0, offset, skipped: 0, foreign: recorded.length };
+  let at = offset;
+  let matched = 0;
+  let skipped = 0;
+  let foreign = 0;
+  for (const frame of recorded) {
+    // Look a little ahead in the source for this frame: a few may have been lost.
+    let ahead = 0;
+    while (ahead < 50 && sent[(at + ahead) % sent.length] !== frame) ahead++;
+    if (ahead === 50) {
+      foreign++;
+      continue;
+    }
+    skipped += ahead;
+    at += ahead + 1;
+    matched++;
   }
-  let best = 0;
-  const offset = sent.indexOf(recorded[0]!);
-  if (offset >= 0) while (best < recorded.length && sent[(offset + best) % sent.length] === recorded[best]) best++;
-  return { matched: best, offset };
+  return { matched, offset, skipped, foreign };
 };
 
 /** User + system CPU seconds, resident memory and thread count of a process. */
@@ -383,7 +398,7 @@ export const usage = (pid: number | undefined): { cpu: number; rssMb: number; th
 export const relayPids = (): { relay?: number; worker?: number; recorder?: number } => {
   const top = execFileSync("docker", ["--context", "default", "top", settings.container, "-eo", "pid,args"]).toString().split("\n").slice(1);
   const find = (pattern: RegExp) => {
-    const line = top.find((l) => pattern.test(l));
+    const line = top.find((l) => pattern.test(l) && !/docker-init|tini/.test(l)); // not the container's init, which carries the same words
     return line ? Number(line.trim().split(/\s+/)[0]) : undefined;
   };
   const relay = find(/node .*apps\/relay\/src\/main\.ts/);

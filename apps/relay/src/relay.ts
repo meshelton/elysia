@@ -918,6 +918,8 @@ export class Relay {
       for (const track of [...room.tracks.values()]) {
         track.ended = true;
         for (const close of track.closers) close();
+        // No more packets after this, so that the manifest's last word matches the log's.
+        if (!track.producer.closed) track.producer.close();
         void this.writeManifest(room, track, true);
       }
     }

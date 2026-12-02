@@ -983,3 +983,65 @@ The test Postgres container now starts with `max_connections=400`: with these fi
 - Switch backends between nights. A night that ended under LiveKit and is still waiting for its recordings when the API restarts on the relay waits for a report that will not come, and is parked after its 2000 looks.
 - The API's memory of nothing: a feed removed before a relay restart can stream again (D41's open point stands).
 - `GET /v1/health` is unsigned, so `available` is true for a relay with another secret; joining then answers 503 and the log says why.
+
+## D42. The relay as a service (decided alone, 2026-12-02; to confirm)
+
+The spike in `apps/relay` (D38) is now the relay service, built to the contract (D41, `packages/core/src/relay.ts`), which it did not change. Nothing is deployed. How to run it and its tests: `apps/relay/README.md`. The spike's code and measurements are at commit `26edced` and in `docs/spikes/mediasoup-relay.md`.
+
+**What was built**
+
+- **Signalling** on one WebSocket (`/v1/signal`): all fifteen requests, seven notifications and nine error codes; page tokens checked with `verifyRelayToken`; what may be published and whether one may watch, from the token; presence, tracks, speaking (mediasoup's audio-level observer on microphones), pausing, preferred layers, ICE restart; one peer per user, a second join taking the first one's place; the resume key and the 15 second grace time; a socket silent for three pings treated as dropped.
+- **WHIP** (`/v1/whip`) for OBS and ffmpeg with WHIP tokens, the spike's SDP bridge unchanged: 201, 400, 401, 403 for a removed feed, 404 for a room that is not open; a second POST with the same key replaces the first.
+- **Rooms** opened only by the API's signed `PUT`; the signed commands; signed callbacks sent until acknowledged, with the contract's ids, waits and reading of the answer.
+- **Both recordings** as D40 decided: the packet log under `raw/<room>/pcap/<run>/`, and live pieces with an index under `live/<room>/<track>/`. One recorder process for all tracks, restarted when it dies; health says `restarting` meanwhile.
+- **Closing a night**: every manifest in the bucket, whichever run wrote it, becomes `raw/<room>/files/<track>.mp4`; `recorded.json` is written and `room-closed` sent. Safe to ask for twice, and after a relay that died part-way.
+- **An image** (`apps/relay/Dockerfile`, 573 MB) and `apps/relay/scripts/dev.sh` to run it locally.
+
+**Choices**
+
+- **Live pieces go to the bucket through Node, not through GStreamer's S3 sink.** The recorder writes each piece to a spool directory (`multifilesink`), reports the file when it is closed, and the relay uploads and deletes it. The S3 sink needed a patched build of gst-plugins-rs ("No HTTP client was available"), which we would have carried; this way there is one S3 client (the one the packet log already uses, signed by hand, path-style, so MinIO, Spaces and R2 are alike), no patch, and storage that hangs cannot stall a pipeline. Cost: a piece is uploaded when the next one begins, so a range is readable about two seconds later than in the spike.
+- **Debian 13, not Arch.** The image is `node:26.14.0-trixie-slim` like the other services. Debian's GStreamer is 1.26.2 (the spike used 1.28.9) and every element works on it. Debian does not package GStreamer's Rust plugins, so `isofmp4mux` is built in the image from gst-plugins-rs 0.15.4, unpatched. Pins: base images by digest; Debian packages by a dated snapshot (`snapshot.debian.org`, 2026-12-01); the Rust crates by a `Cargo.lock` of our own in `apps/relay/docker/` (the tag's own is stale and fails `--locked`); npm by the lockfile. Debian's plugin packages would bring Mesa and LLVM along, so the eight plugin files used are copied out of them and only the libraries they link to are installed.
+- **GStreamer never sees RTP header extensions.** In a real run the recorder aborted (an assertion in 1.26's `rtpbasedepayload` header-extension cache) and every track lost five seconds of live pieces. The live copy is now consumed without header extensions and the converter cuts them out of each packet before GStreamer reads it. The packet log keeps them. Not seen again since, but the trigger was not found, so this is a remedy that worked, not an explanation.
+- **The converter streams.** One pass over a run's pieces, in order; each track's packets are put in sending order within a two-second window, placed on the relay's clock, and written as a pcap stream into a `gst-launch-1.0` of the track's own, whose output is uploaded in parts while it is produced. Memory is one piece, the windows and two parts per track being converted, whatever the night's length; nothing touches the disk. A track's process lives from its first packet until ten seconds after its last, so no more run at once than tracks were live at once.
+- **A track's place in time.** The sender's RTP clock is anchored on the relay's clock from the track's first five seconds (the least delayed packets), and frames keep the sender's spacing from there. When the two clocks disagree by more than five seconds for 25 packets in a row (a sender that froze its clock while paused, or restarted), the track is anchored again at that packet's arrival and the timestamps written out move by the same amount, so the file has the gap and time never runs backwards. A browser's paused camera needs none of this: its timestamps already contain the pause. The spike anchored on the whole track, which a streaming converter cannot do.
+- **The files can be seeked over HTTP** (asked for by the API's side). GStreamer's fragmented MP4 has no index, and ffmpeg then makes a request per fragment (and by default ignores a trailing `mfra`). The relay puts a `sidx` box in front of the first fragment: it watches the muxer's output go by, notes each fragment's place, time and length, holds the file's first part back and uploads it last with the index in. Files start at timestamp zero; `firstFrameAtMs` is the first frame's real time.
+- **`firstFrameAtMs` is the first frame in the file**, which is the first packet's time unless the first frames could not be decoded; `lastFrameAtMs` is the last packet's.
+- **A resume key of a closed room answers `no-room`**, not `unauthorized` (asked for by the page's side: "the night is over" against "connection lost"). Closed rooms' keys are remembered for six hours.
+- **`leave` then an immediate close of the socket is a leave.** A socket's close is handled after the requests it sent, so a page that says goodbye on `pagehide` without waiting is not given the grace time.
+- **`GET /v1/health` also carries `nowMs`**, the relay's clock (asked for by the API's side; an added optional field, no version change).
+- **A media transport that dies does not end the peer.** A page's transport whose ICE disconnects is kept for the grace time so that `restartIce` can save it, then closed; its tracks end with reason `lost` and the peer stays while its socket lives. A WHIP feed is dropped at once (OBS posts again).
+- **A simulcast camera is recorded at its full-size layer** by both recorders. The packet log starts with the track and so opens with the few frames of the small layer that arrive before the full one; the live pieces start later and have none.
+- **Keyframes.** Asked for at the start of each live part, after a packet that never came, every second on a game feed's live copy and every two on a camera's.
+- **The packet log's uploads are retried** for as long as less than 256 MB of pieces are waiting; beyond that the oldest piece is given up and counted. The spike gave up after three tries.
+- **SIGTERM** stops the tracks, writes every manifest as ended, lets the recorder finish its pieces and flushes the packet log. It does not close rooms: the API does, and the next run makes the files.
+- **`ws` 8.23.1** is the one new dependency (Node has no WebSocket server). The relay is plain TypeScript with Effect's Schema from the contract; it is not an Effect program.
+
+**What differs from the spike**, beyond D41's list: the S3 sink and its patch are gone; the tools image (Arch, 2.85 GB) is gone; `convert.ts` and `liveFiles.ts` as tools run by hand are gone (reading a range of live pieces is `livePiecesInRange` in the contract); the Rust benchmark, the bad-network forwarder, the detector stand-in, `/taps` and `/stand-in-viewers` are removed (they are in the history at `26edced`). `GET /v1/debug/stats` exists only with `RELAY_DEBUG=1` and is signed.
+
+**Real runs** (scripts in `apps/relay/scripts`, all on this machine against the image, a stand-in API that verifies every callback, headless Chromium on a test page of the relay's own, ffmpeg over WHIP, a local MinIO):
+
+- *The whole story.* `PUT` to `room-closed` with two people, a watch-only person, three WHIP feeds and a capture card: 11 tracks, 11 files, no decode error, each starting at zero. The game feed (30 s, 1080p60, 7 Mbit/s): 1800 of 1800 frames identical to what was sent; 1500 of the 1501 Opus packets identical (one never arrived; sound has no retransmission). One instant published on two connections lands within 6.5 ms across four files. `room-closed` came 0.7 s after the close; a second close sent it again from `recorded.json`.
+- *A dropped socket* resumed within the grace time kept its tracks and nobody was told; beyond it the peer was dropped 16 s after the drop and the key refused. A reload's `leave` ended the tracks at once.
+- *A second join* got the first one `elsewhere`; *a removed feed* was refused with 403 and ffmpeg gave up.
+- *The recorder killed* (SIGKILL): health said `restarting` for under half a second, every track resumed as part 2 with a hole of 2.7 to 4.1 s in its live pieces, and the packet log had every frame.
+- *The relay killed* mid-night and started again: `relay-started`, the room opened again by `PUT`, and the close made eight files from both runs; the first run's end 1.4 s before the kill, the gap in the night 6.6 s.
+- *SIGTERM*: exit in 141 ms with every packet the manifest counts in the bucket.
+- *The API down* for ten seconds: three callbacks waited and arrived within 6.1 s of its return, each once.
+- *A four-minute file* (211 MB, converted in 3 s): `ffmpeg -ss 220 -t 5 -c copy` over HTTP made 3 requests and fetched about 10 MB.
+- *A real OBS* through the companion's unchanged Docker test: all 17 of its checks passed; 1826 frames at 1920x1080 with a keyframe every 1.000 s; and this machine's Chromium watched it (478 frames decoded), which the spike had not tried.
+
+**Cost of a five-person night**, measured as the spike did (five headless Chromium each sending a 720p camera in two layers and a microphone and watching everyone and one game feed; two 1080p60 game feeds by ffmpeg; 60 s at steady state; an i9-10850K whose other threads were busy with those browsers, load average 8): Node 30.4% of one core and 267 MB, the worker 21.9% and 38 MB, the recorder 15.9% and 104 MB in 72 threads: **68% of one core and 409 MB**, for 14 tracks, 50 browser consumers and 3374 packets a second (23.9 Mbit/s) into the log. The spike measured 77.5% the same way. Node's share now includes uploading the live pieces. While a room was being closed the relay's memory rose to 560 MB for two seconds (14 files, 214 MB). Still not measured on a 2-vCPU server.
+
+**A camera's two layers.** With the page's caps (200 kbit/s and 1.7 Mbit/s) mediasoup received 140 to 190 kbit/s on the small layer and 1.5 to 1.8 Mbit/s on the full one in the first twelve seconds, and 1.69 Mbit/s later; the packet log took 1.77 Mbit/s for that track. Under five browsers' load Chromium sent the full layer at 640 wide; alone, at 1280.
+
+**Untested or open**
+
+- A real network: no TURN, TCP fallback, NAT; Firefox and Safari; DigitalOcean Spaces or R2 as the bucket; the real server's CPU.
+- Anything longer than four minutes. The converter's memory does not grow with length by design, and that design was run on four minutes only.
+- `index.json` is rewritten whole every two seconds, as the contract says. After three hours it lists 5400 pieces (about 650 KB) per track, so a dozen tracks upload some 4 MB a second of index. It should become a file per part, or be appended to; that is a change to the contract.
+- The recorder's abort on header extensions: avoided, not explained. A recorder that dies for another reason costs each track 3 to 5 seconds of live pieces, never the packet log.
+- A track is anchored on its first five seconds. A sender that bursts at its start pulls the whole track early by the burst, as in the spike.
+- Conversions abandoned by a relay that died leave unfinished multipart uploads in the bucket. A lifecycle rule should remove them.
+- A removed feed's id, a closed room's resume keys and waiting callbacks live in memory and are lost with the process (D41 says what covers for them).
+- The relay does not limit how many rooms, peers or tracks it takes.
+- A capture card and pausing were exercised through the test page; a real screen share was not.
