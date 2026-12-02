@@ -65,6 +65,7 @@ const session = (more: Partial<SessionDetail> = {}): SessionDetail => ({
   ],
   markers: [],
   clips: [],
+  highlights: [],
   ...more,
 });
 

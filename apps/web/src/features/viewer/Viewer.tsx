@@ -18,6 +18,7 @@ import { SessionClock } from "./clock.ts";
 import { errorMessage, isUnauthorized } from "./errors.ts";
 import { keyAction } from "./keyboard.ts";
 import { applyLayout, audioOffFor, layoutTracks, stagePicture } from "./layouts.ts";
+import { moduleUi } from "../../modules/index.ts";
 import { Matches } from "./Matches.tsx";
 import {
   type CamState,
@@ -259,10 +260,14 @@ export function Viewer(props: {
         duration: session.duration ?? 0,
         tracks: tracksForLayout,
         markers,
+        // What the session's game module thinks is worth a clip (a KO, say).
+        moduleHighlights: session.highlights,
         ...(suggestPresetId === undefined ? {} : { presetId: suggestPresetId }),
       }),
-    [session.duration, tracksForLayout, markers, suggestPresetId],
+    [session.duration, session.highlights, tracksForLayout, markers, suggestPresetId],
   );
+  /** The game module's own view of the session's matches, when it has one. */
+  const ModulePanel = moduleUi(session.moduleId)?.SessionPanel;
 
   const setIn = useCallback(() => {
     const time = clock.time();
@@ -574,7 +579,11 @@ export function Viewer(props: {
         onRange={setRange}
       />
 
-      <Matches matches={session.matches} onJump={(time) => clock.seek(time)} />
+      {ModulePanel ? (
+        <ModulePanel session={session} onJump={(time) => clock.seek(time)} />
+      ) : (
+        <Matches matches={session.matches} onJump={(time) => clock.seek(time)} />
+      )}
 
       <Markers
         sessionId={session.id}
@@ -589,7 +598,7 @@ export function Viewer(props: {
         presets={suggestPresets}
         presetId={suggestPresetId}
         onPreset={setSuggestPresetId}
-        hasMarkers={markers.length > 0}
+        hasMarkers={markers.length > 0 || session.highlights.length > 0}
         onPreview={(suggestion) => clock.playRange(suggestion.start, suggestion.end)}
         onEdit={editSuggested}
         onMake={makeSuggested}

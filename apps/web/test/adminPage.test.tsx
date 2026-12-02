@@ -24,6 +24,8 @@ const api = vi.hoisted(() => ({
   },
 }));
 vi.mock("../src/api.ts", () => ({ run: (call: (client: typeof api) => unknown) => call(api) }));
+// What game modules add to the page has its own tests (smashPages.test.tsx); here it stays quiet.
+vi.mock("../src/features/smash/api.ts", () => ({ runSmash: () => new Promise<never>(() => {}) }));
 
 const never = () => new Promise<never>(() => {});
 const region = (name: string) => within(screen.getByRole("region", { name }));

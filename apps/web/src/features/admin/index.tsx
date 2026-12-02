@@ -1,4 +1,5 @@
 import "./admin.css";
+import { moduleUis } from "../../modules/index.ts";
 import { InvitesSection } from "./Invites.tsx";
 import { PeopleSection } from "./People.tsx";
 import { StorageSection } from "./Storage.tsx";
@@ -18,6 +19,8 @@ export function AdminPage() {
       <StorageSection />
       <PeopleSection />
       <InvitesSection />
+      {/* What the installed game modules add: who a nickname belongs to, and the like. */}
+      {moduleUis.map((ui) => ui.AdminSections && <ui.AdminSections key={ui.id} />)}
     </div>
   );
 }

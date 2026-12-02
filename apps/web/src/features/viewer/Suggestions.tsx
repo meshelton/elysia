@@ -71,7 +71,7 @@ function SuggestionRow(props: {
 }
 
 /**
- * Clips the page suggests, one per marker: a few seconds around the moment,
+ * Clips the page suggests, one per marker and per highlight of the session's game (a KO, say): a few seconds around the moment,
  * in a ready-made layout. One click makes the clip; Edit puts it in the
  * clipper first. Which were already made is read from the session's clips.
  */
@@ -84,7 +84,7 @@ export function Suggestions(props: {
   /** The layout the suggestions are in. */
   presetId: LayoutPreset["id"] | undefined;
   onPreset: (presetId: LayoutPreset["id"]) => void;
-  /** Whether the session has markers at all (they may give no suggestions when nothing can be shown). */
+  /** Whether the session has markers or highlights at all (they may give no suggestions when nothing can be shown). */
   hasMarkers: boolean;
   onPreview: (suggestion: HighlightSuggestion) => void;
   onEdit: (suggestion: HighlightSuggestion) => void;

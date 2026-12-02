@@ -1,0 +1,125 @@
+/* The Smash pages. Colours and spacing come from the variables in theme.css. */
+
+.smash-matches { margin-top: calc(var(--gap) * 2); }
+.smash-matches h3 { margin: 0 0 var(--gap); }
+.smash-match-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--gap); }
+
+.smash-match {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--gap) 16px;
+}
+.smash-match-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px var(--gap); }
+.smash-match-head h4 { margin: 0; font-size: 1rem; }
+.smash-match-head h4 span { font-weight: 400; }
+.smash-match-actions { display: flex; gap: 8px; }
+.smash-result { margin: 6px 0 var(--gap); }
+
+.smash-tag {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.smash-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.smash-table th,
+.smash-table td { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--border); vertical-align: middle; }
+.smash-table thead th { color: var(--text-muted); font-weight: 500; font-size: 13px; }
+.smash-table tbody th { font-weight: 600; }
+.smash-table tbody tr:last-child th,
+.smash-table tbody tr:last-child td { border-bottom: 0; }
+
+/* A meter's colour: the port's own, or the team's. */
+.smash-port {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 8px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+.smash-port-red { background: #e5484d; }
+.smash-port-blue { background: #4c8dff; }
+.smash-port-yellow { background: #f2c94c; }
+.smash-port-green { background: #46b970; }
+
+.smash-stocks { display: inline-flex; gap: 4px; }
+.smash-stock { width: 10px; height: 10px; border-radius: 50%; background: var(--text); }
+.smash-stock-lost { background: transparent; border: 1px solid var(--text-muted); }
+.smash-winner { color: var(--success); }
+
+/* The game from start to end, with a mark where each stock was lost. */
+.smash-timeline {
+  position: relative;
+  height: 14px;
+  margin: var(--gap) 5px 4px;
+  border-radius: 999px;
+  background: var(--surface-raised);
+}
+.smash-ko {
+  position: absolute;
+  top: 2px;
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  outline: 2px solid var(--surface);
+}
+.smash-kos { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.smash-kos button { padding: 2px 10px; font-size: 13px; }
+
+.smash-notes { margin: var(--gap) 0 0; padding-left: 18px; color: var(--warning); font-size: 13px; }
+
+.smash-deleted { margin-top: var(--gap); color: var(--text-muted); }
+.smash-deleted ul { list-style: none; padding: 0; margin: 8px 0 0; display: grid; gap: 6px; }
+
+.smash-fix {
+  margin-top: var(--gap);
+  padding-top: var(--gap);
+  border-top: 1px solid var(--border);
+  display: grid;
+  gap: var(--gap);
+}
+.smash-fix h5 { margin: 0; font-size: 0.95rem; }
+.smash-fix label { display: grid; gap: 4px; font-size: 13px; color: var(--text-muted); }
+.smash-fix-fields,
+.smash-fix-player { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--gap); }
+.smash-fix-player { border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 12px 12px; margin: 0; }
+.smash-fix-player:disabled { opacity: 0.5; }
+.smash-fix-player legend { padding: 0 6px; font-size: 13px; }
+.smash-fix-roster,
+.smash-fix-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px var(--gap); }
+.smash-fix label.smash-check { display: inline-flex; align-items: center; gap: 6px; }
+.smash-fix-actions .danger { margin-left: auto; }
+
+.smash-stats { padding: calc(var(--gap) * 2) 0; }
+.smash-stats h1 { margin: 0 0 4px; font-size: 1.5rem; }
+.smash-section { margin-top: calc(var(--gap) * 3); overflow-x: auto; }
+.smash-section h2 { margin: 0 0 4px; font-size: 1.15rem; }
+.smash-section > p { margin: 0 0 var(--gap); }
+.smash-spark { color: var(--accent); vertical-align: middle; }
+
+.smash-who { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px var(--gap); padding: 10px 14px; }
+.smash-who > span { flex: 1 1 260px; }
+.smash-add-nickname { display: flex; gap: 8px; }
+.smash-add-nickname input { min-width: 0; width: 180px; }
+
+.smash-muted { color: var(--text-muted); }
+.smash-error { color: var(--danger); }
+/* For screen readers only: the rest of a button's name when the page shows several alike. */
+.smash-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

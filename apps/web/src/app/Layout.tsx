@@ -1,8 +1,12 @@
 /** The frame around every signed-in page: site name, navigation, who you are, sign-out. */
 import { useState } from "react";
 import { Link, NavLink, Outlet } from "react-router";
+import { moduleUis } from "../modules/index.ts";
 import { paths } from "../routes.ts";
 import { useAuth } from "./auth.tsx";
+
+/** Pages the installed game modules add (a stats page, say). */
+const modulePages = moduleUis.flatMap((ui) => ui.pages ?? []);
 
 export function Layout() {
   const { state, signOut } = useAuth();
@@ -34,6 +38,11 @@ export function Layout() {
             Sessions
           </NavLink>
           <NavLink to={paths.live}>Live</NavLink>
+          {modulePages.map((page) => (
+            <NavLink key={page.path} to={page.path}>
+              {page.label}
+            </NavLink>
+          ))}
           {user.role === "admin" && <NavLink to={paths.admin}>Admin</NavLink>}
         </nav>
         <div className="account">

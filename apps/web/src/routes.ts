@@ -8,6 +8,9 @@
  *   live          -> src/features/live/     LivePage()                   the live room
  *   admin         -> src/features/admin/    AdminPage()                  admins only
  *   login, signup -> src/app/
+ *
+ * A game module's own pages are listed by the module (`src/modules/`), under
+ * its own prefix, e.g. `/smash/stats`.
  */
 export const paths = {
   sessions: "/",
