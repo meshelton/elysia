@@ -162,7 +162,7 @@ const newWorld = async (): Promise<World> => {
 };
 
 /** Starts an API process over the world, and points the relay's callbacks at it. */
-const startApi = async (world: World, options: { readonly internalUrl?: string } = {}): Promise<Api> => {
+const startApi = async (world: World, options: { readonly internalUrl?: string; readonly secret?: string } = {}): Promise<Api> => {
   const durable = Layer.mergeAll(
     // The log starts assembly, and sees an ended night's room through to closed.
     workflowTriggers([sessionEndedTrigger, relayRoomCloseTrigger], { pollInterval: "20 millis" }),
@@ -181,7 +181,7 @@ const startApi = async (world: World, options: { readonly internalUrl?: string }
     ),
     Layer.provideMerge(LiveRoomOverRelay),
     Layer.provideMerge(relayNights({ emptyRoomSeconds: 0.3, closeResendSeconds: 0.2 })),
-    Layer.provideMerge(RelayLive({ publicUrl: RELAY_PUBLIC, internalUrl: options.internalUrl ?? world.relay.url, secret: SECRET, timeoutMs: 2000 })),
+    Layer.provideMerge(RelayLive({ publicUrl: RELAY_PUBLIC, internalUrl: options.internalUrl ?? world.relay.url, secret: options.secret ?? SECRET, timeoutMs: 2000 })),
   );
   const layer = serveRelayHttpApp({ port: 0, host: "127.0.0.1" }).pipe(
     Layer.provideMerge(durable),
@@ -316,6 +316,9 @@ describe("a night on the relay, story by story", () => {
     const api = await startApi(world);
 
     expect((await call(api, "mel", "GET", "/api/live")).json).toEqual({ available: true });
+    // Only someone signed in is let in, and nothing is opened for anyone else.
+    expect((await call(api, undefined, "POST", "/api/live/join")).status).toBe(401);
+    expect(world.relay.commands.filter((command) => command.startsWith("PUT"))).toEqual([]);
     const join = await joinAs(api, "mel");
     expect(join).toMatchObject({
       backend: "relay",
@@ -648,8 +651,14 @@ describe("a night on the relay, story by story", () => {
     const world = await newWorld();
     const api = await startApi(world);
     const mel = await enter(world, api, "mel");
+    // A link for OBS, made while the room was open and not opened in time.
+    const link = await call(api, "sam", "POST", "/api/live/obs-feeds", { label: "Melee" });
+    const { code } = parseCompanionLink((link.json as { link: string }).link)!;
     await world.relay.leave(mel.room, mel.peerId);
     await eventually(async () => world.relay.sent.at(-1), (sent) => sent?.callback.event === "room-closed", "the empty room to be closed");
+    // The room's night is over, though it never had a session: the code is refused, and nothing is opened.
+    expect((await call(api, undefined, "POST", "/api/companion/feeds", { code })).status).toBe(401);
+    expect(world.relay.isOpen(mel.room)).toBe(false);
     expect(world.relay.sent.at(-1)).toMatchObject({ callback: { recorded: [], unrecorded: [] }, status: 200 });
     expect(await eventsOf(world, mel.room)).toEqual([]);
     // The next join gets a new room: the finished one can never be opened again.
@@ -817,6 +826,37 @@ describe("the relay's callbacks", () => {
     world.relay.unavailable = false;
     expect(await world.relay.announce()).toBe(200);
     expect(world.relay.isOpen(mel.room)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A relay that is not there, or is not ours
+// ---------------------------------------------------------------------------
+
+describe("the relay's answers", () => {
+  it("a relay that does not answer: the room is unavailable, and the API still starts and serves", async () => {
+    const world = await newWorld();
+    // An address nothing listens on: a second relay, started and stopped.
+    const gone = new FakeRelay({ secret: SECRET, bucket: world.bucket });
+    const nowhere = await gone.listen();
+    await gone.close();
+    const api = await startApi(world, { internalUrl: nowhere });
+    expect((await call(api, "mel", "GET", "/api/live")).json).toEqual({ available: false });
+    expect((await call(api, "mel", "POST", "/api/live/join")).status).toBe(503);
+    expect((await call(api, "mel", "POST", "/api/live/obs-feeds", { label: "Melee" })).status).toBe(503);
+    // Nothing of the address or the failure reaches the page.
+    expect(JSON.stringify((await call(api, "mel", "POST", "/api/live/join")).json ?? "")).not.toContain("127.0.0.1");
+  });
+
+  it("a relay with another secret refuses every command, which the page sees as unavailable to join", async () => {
+    const world = await newWorld();
+    const api = await startApi(world, { secret: "not-the-relays-secret-not-the-relays-secret" });
+    // Health needs no signature, so the relay looks up; joining needs a signed command.
+    expect((await call(api, "mel", "GET", "/api/live")).json).toEqual({ available: true });
+    expect((await call(api, "mel", "POST", "/api/live/join")).status).toBe(503);
+    expect(world.relay.commands.at(-1)).toMatch(/-> 401$/);
+    // And the relay's callbacks are refused in turn: neither side believes the other.
+    expect(await world.relay.announce()).toBe(401);
   });
 });
 
