@@ -25,7 +25,9 @@ import { Auth } from "../services/Auth.ts";
 import { ClipRendering } from "../services/Clipper.ts";
 import { WorkflowsLive } from "./workflows.ts";
 import { ClipCommands, NotFound as CommandNotFound, SessionCommands } from "../services/Commands.ts";
+import { relayMediaPrefixes } from "../relay/night.ts";
 import { Highlights } from "../services/Highlights.ts";
+import { LiveRoom } from "../services/LiveRoom.ts";
 import { MediaStore, mediaKeys, type MediaStoreError } from "../services/MediaStore.ts";
 import { ReadModels } from "../services/ReadModels.ts";
 import { CompanionHandlersLive } from "./companion.ts";
@@ -244,7 +246,7 @@ export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
         Effect.gen(function* () {
           const user = yield* CurrentUser;
           // 404 for a session that does not exist, before anything is touched.
-          yield* readModels.getSession(params.sessionId).pipe(Effect.flatMap(orNotFound));
+          const record = yield* readModels.getSession(params.sessionId).pipe(Effect.flatMap(orNotFound));
           const clipRecords = yield* readModels.listClips(params.sessionId);
           // Clip files go first, while the clips are still listed. If any
           // step below fails, asking again repeats every step, each of which
@@ -256,6 +258,14 @@ export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
           });
           yield* Effect.forEach(clipRecords, (clip) => deleteListedClip(clip.id, user), { discard: true });
           yield* media.deletePrefix(mediaKeys.session(params.sessionId));
+          // A night on the relay also has its room's folders: the packet
+          // log, the per-track files and the live pieces.
+          const relayFolders = relayMediaPrefixes(params.sessionId, {
+            relayIsBackend: (yield* LiveRoom).backend === "relay",
+            assembled: record.status === "ready",
+            files: [...record.recordedTracks.map((track) => track.file), ...record.tracks.map((track) => track.original)],
+          });
+          yield* Effect.forEach(relayFolders, (prefix) => media.deletePrefix(prefix), { discard: true });
           yield* sessions.delete(params.sessionId, causedBy(user));
           // The admin page reloads its overview right after this answer.
           yield* readModels.caughtUp;

@@ -6,6 +6,11 @@
  * room, `../livekit/sessionWebhooks.ts` for what a webhook does). What is
  * here is the wiring: read, call, answer.
  *
+ * The media server is reached through `LiveRoom` (`../services/LiveRoom.ts`),
+ * which is LiveKit or the relay (DECISIONS.md D43). The handlers do not know
+ * which: who may join, the night's room being the session's id, the clock
+ * and the admin-only stop are the same either way.
+ *
  * "Now" is always the server's clock. The room page never sends a time, so
  * two people's clocks cannot disagree about where a marker or a match goes.
  */
@@ -33,10 +38,12 @@ import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import { randomBytes } from "node:crypto";
 import { handleLiveKitEvent, type HandleOptions } from "../livekit/sessionWebhooks.ts";
-import { roomToJoin, secondsInto, sessionIdOfRoom } from "../livekit/room.ts";
+import { secondsInto } from "../livekit/room.ts";
 import { MatchCommands, SessionCommands } from "../services/Commands.ts";
 import { Companion } from "../services/Companion.ts";
 import { LiveKit, LiveKitUnavailable } from "../services/LiveKit.ts";
+import { LiveRoom } from "../services/LiveRoom.ts";
+import { RelayUnavailable } from "../services/Relay.ts";
 import { ReadModels, type MatchRecord, type SessionRecord } from "../services/ReadModels.ts";
 import { SessionAssembly } from "../services/SessionAssembly.ts";
 import { answering, answerInternalError, ApiNotFound } from "./errors.ts";
@@ -78,7 +85,9 @@ const answeringUnavailable =
       Effect.flatMap((exit): Effect.Effect<A | HttpServerResponse.HttpServerResponse, ServiceUnavailable> => {
         if (Exit.isSuccess(exit)) return Effect.succeed(exit.value);
         const failure = Cause.squash(exit.cause);
-        return failure instanceof ServiceUnavailable || failure instanceof LiveKitUnavailable
+        return failure instanceof ServiceUnavailable ||
+          failure instanceof LiveKitUnavailable ||
+          failure instanceof RelayUnavailable
           ? Effect.fail(new ServiceUnavailable())
           : answerInternalError(where, exit.cause);
       }),
@@ -90,30 +99,16 @@ export const LiveLive = HttpApiBuilder.group(Api, "live", (handlers) =>
     // room, so finding or making it happens for one request at a time.
     const joining = yield* Semaphore.make(1);
 
-    /** The room for tonight: the one in use, or a new one. */
-    const findOrMakeRoom = Effect.gen(function* () {
-      const livekit = yield* LiveKit;
-      const readModels = yield* ReadModels;
-      const open = yield* livekit.listRooms;
-      const rooms = yield* Effect.forEach(open, (room) => {
-        const sessionId = sessionIdOfRoom(room);
-        // A room we did not name is not one of ours; leave it out.
-        if (sessionId === undefined) return Effect.succeed([]);
-        return readModels.getSession(sessionId).pipe(Effect.map((session) => [{ room, status: session?.status }]));
-      });
-      const existing = roomToJoin(rooms.flat());
-      if (existing !== undefined) return existing;
-      // The room's name becomes the session's id when someone first publishes.
-      const room: string = newId();
-      yield* livekit.createRoom(room);
-      return room;
-    }).pipe(Semaphore.withPermit(joining));
+    /** The room for tonight: the one in use, or a new one (each media server finds it its own way). */
+    const findOrMakeRoom = Effect.flatMap(LiveRoom, (liveRoom) => liveRoom.roomForTonight).pipe(
+      Semaphore.withPermit(joining),
+    );
 
     return handlers
       .handle("status", () =>
         Effect.gen(function* () {
-          const livekit = yield* LiveKit;
-          const available = yield* livekit.available;
+          const liveRoom = yield* LiveRoom;
+          const available = yield* liveRoom.available;
           const session = yield* liveSession;
           return {
             available,
@@ -126,14 +121,12 @@ export const LiveLive = HttpApiBuilder.group(Api, "live", (handlers) =>
       .handle("join", () =>
         Effect.gen(function* () {
           const user = yield* CurrentUser;
-          const livekit = yield* LiveKit;
-          const url = livekit.publicUrl;
-          if (url === undefined || !(yield* livekit.available)) return yield* Effect.fail(new ServiceUnavailable());
+          const liveRoom = yield* LiveRoom;
+          if (!(yield* liveRoom.joinable)) return yield* Effect.fail(new ServiceUnavailable());
           const room = yield* findOrMakeRoom;
-          // The identity is the user's id: recordings are filed under it, and
-          // a feed's owner is read back from it.
-          const token = yield* livekit.tokenFor({ identity: user.id, name: user.name, room });
-          return { url, token, room };
+          // The media server knows the person by their user id: recordings are
+          // filed under it, and a feed's owner is read back from it.
+          return yield* liveRoom.join({ room, user: { id: user.id, name: user.name } });
         }).pipe(answeringUnavailable("live.join")),
       )
       .handle("clipThat", ({ payload }) =>
@@ -196,9 +189,9 @@ export const LiveLive = HttpApiBuilder.group(Api, "live", (handlers) =>
       .handle("obsFeed", ({ payload }) =>
         Effect.gen(function* () {
           const user = yield* CurrentUser;
-          const livekit = yield* LiveKit;
+          const liveRoom = yield* LiveRoom;
           const companion = yield* Companion;
-          if (livekit.publicUrl === undefined || !(yield* livekit.available)) return yield* Effect.fail(new ServiceUnavailable());
+          if (!(yield* liveRoom.joinable)) return yield* Effect.fail(new ServiceUnavailable());
           // The same room `join` gives: the person need not be in it yet.
           const room = yield* findOrMakeRoom;
           // Nothing is made on the media server until the companion trades
@@ -222,23 +215,18 @@ export const LiveAdminLive = HttpApiBuilder.group(Api, "liveAdmin", (handlers) =
       const user = yield* CurrentUser;
       const sessions = yield* SessionCommands;
       const readModels = yield* ReadModels;
-      const livekit = yield* LiveKit;
+      const liveRoom = yield* LiveRoom;
       const session: SessionRecord = yield* liveSessionOrNotFound;
       // The session first: from here on the night is over whatever happens
       // to the room, and nothing published late is added to it.
       yield* sessions.end(session.id, { endedAt: new Date(yield* Clock.currentTimeMillis) }, causedBy(user));
-      // No more streaming in from OBS. Left behind, an ingress would let OBS
-      // reconnect into a room LiveKit makes afresh, which records nothing.
-      yield* livekit.deleteIngresses(session.id).pipe(Effect.catchTag("LiveKitUnavailable", () => Effect.void));
-      // Closing the room disconnects everyone and finishes every recording.
-      // Each sends an `egress_ended` webhook, and the last of them starts
-      // assembly (`sessionWebhooks.ts`).
-      const closed = yield* livekit.deleteRoom(session.id).pipe(
-        Effect.as(true),
-        Effect.catchTag("LiveKitUnavailable", () => Effect.succeed(false)),
-      );
+      // Closing the room disconnects everyone, OBS included, and finishes
+      // every recording. The media server reports them as they finish
+      // (LiveKit's `egress_ended` webhooks, the relay's `room-closed`), and
+      // assembly follows from that.
+      const closed = yield* liveRoom.endNight(session.id);
       yield* readModels.caughtUp;
-      if (closed) return;
+      if (closed === "finishing") return;
       // The media server is already gone, so no webhook will ever come:
       // nothing is being recorded any more, and the session is finished here.
       // As after the last webhook: a night that recorded nothing is
@@ -285,11 +273,6 @@ export const LiveKitWebhookRouteLive = HttpRouter.use((router) =>
   }),
 );
 
-/**
- * The services the live room needs beyond those the rest of the API already
- * has. `apps/server/src/app/layers.ts` does not provide them yet.
- */
-type NotWiredYet = LiveKit | MatchCommands | SessionAssembly;
 
 /** Both groups' handlers, as `handlers.ts` mounts them. */
 export const LiveHandlersLive = Layer.mergeAll(LiveLive, LiveAdminLive);

@@ -12,13 +12,7 @@
  * - 503: the media server is off or did not answer. A code is not used up
  *   by a 503, so the companion can try again.
  */
-import {
-  Api,
-  feedIdentity,
-  OBS_FEED_FPS,
-  OBS_FEED_VIDEO_KBPS,
-  obsFeedKey,
-} from "@smash-clips/core";
+import { Api, OBS_FEED_FPS, OBS_FEED_VIDEO_KBPS } from "@smash-clips/core";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -29,8 +23,10 @@ import type * as HttpServerResponse from "effect/http/HttpServerResponse";
 import { bearerToken, feedState } from "../companion/codes.ts";
 import { sessionIdOfRoom } from "../livekit/room.ts";
 import { Companion } from "../services/Companion.ts";
-import { LiveKit, LiveKitUnavailable } from "../services/LiveKit.ts";
+import { LiveKitUnavailable } from "../services/LiveKit.ts";
+import { LiveRoom } from "../services/LiveRoom.ts";
 import { ReadModels } from "../services/ReadModels.ts";
+import { RelayUnavailable } from "../services/Relay.ts";
 import { answerInternalError } from "./errors.ts";
 
 /**
@@ -48,7 +44,11 @@ const answeringCompanion =
           if (Exit.isSuccess(exit)) return Effect.succeed(exit.value);
           const failure = Cause.squash(exit.cause);
           if (failure instanceof Unauthorized) return Effect.fail(new Unauthorized());
-          if (failure instanceof ServiceUnavailable || failure instanceof LiveKitUnavailable) {
+          if (
+            failure instanceof ServiceUnavailable ||
+            failure instanceof LiveKitUnavailable ||
+            failure instanceof RelayUnavailable
+          ) {
             return Effect.fail(new ServiceUnavailable());
           }
           return answerInternalError(where, exit.cause);
@@ -70,7 +70,7 @@ export const CompanionHandlersLive = HttpApiBuilder.group(Api, "companion", (han
     .handle("claim", ({ payload }) =>
       Effect.gen(function* () {
         const companion = yield* Companion;
-        const livekit = yield* LiveKit;
+        const liveRoom = yield* LiveRoom;
         const readModels = yield* ReadModels;
         const claims = yield* companion.redeemCode(payload.code);
         if (claims === undefined) return yield* Effect.fail(new Unauthorized());
@@ -81,19 +81,24 @@ export const CompanionHandlersLive = HttpApiBuilder.group(Api, "companion", (han
           // The night the link was made for may have ended since.
           const session = yield* readModels.getSession(room);
           if (session !== undefined && session.status !== "recording") return yield* Effect.fail(new Unauthorized());
-          // Normally the room is there and this changes nothing. Should it
-          // have closed since the link was made, it must come back as a room
-          // that records: an ingress alone would have LiveKit open a plain
-          // one, and the feed would look fine and be recorded nowhere.
-          yield* livekit.createRoom(room);
-          const identity = feedIdentity(claims.userId, obsFeedKey(claims.label, claims.nonce));
-          const ingress = yield* livekit.createFeedIngress({ room, identity, name: claims.userName, label: claims.label });
+          // The media server makes sure the room is there (it may have closed,
+          // or been forgotten, since the link was made) and says where OBS
+          // sends this feed.
+          const feed = yield* liveRoom.makeFeed({
+            room,
+            userId: claims.userId,
+            userName: claims.userName,
+            label: claims.label,
+            nonce: claims.nonce,
+          });
+          // The room's night is over for good, though it never had a session.
+          if (feed === undefined) return yield* Effect.fail(new Unauthorized());
           return {
             label: claims.label,
             ownerName: claims.userName,
-            whipUrl: ingress.whipUrl,
-            streamKey: ingress.streamKey,
-            feedToken: yield* companion.issueFeedToken({ ingressId: ingress.ingressId, room, userId: claims.userId }),
+            whipUrl: feed.whipUrl,
+            streamKey: feed.streamKey,
+            feedToken: yield* companion.issueFeedToken({ ...feed.handle, room, userId: claims.userId }),
             videoBitrateKbps: OBS_FEED_VIDEO_KBPS,
             fps: OBS_FEED_FPS,
           };
@@ -108,18 +113,24 @@ export const CompanionHandlersLive = HttpApiBuilder.group(Api, "companion", (han
         const room = sessionIdOfRoom(feed.room);
         if (room === undefined) return yield* Effect.fail(new Unauthorized());
         const session = yield* (yield* ReadModels).getSession(room);
-        if (session !== undefined) return { state: feedState({ sessionStatus: session.status, roomOpen: false }) };
-        // Nobody has published yet, so LiveKit is the only record of the night.
-        const rooms = yield* (yield* LiveKit).listRooms;
-        return { state: feedState({ sessionStatus: undefined, roomOpen: rooms.includes(room) }) };
+        // A night that has ended is over, whatever the media server says.
+        if (session !== undefined && session.status !== "recording") {
+          return { state: feedState({ sessionStatus: session.status, roomOpen: false }) };
+        }
+        // Until someone has published, the media server is the only record of
+        // the night. During one, the relay is also told to keep the room open
+        // (it forgets its rooms when it restarts).
+        const roomOpen = yield* (yield* LiveRoom).nightIsOn(room, session !== undefined);
+        return { state: feedState({ sessionStatus: session?.status, roomOpen }) };
       }).pipe(answeringCompanion("companion.status")),
     )
     .handle("stop", ({ request }) =>
       Effect.gen(function* () {
         const feed = yield* feedOf(request);
-        // Deleting the ingress also takes its participant out of the room,
-        // which ends the feed's recordings like any other track's.
-        yield* (yield* LiveKit).deleteIngress(feed.ingressId);
+        const room = sessionIdOfRoom(feed.room);
+        if (room === undefined) return yield* Effect.fail(new Unauthorized());
+        // Taking the feed out of the room ends its recordings like any other track's.
+        yield* (yield* LiveRoom).stopFeed({ ...feed, room });
       }).pipe(answeringCompanion("companion.stop")),
     ),
 );

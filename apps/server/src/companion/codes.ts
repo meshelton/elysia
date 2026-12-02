@@ -4,8 +4,9 @@
  * - A **code** is in the link the room page opens. It says whose feed this
  *   is, what it is called and which room it goes to, and it can be traded in
  *   once, within a few minutes.
- * - A **feed token** is what the code is traded for. It names the feed's
- *   ingress, and is sent with every later call about that feed.
+ * - A **feed token** is what the code is traded for. It names the feed as
+ *   the media server knows it (LiveKit's ingress, or the relay's feed id),
+ *   and is sent with every later call about that feed.
  *
  * Both are stateless: the claims as JSON, then an HMAC-SHA256 over them with
  * the server's secret, `<claims>.<signature>` in base64url. Nothing is
@@ -31,9 +32,15 @@ export interface CodeClaims {
   readonly nonce: string;
 }
 
-/** What a feed token says. */
+/**
+ * What a feed token says: the room, the owner, and the feed as the media
+ * server that made it knows it. Exactly one of the two is there: LiveKit's
+ * id for the feed's ingress, or the feed id inside the relay's WHIP token
+ * (the feed's peer there is `feed:<userId>:<feedId>`, `relayPeerId`).
+ */
 export interface FeedClaims {
-  readonly ingressId: string;
+  readonly ingressId?: string;
+  readonly feedId?: string;
   readonly room: string;
   readonly userId: string;
 }
@@ -101,7 +108,13 @@ export const signFeedToken = (secret: string, claims: FeedClaims, nowMs: number)
 
 export const readFeedToken = (secret: string, token: string, nowMs: number): FeedClaims | undefined => {
   const record = read(secret, "feed", token, nowMs);
-  return record && strings(record, ["ingressId", "room", "userId"]);
+  const who = record && strings(record, ["room", "userId"]);
+  if (who === undefined) return undefined;
+  // A token names its feed one way or the other, never both and never neither.
+  const ingress = strings(record!, ["ingressId"]);
+  const relay = strings(record!, ["feedId"]);
+  if ((ingress === undefined) === (relay === undefined)) return undefined;
+  return { ...(ingress ?? relay!), ...who };
 };
 
 /** The token in an `Authorization: Bearer <token>` header, or undefined. */
