@@ -96,7 +96,10 @@ function MatchCard(props: {
                 <td>{player.kos ?? 0}</td>
                 <td>
                   {player.falls ?? 0}
-                  {(player.selfDestructs ?? 0) > 0 && <span className="smash-muted"> ({player.selfDestructs} self-destructs)</span>}
+                  {(player.selfDestructs ?? 0) > 0 && <span className="smash-muted">
+                      {" "}
+                      ({player.selfDestructs} self-destruct{player.selfDestructs === 1 ? "" : "s"})
+                    </span>}
                 </td>
                 <td>
                   <Place player={player} />

@@ -481,3 +481,73 @@ Two faults found while switching over, both still open:
 
 - The deploy cannot replace a running media server. The Droplet was replaced, but the resources after it (`MediaReady`, the Docker context, the containers) planned as unchanged because their inputs were not known at plan time (`changed` in `digitalocean/common.ts` never plans a replace on an unknown), leaving the local Docker context on the old address and the next plan failing. Repaired by hand (context repointed, `stack:media-off`, `stack:up`). Until fixed, change the media server's image or setup only while it is off.
 - A session still "recording" when its media server disappears stays "recording": the sweep (D27) only looks at "assembling" sessions. Ended by hand with "Stop for the night", after which the sweep deleted it.
+
+## D34. The Smash module, without vision (decided alone, 2026-12-01; to confirm)
+
+Phase 6 minus everything that needs footage: the events, the rules that turn a detector's observations into events, corrections, stats, ratings, highlights and the pages. There is no detector yet. The rules are driven by synthetic observations in tests and in a seed.
+
+**Where things are**
+
+- **The observation spec is `packages/modules/smash/src/observations.ts`.** It is what the detector is written against: the kinds (`go`, `game-set`, `hud`, `stage`, `ko`, `ko-credit`, `results`, `screen`), their data as Effect Schemas, what each one does, and what the rules expect of a detector. An observation is `{ kind, at, data }` with `at` in seconds on the feed's own timeline. `go` and `game-set` carry no data, so sound can report them as well as a picture.
+- The module is `packages/modules/smash`: `rules.ts` (which events an observation leads to; every number of seconds is in `TIMING`), `events.ts`, `state.ts` (a match's stream folded), `view.ts` (a match as shown), `stats.ts`, `highlights.ts`, `correction.ts`, `names.ts`, `synthetic.ts` (a stand-in detector).
+- What any game's detector needs is in the core: `packages/core/src/detection.ts` (the detection log, match ids across runs, supersession, an in-memory version for tests) and `matchRuns.ts` (the core's own fold of a match).
+- On the server: `services/Detection.ts` and `detection/DetectionDirect.ts` (the entry point), `smash/` (projection, reads, API handlers), `modules/installed.ts` (the one list of installed modules), `seed/smashNight.ts`.
+- On the site: `apps/web/src/modules/index.ts` (the seam) and `features/smash/`.
+
+**The entry point is a service, not a route.** `Detection.observe({ sessionId, feedId, runId, moduleId, offsetSeconds, observations })` takes a batch from one run on one feed, adds the feed's offset, and applies the module's rules. `Detection.supersede({ sessionId, runId })` makes that run the one that counts. The detector will run inside the cluster, so it calls the service directly; no HTTP route was added and nothing new is reachable from outside. If the detector ends up in another process, a route with a shared secret has to be added then.
+
+**Events**
+
+- The module's own, all version 1: `smash/PortRead` (something read off one meter for the first time: the port, colour, name, player, character, stocks), `smash/StageRead`, `smash/KO`, `smash/KOCredited`, `smash/ResultsRead`. Every one carries its run id.
+- The core gained three: `MatchDetected` (a run found a match starting at a time), `SessionModuleSet` (a night with no module turned out to be a night of this game: the first observations claim it), and a new stream kind, `detection/<session id>`, which holds `MatchDetected` and `DetectionRunSuperseded`. It exists so that "which run found which match" has one writer per session.
+- `MatchCorrected.fields` got meanings. The core reads `deleted`, `mode`, `startedAt`, `endedAt`; Smash reads `smash/stage`, `smash/ports` (player, character, team, or removed, per port) and `smash/places`.
+
+**The rules, in short** (the spec has them in full)
+
+- Meters appearing make a game *pending*; the `go` within 20 s starts it at the time of the `go`. With no `go`, the next thing seen 10 s or more after the meters appeared starts it at their time. A `go` alone starts a game too.
+- The end is `game-set`; failing that the results screen, any screen that is not the game, or the next `go`. Nothing ends a game in its first 10 s.
+- Mode comes from the meters: two is 1v1, three is free-for-all, four is 2v2 when the colours pair up.
+- A nickname is matched exactly (ignoring case and spacing) or to the closest known one within one edit per four characters, and never when two people are equally close. No match is a "who is this?".
+- A KO is a `ko`, or is worked out from a stock count that dropped (marked as inferred). Credits are paired with KOs within 3 s when a match is shown; in a two-player game an uncredited KO is assumed to be the other player's.
+- The results screen wins over what was seen during the game: who played, characters, placements, KOs, falls. The page says where the two differed.
+- Tolerant of: repeats (by idempotency key, and by time for the same thing reported twice), observations up to about five seconds out of order, any batching, a late observation (filed under its game by time), missing `go`, `game-set`, `ko` and `ko-credit`, unknown kinds and data that does not fit (skipped).
+- Strict about: the first reading of a character, colour, stage and starting stock count stays; a stock count read too low becomes a KO only a person can remove; a meter that first appears more than 20 s into a game is ignored; a stage read that arrives before anything else of its game is dropped; two games with nothing at all between them are one game.
+
+**Runs and duplicates**, as DESIGN.md asks: every event carries its run id and the observation's idempotency key (run + feed + time to the millisecond + kind, plus the port for KOs). A run that finds a start within 15 s of one another run found reuses that match's id. `supersede` writes `DetectionRunSuperseded` to each match the old runs found and then to the detection stream; read models drop the old runs' events, a match only they found is no longer a match, and corrections stay because they sit on the match's stream. A batch or a supersession that stopped half way is finished by sending it again.
+
+**Choices, and where this differs from DESIGN.md**
+
+- **Stats and ratings are computed when read, not kept in tables.** The Smash projection keeps one row per match (the fold of its stream). Match lists, the "who is this?" queue, records and ratings are plain functions over those rows. A fix to an old game changes every rating after it, so ratings have to be replayed from the first game anyway; doing it on read makes "rebuilt on corrections and supersession" true with nothing to rebuild. DESIGN.md's `records` and `ratings` tables do not exist. This is fine for a friend group's few thousand games; if it gets slow, cache by the projection's position.
+- **Who a nickname belongs to is decided when a match is shown**, from the nicknames known today. Answering a "who is this?" only links the name, and every old game follows. The player matched when the game was read is recorded too (`PlayerIdentified`, and on `smash/PortRead`) and is used when today's names give no answer.
+- **OpenSkill** is `openskill` 5.0.1 (`rating`, `rate` with `rank`, `ordinal`), pinned in the catalog. One rating across all modes; teams in 2v2. The table shows the ordinal (skill minus three times the doubt). A game is rated only when it has a place for every player and every player is known; a game with a "who is this?" in it is rated once that is answered.
+- **A match with no winner is a match.** Placements come from the results screen, else from the stocks lost when exactly one side is left standing, else there are none. A person can set them, or say "nobody knows".
+- **Who may fix what.** Any member may fix a match, as any member may add markers and make clips: a fix is an event with their name on it and can be fixed again. Saying who a nickname belongs to, and adding a guest, is for admins, because it changes a person in every session.
+- **Deleting a match is a correction** (`deleted: true`). The match leaves the generic lists and the stats, stays listed on the session page under "Deleted games", and can be put back.
+- **The core's module interface grew** by `detection` (the rules: `initial`, `evolve`, `decide`, `keyPart`, `sameStartSeconds`) and a second argument to `highlights` (the session's tracks and the known players). The stub module and sessions with no module are unchanged.
+- **A session's answer now carries `highlights`**, computed by the server from the module's hook. The viewer turns each into a suggested clip next to the marker ones (D28). Every KO is one, 8 s before to 3 s after, with the game and the cameras of the two players.
+- **Smash has its own HTTP API definition** (`packages/modules/smash/src/api.ts`, under `/api/smash/`), served next to the core's, so the core's API names no game.
+- **Module events on match streams are passed over by the core's commands.** A module's events are named `<id>/…`; `execute` skips types with a slash when it folds a stream, so "end match" still works on a stream with `smash/KO` in it.
+- **The matches projection was rebuilt** (migration `0003_detector_runs`): it now keeps a fold per match and follows runs, supersession and corrections.
+
+**The seed.** `node apps/server/src/app/seed-smash.ts` writes a ten-minute night through `Detection.observe`: six games (1v1, free-for-all, 2v2), a live run that is late on a "GO!", misses a third of the KOs, lacks one results screen and sees a game that was never there; one misread fighter fixed by hand; then an offline run that replaces the live one. The nicknames are the group's (shelly, szunami, pprct., and tk); two are left unknown for the queue. `--stage live` and `--stage offline --session <id>` do the two halves separately.
+
+**What was tested, and how**
+
+- The rules: scenario tests for every kind, and properties over 60 seeded random nights each (clean nights, everything sent twice, any batching, repeats with jitter, missing splashes and KOs, meters lost entirely, five seconds out of order, nonsense, a run replacing another).
+- The entry point on an in-memory log: what it writes, repeats, a failure injected at every append of a batch and of a supersession followed by a retry, three senders at once.
+- Projections and the API on a real Postgres over real HTTP (`apps/server/test/smash.test.ts`): the seeded night from live run to offline run, fixes, who-is-this, a rebuild of both projections giving the same answers, a deleted session.
+- The pages with fake API clients, and the whole thing in Chromium (`apps/web/e2e/smash.mjs`) against a local API, Postgres and bucket.
+
+**Waiting for the detector**
+
+- Everything in the spec is untried against real footage: whether meters, stock icons, names and the results screen can be read that well, and whether the timing numbers in `TIMING` suit real games. Expect them to change.
+- The live scoreboard pushed to the room, the detector singleton and the offline workflow that call `Detection`, and the results-screen frame kept per game (`sessions/<id>/frames/`).
+- Damage over time: a `hud` may carry percent, and only a KO's percent is kept.
+- Timed matches, items, more than four players, and the same person on two ports are not handled on purpose.
+
+**Known gaps**
+
+- A nickname cannot be taken away from a person, only given to someone else (there is no event for unlinking), and linking a name back to a player who had it before does nothing.
+- After a fix the session page's suggested clips and timeline marks are from before the fix until the page is reloaded.
+- The answer to a fix is read back from the projection, so it relies on the read side catching up within two seconds.
+- Known nicknames are read from the read side once per batch; one linked in the same instant can be missed by the detector's own matching (the pages match names again anyway).

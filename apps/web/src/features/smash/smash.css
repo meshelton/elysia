@@ -45,6 +45,7 @@
   border-radius: 50%;
   background: var(--text-muted);
 }
+.smash-port-none { background: var(--text-muted); }
 .smash-port-red { background: #e5484d; }
 .smash-port-blue { background: #4c8dff; }
 .smash-port-yellow { background: #f2c94c; }
@@ -70,7 +71,6 @@
   height: 10px;
   margin-left: -5px;
   border-radius: 50%;
-  background: var(--text-muted);
   outline: 2px solid var(--surface);
 }
 .smash-kos { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }

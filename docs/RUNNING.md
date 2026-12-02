@@ -16,6 +16,8 @@ pnpm --filter @smash-clips/web dev   # the site, http://localhost:5173
 Sign in as `admin@example.com` with the password in `.env.dev`. Without the `live` step the site works and the Live page says the room is off.
 
 - `node apps/server/src/app/seed.ts --title "Test night"` makes a ready session from generated video.
+- `node apps/server/src/app/seed-smash.ts` makes a Smash night (D34): a ten-minute recording, six games reported through the detector's entry point, a live run and the offline run that replaces it. It takes about two minutes, mostly encoding. `--stage live` stops after the live run and prints the session id; `--stage offline --session <id>` adds the rest.
+- `node apps/web/e2e/smash.mjs` walks the Smash pages against a night seeded with `--stage live`: the games, a fix that changes the stats, "who is this?", the offline run, a KO made into a clip. It runs the seed's second stage itself, so it needs the server's environment.
 - `node apps/web/e2e/site.mjs` walks the viewer, clipper, admin page, invites and share links in Chromium.
 - `node apps/web/e2e/live.mjs` runs a whole night: join, game feed, match, "Clip that!", stop, assembly, playback.
 - `node apps/web/e2e/live-two.mjs` puts two people in the room.
