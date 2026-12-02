@@ -183,8 +183,8 @@ impl Reader {
         FrameReading { at, hud, game_splash, go_splash, lobby, results }
     }
 
-    /// Count a meter's stock icons: how many places, from the left, look
-    /// like the icon. The icon's look is the middle value, pixel by pixel, of
+    /// Count a meter's stock icons: the rightmost place that looks like the
+    /// icon. The icon's look is the middle value, pixel by pixel, of
     /// the first place over the game's first frames: every player starts
     /// with at least one stock, and the stage behind moves while the icon
     /// does not.
@@ -207,23 +207,26 @@ impl Reader {
             }
             sum / n
         };
-        // A hit shakes the whole meter for a moment. Find where the first
-        // icon is now; the others have moved the same way.
+        // A hit shakes the whole meter for a moment, icons and all. Find
+        // where they are now: the shift at which some place matches best.
+        // (Not simply the first place: at high damage the game blinks the
+        // first icon grey, several times a second.)
+        let places = layout::MAX_STOCK_ICONS;
         let mut best = (f32::MAX, (0, 0));
         for dy in -ICON_SHAKE..=ICON_SHAKE {
             for dx in -ICON_SHAKE..=ICON_SHAKE {
+                let nearest = (0..places).map(|i| distance(i, (dx, dy))).fold(f32::MAX, f32::min);
                 // Prefer the usual place unless a shifted one is clearly better.
-                let d = distance(0, (dx, dy)) + 0.3 * (dx.abs() + dy.abs()) as f32;
+                let d = nearest + 0.3 * (dx.abs() + dy.abs()) as f32;
                 if d < best.0 {
                     best = (d, (dx, dy));
                 }
             }
         }
-        if best.0 >= ICON_MAX_DISTANCE {
-            return Some(0);
-        }
-        let more = (1..layout::MAX_STOCK_ICONS).take_while(|&i| distance(i, best.1) < ICON_MAX_DISTANCE).count();
-        Some(1 + more as u8)
+        // Stocks go from the right, so the rightmost place that holds the
+        // icon gives the count.
+        let count = (0..places).rev().find(|&i| distance(i, best.1) < ICON_MAX_DISTANCE).map_or(0, |i| i + 1);
+        Some(count as u8)
     }
 
     /// Look for the results screen's placement digits, in the two-panel and
@@ -342,5 +345,24 @@ mod tests {
         assert_eq!(&counts[23..26], &[(Some(3), Some(2)); 3], "shaken meter");
         assert_eq!(&counts[26..29], &[(Some(1), Some(2)); 3]);
         assert_eq!(&counts[29..32], &[(Some(0), Some(2)); 3]);
+    }
+
+    #[test]
+    fn a_blinking_first_icon_does_not_lose_the_count() {
+        let mut reader = Reader::new(empty_data());
+        let mut last = None;
+        for frame_no in 0..26u32 {
+            let mut buf = hud_frame(frame_no, [3, 3], (0, 0));
+            if frame_no >= 20 && frame_no % 2 == 0 {
+                // The game greys the first icon out for a moment.
+                fill(&mut buf, layout::stock_rect(layout::LINE_RIGHT_ENDS_2[0], 0), [120, 120, 120]);
+            }
+            let r = reader.read(frame_no as f64 * 0.2, &Frame::new(FRAME_W, FRAME_H, &buf));
+            last = r.hud.map(|h| h.slots[0].stocks);
+            if frame_no >= 20 {
+                assert_eq!(last, Some(Some(3)), "frame {frame_no}");
+            }
+        }
+        assert!(last.is_some());
     }
 }

@@ -336,19 +336,24 @@ impl Machine {
                         track.characters.add(g, s.character_min, s.character_margin);
                     }
                     if let Some(count) = slot.stocks {
-                        // The last stock goes at the moment "GAME!" is
-                        // called; the icon is seen gone a frame later.
+                        // A stock seen gone just after "GAME!" was called went
+                        // at the call (the icon is seen gone a frame later).
                         let cap = self.set.first_at().unwrap_or(f64::MAX);
                         Self::track_stocks(track, i, count, r.at, s.ko_hold, cap, &mut out);
                     }
                     if let Some(p) = &slot.percent {
-                        // The same number twice in a row is believed.
+                        // The same number twice in a row is believed. A number
+                        // lower than the last one (and not 0, which follows a
+                        // KO) has to be read four times: damage rarely goes
+                        // down, and the usual misread is a dark hundreds
+                        // digit going unseen (144 read as 44).
                         let (value, since, times) = match track.percent_candidate {
                             Some((value, since, times)) if value == p.value => (value, since, times + 1),
                             _ => (p.value, r.at, 1),
                         };
                         track.percent_candidate = Some((value, since, times));
-                        if times >= 2 && track.percent != Some(value) {
+                        let lower = value != 0 && track.percent.map_or(false, |last| value < last);
+                        if times >= if lower { 4 } else { 2 } && track.percent != Some(value) {
                             track.percent = Some(value);
                             out.push(obs("percent", since, json!({ "port": i + 1, "percent": value })));
                         }
@@ -370,7 +375,23 @@ impl Machine {
         if let Some((at, mut data)) = self.set.take(r.at, s.merge_window) {
             self.no_game_until = r.at + 4.0;
             self.recent_hud.clear();
-            if let Some(game) = self.game.take() {
+            if let Some(mut game) = self.game.take() {
+                // The stock that ended the game went as "GAME!" was called,
+                // with no time to wait the usual hold out. It is somebody's
+                // last, and its icon has stayed gone since: of the players
+                // on their last stock, the one whose icon has been missing
+                // since about the call (within a second of it) for the most
+                // frames (at least three). Only one, and only from the call:
+                // the splash's flashes and its fading out hide other icons.
+                let last = (0..game.players)
+                    .filter(|&i| game.slots[i].stocks == Some(1))
+                    .filter_map(|i| game.slots[i].lower.map(|l| (i, l)))
+                    .filter(|(_, (level, since, frames))| *level == 0 && *frames >= 3 && *since <= at + 1.0)
+                    .max_by_key(|(_, (_, _, frames))| *frames);
+                if let Some((i, (_, since, _))) = last {
+                    out.push(obs("ko", since.min(at), json!({ "port": i + 1, "stocks_left": 0 })));
+                    game.slots[i].stocks = Some(0);
+                }
                 out.push(obs("hud", at, hud_data(&game, &s, true)));
                 data["stocks"] = json!(game.slots.iter().map(|t| t.stocks).collect::<Vec<_>>());
                 // Whoever still has stocks when "GAME!" is called, if that is
@@ -473,11 +494,7 @@ impl Machine {
             None => (count, at, 1),
         };
         track.lower = Some((level, since, frames));
-        // Once "GAME!" is called there is no time left to wait: three frames
-        // will do for the stock that ended the game, which is somebody's
-        // last. (Only that: the splash's flashes can hide other icons.)
-        let ending = cap < f64::MAX && believed == 1 && at <= cap + 2.0;
-        if (frames >= 5 && at - since >= hold) || (frames >= 3 && ending) {
+        if frames >= 5 && at - since >= hold {
             for left in (level..believed).rev() {
                 out.push(obs("ko", since.min(cap), json!({ "port": slot + 1, "stocks_left": left })));
             }
