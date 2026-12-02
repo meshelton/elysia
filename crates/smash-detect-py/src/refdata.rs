@@ -94,7 +94,7 @@ mod tests {
         let data = load(None).unwrap();
         let (names, characters) = labels(&data);
         assert_eq!(names, ["pprct.", "shelly", "szunami"]);
-        assert!(characters.contains(&"mr-game-and-watch".to_string()));
+        assert!(characters.contains(&"mr-game-watch".to_string()));
         assert!(data.countdown.is_some() && data.game.is_some());
         assert_eq!(data.digits.len(), 10);
     }

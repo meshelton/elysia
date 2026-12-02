@@ -1,6 +1,6 @@
 [package]
 name = "smash-detect-py"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Python bindings for smash-detect: who played which character in each game of a Smash Ultimate recording, and who won"
 publish = false

@@ -51,7 +51,7 @@ A player:
 | `name` | The nickname whose name plate matched, or `None` when none matched well enough. |
 | `name_confidence` | 0 to 1: the share of the game's once-a-second readings that voted for it, times how well they matched. |
 | `character` | The fighter's name as the game prints it (`"Mr. Game & Watch"`, `"R.O.B."`), or `None`. |
-| `character_id` | The detector's id for it (`"mr-game-and-watch"`): the file name of the portrait that matched, up to the `~`. |
+| `character_id` | The detector's id for it (`"mr-game-watch"`): the file name of the portrait that matched, up to the `~`. Ids follow the Smash module's slugs since 0.2.0; the 0.1.0 ids (`mr-game-and-watch`, `rob`, `rosalina-and-luma`, `banjo-and-kazooie`) are still understood, so reference pictures cut with them keep working. |
 | `character_confidence` | As for the name. |
 | `colour` | The colour of the line under the meter (`"red"`, `"blue"`, `"yellow"`, `"green"`), or `None`. |
 | `place` | The placement on the results screen (1 = won), or `None`. |
@@ -62,7 +62,7 @@ Other functions:
 
 - `detect(recording, from_s=0.0, to_s=None, **same options)`: the detector's raw observations, dicts `{"kind", "at", "data"}`, including KOs and damage. Their names are the detector's own ([OBSERVATIONS.md](../smash-detect/OBSERVATIONS.md)) and may change between versions.
 - `known_labels(extra_data=None)`: `{"names": [...], "characters": [...]}` on file.
-- `character_name(id)`: `"rob"` to `"R.O.B."`.
+- `character_name(id)`: `"r-o-b"` (or the older `"rob"`) to `"R.O.B."`.
 - `cut(recording, region, at, out, *, drop=None, picture=None)`: cut a reference picture (below).
 
 Errors are raised as `smash_detect.SmashDetectError`; a missing ffmpeg as its subclass `smash_detect.FfmpegNotFoundError`, with a message that says how to install it.

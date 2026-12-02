@@ -223,6 +223,21 @@ fn round2(v: Option<f64>) -> Value {
     v.map_or(Value::Null, |v| json!((v * 100.0).round() / 100.0))
 }
 
+/// The mode from the damage meters, as the README promises: two meters are
+/// `1v1`; any two sharing a colour are `teams`; otherwise `ffa`. smash-detect
+/// no longer guesses the mode itself (the Smash module decides it the same way).
+fn mode_of(colours: &[Option<&str>]) -> Option<&'static str> {
+    match colours.len() {
+        0 | 1 => None,
+        2 => Some("1v1"),
+        _ => {
+            let known: Vec<&str> = colours.iter().flatten().copied().collect();
+            let shared = known.iter().enumerate().any(|(i, c)| known[i + 1..].contains(c));
+            Some(if shared { "teams" } else { "ffa" })
+        }
+    }
+}
+
 /// One game as the Python side sees it (see README.md).
 fn game_value(w: &Wanted, d: Option<&DetectedGame>) -> Value {
     let Some(d) = d else {
@@ -230,25 +245,36 @@ fn game_value(w: &Wanted, d: Option<&DetectedGame>) -> Value {
                       "winner_port": null, "winner_from": null, "go_at": null, "game_at": null});
     };
     let empty = Vec::new();
-    let ports = d.hud.as_ref().and_then(|h| h["ports"].as_array()).unwrap_or(&empty);
-    let places = d.results.as_ref().and_then(|r| r["places"].as_array()).cloned().unwrap_or_default();
-    let players: Vec<Value> = ports
+    // smash-detect's `hud` lists one entry per damage meter (`meters`), with
+    // camelCase confidences, and leaves out a label it could not read.
+    let meters = d.hud.as_ref().and_then(|h| h["meters"].as_array()).unwrap_or(&empty);
+    // Its `results` lists `players: [{port, place}]`.
+    let place_of = |port: u64| -> Option<u64> {
+        d.results.as_ref()?["players"]
+            .as_array()?
+            .iter()
+            .find(|p| p["port"].as_u64() == Some(port))
+            .and_then(|p| p["place"].as_u64())
+    };
+    let players: Vec<Value> = meters
         .iter()
         .enumerate()
         .map(|(i, p)| {
+            let port = p["port"].as_u64().unwrap_or(i as u64 + 1);
             let character_id = known(&p["character"]);
             json!({
-                "port": p["port"].as_u64().unwrap_or(i as u64 + 1),
+                "port": port,
                 "name": known(&p["name"]),
-                "name_confidence": p["name_confidence"].as_f64().unwrap_or(0.0),
+                "name_confidence": p["nameConfidence"].as_f64().unwrap_or(0.0),
                 "character": character_id.and_then(characters::name_of),
                 "character_id": character_id,
-                "character_confidence": p["character_confidence"].as_f64().unwrap_or(0.0),
+                "character_confidence": p["characterConfidence"].as_f64().unwrap_or(0.0),
                 "colour": p["colour"].as_str(),
-                "place": places.get(i).and_then(|v| v.as_u64()),
+                "place": place_of(port),
             })
         })
         .collect();
+    let colours: Vec<Option<&str>> = meters.iter().map(|m| m["colour"].as_str()).collect();
     let (winner_port, winner_from) = match (d.winner_port(), d.last_standing_port) {
         (Some(p), _) => (Some(p), Some("results")),
         (None, Some(p)) => (Some(p), Some("stocks")),
@@ -258,7 +284,7 @@ fn game_value(w: &Wanted, d: Option<&DetectedGame>) -> Value {
         "start": w.start,
         "end": w.end,
         "found": true,
-        "mode": d.hud.as_ref().and_then(|h| h["mode"].as_str()),
+        "mode": mode_of(&colours),
         "players": players,
         "winner_port": winner_port,
         "winner_from": winner_from,
@@ -367,7 +393,8 @@ mod tests {
     #[test]
     fn observations_of_the_fixture() {
         let found = observations(&fixture(), 0.0, Some(25.0), &Options::default(), &mut |_, _| true).unwrap();
-        assert!(found.iter().any(|o| o.at >= 12.0 && o.at < 25.0 && o.data["winner_port"] == 1));
+        assert!(found.iter().any(|o| o.at >= 12.0 && o.at < 25.0 && o.kind == "results"
+            && o.data["players"].as_array().is_some_and(|p| p.iter().any(|p| p["port"] == 1 && p["place"] == 1))));
         assert!(found.iter().all(|o| o.at < 25.0));
     }
 

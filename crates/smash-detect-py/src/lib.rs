@@ -186,7 +186,7 @@ fn known_labels(py: Python<'_>, extra_data: Option<PathBuf>) -> PyResult<Py<PyAn
 }
 
 /// The fighter's name ("Mr. Game & Watch") for a character id
-/// ("mr-game-and-watch"), or None.
+/// ("mr-game-watch"), or None.
 #[pyfunction]
 fn character_name(id: &str) -> Option<&'static str> {
     characters::name_of(id)

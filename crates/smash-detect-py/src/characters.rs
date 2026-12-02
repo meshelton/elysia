@@ -1,4 +1,4 @@
-//! Character ids as smash-detect files them (`mr-game-and-watch`, `rob`) and
+//! Character ids as smash-detect files them (`mr-game-watch`, `r-o-b`) and
 //! the fighters' names as the game prints them ("Mr. Game & Watch",
 //! "R.O.B.").
 
@@ -35,7 +35,7 @@ const FIGHTERS: &[(&str, &str)] = &[
     ("mewtwo", "Mewtwo"),
     ("roy", "Roy"),
     ("chrom", "Chrom"),
-    ("mr-game-and-watch", "Mr. Game & Watch"),
+    ("mr-game-watch", "Mr. Game & Watch"),
     ("meta-knight", "Meta Knight"),
     ("pit", "Pit"),
     ("dark-pit", "Dark Pit"),
@@ -50,13 +50,13 @@ const FIGHTERS: &[(&str, &str)] = &[
     ("king-dedede", "King Dedede"),
     ("olimar", "Olimar"),
     ("lucario", "Lucario"),
-    ("rob", "R.O.B."),
+    ("r-o-b", "R.O.B."),
     ("toon-link", "Toon Link"),
     ("wolf", "Wolf"),
     ("villager", "Villager"),
     ("mega-man", "Mega Man"),
     ("wii-fit-trainer", "Wii Fit Trainer"),
-    ("rosalina-and-luma", "Rosalina & Luma"),
+    ("rosalina-luma", "Rosalina & Luma"),
     ("little-mac", "Little Mac"),
     ("greninja", "Greninja"),
     ("mii-brawler", "Mii Brawler"),
@@ -83,7 +83,7 @@ const FIGHTERS: &[(&str, &str)] = &[
     ("piranha-plant", "Piranha Plant"),
     ("joker", "Joker"),
     ("hero", "Hero"),
-    ("banjo-and-kazooie", "Banjo & Kazooie"),
+    ("banjo-kazooie", "Banjo & Kazooie"),
     ("terry", "Terry"),
     ("byleth", "Byleth"),
     ("min-min", "Min Min"),
@@ -96,6 +96,12 @@ const FIGHTERS: &[(&str, &str)] = &[
 
 /// Ids that are one of several forms of a fighter the game lists once.
 const ALIASES: &[(&str, &str)] = &[
+    // The ids smash-detect used before its slugs followed the Smash module's
+    // (D47), so reference pictures cut with the old names still count.
+    ("mr-game-and-watch", "mr-game-watch"),
+    ("rob", "r-o-b"),
+    ("rosalina-and-luma", "rosalina-luma"),
+    ("banjo-and-kazooie", "banjo-kazooie"),
     ("squirtle", "pokemon-trainer"),
     ("ivysaur", "pokemon-trainer"),
     ("charizard", "pokemon-trainer"),

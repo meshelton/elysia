@@ -32,6 +32,7 @@ assert any(o["kind"] == "results" for o in observations), observations
 
 labels = smash_detect.known_labels()
 assert "szunami" in labels["names"] and "little-mac" in labels["characters"], labels
+assert smash_detect.character_name("r-o-b") == "R.O.B."
 assert smash_detect.character_name("rob") == "R.O.B."
 
 # An extra reference folder: a name plate cut from the fixture under a new nickname is
