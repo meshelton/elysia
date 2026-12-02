@@ -58,6 +58,8 @@ export const mediaKeys = {
   original: (sessionId: string, trackId: string, extension: string) =>
     `sessions/${sessionId}/original/${trackId}.${extension}`,
   preview: (sessionId: string, trackId: string) => `sessions/${sessionId}/preview/${trackId}.mp4`,
+  /** A match cut from the relay's live pieces while its night was still going (`matches/MatchWatchableWorkflow.ts`). */
+  liveMatch: (sessionId: string, matchId: string) => `sessions/${sessionId}/matches/${matchId}.mp4`,
   clipFolder: (clipId: string) => `clips/${clipId}/`,
   clip: (clipId: string, niceName: string) => `clips/${clipId}/${niceName}.mp4`,
 } as const;

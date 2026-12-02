@@ -21,6 +21,7 @@ import type { WorkflowEngine } from "effect/workflow/WorkflowEngine";
 import { SessionAssemblyWorkflow } from "../assembly/SessionAssemblyWorkflow.ts";
 import { ClipRenderWorkflow } from "../clipper/ClipRenderWorkflow.ts";
 import { MatchWatchableWorkflow } from "../matches/MatchWatchableWorkflow.ts";
+import { RelayEmptyRoomWorkflow, RelayRoomCloseWorkflow } from "../relay/RoomWorkflows.ts";
 import type { Trigger } from "./triggers.ts";
 
 /** Every workflow, whether or not this deployment starts runs of it: an old run can still be looked after. */
@@ -28,6 +29,8 @@ export const workflows = [
   ClipRenderWorkflow,
   SessionAssemblyWorkflow,
   MatchWatchableWorkflow,
+  RelayEmptyRoomWorkflow,
+  RelayRoomCloseWorkflow,
   // Effect's "any workflow" type does not accept a concrete one's `execute` (4.1.7), hence the cast.
 ] as unknown as ReadonlyArray<Workflow.AnyWithProps>;
 
@@ -70,4 +73,17 @@ export const matchEndedTrigger: Trigger<WorkflowEngine> = {
   eventType: "MatchEnded",
   from: "now",
   start: onStream("match", (matchId) => MatchWatchableWorkflow.execute({ matchId }, { discard: true })),
+};
+
+/**
+ * With the relay running the room: an ended night's room is seen through to
+ * closed (`relay/RoomWorkflows.ts`). Whoever ends a night also starts this
+ * run themselves; the log is what makes it certain. From the end of the log:
+ * nights that ended before the relay was switched on have no room there.
+ */
+export const relayRoomCloseTrigger: Trigger<WorkflowEngine> = {
+  name: "relay-room-close",
+  eventType: "SessionEnded",
+  from: "now",
+  start: onStream("session", (room) => RelayRoomCloseWorkflow.execute({ room }, { discard: true })),
 };

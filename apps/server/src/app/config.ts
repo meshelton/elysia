@@ -1,3 +1,5 @@
+import { parseLiveBackend, RELAY_ENV, RELAY_SECRET_MIN_LENGTH, type LiveBackend } from "@smash-clips/core";
+
 /** The server's settings, read from the environment. Every one is required unless noted. */
 export interface ServerConfig {
   readonly port: number;
@@ -28,6 +30,20 @@ export interface ServerConfig {
     readonly publicUrl?: string;
   };
   /**
+   * Which media server runs the live room: `LIVE_BACKEND`, LiveKit when
+   * unset (DECISIONS.md D40, D43).
+   */
+  readonly liveBackend: LiveBackend;
+  /** Present exactly when the relay runs the live room. */
+  readonly relay?: {
+    /** The relay as browsers and OBS reach it, e.g. `https://relay.example.com`. */
+    readonly publicUrl: string;
+    /** The relay as this server reaches it for commands, e.g. `http://relay:8787`. The public address when unset. */
+    readonly internalUrl: string;
+    /** The secret shared with the relay: signs tokens and commands, checks callbacks. */
+    readonly secret: string;
+  };
+  /**
    * Optional: the clip renderer (apps/renderer; in production a MicroVM).
    * With it, clips are rendered there and this process is the fallback.
    * Without it, clips are rendered in this process.
@@ -51,6 +67,25 @@ export interface ServerConfig {
 export class ConfigError extends Error {
   readonly _tag = "ConfigError";
 }
+
+/** An origin and nothing more: `http(s)://host[:port]`, with no path, query or credentials. */
+const isOrigin = (value: string): boolean => /^https?:\/\/[^/?#@\s]+\/?$/i.test(value);
+
+/**
+ * The relay's settings, needed only when it runs the live room. The server
+ * refuses to start without them rather than hand out tokens nobody accepts.
+ */
+const readRelay = (env: Record<string, string | undefined>, need: (name: string) => string): NonNullable<ServerConfig["relay"]> => {
+  const publicUrl = need(RELAY_ENV.publicUrl);
+  if (!isOrigin(publicUrl)) throw new ConfigError(`${RELAY_ENV.publicUrl} must be an http(s) address with no path`);
+  const internalUrl = env[RELAY_ENV.internalUrl] || publicUrl;
+  if (!isOrigin(internalUrl)) throw new ConfigError(`${RELAY_ENV.internalUrl} must be an http(s) address with no path`);
+  const secret = need(RELAY_ENV.secret);
+  if (secret.length < RELAY_SECRET_MIN_LENGTH) {
+    throw new ConfigError(`${RELAY_ENV.secret} must be at least ${RELAY_SECRET_MIN_LENGTH} characters`);
+  }
+  return { publicUrl: publicUrl.replace(/\/$/, ""), internalUrl: internalUrl.replace(/\/$/, ""), secret };
+};
 
 export const readConfig = (env: Record<string, string | undefined> = process.env): ServerConfig => {
   const need = (name: string): string => {
@@ -86,12 +121,17 @@ export const readConfig = (env: Record<string, string | undefined> = process.env
   if (rendererUrl && !/^https?:\/\/[^/?#\s]+\/?$/i.test(rendererUrl)) {
     throw new ConfigError("RENDERER_URL must be an http(s) address with no path");
   }
+  const liveBackend = parseLiveBackend(env[RELAY_ENV.liveBackend]);
+  if (liveBackend === undefined) throw new ConfigError(`${RELAY_ENV.liveBackend} must be livekit or relay`);
+  const relay = liveBackend === "relay" ? readRelay(env, need) : undefined;
   const matchWorkflow = env.MATCH_WORKFLOW ?? "off";
   if (matchWorkflow !== "on" && matchWorkflow !== "off" && matchWorkflow !== "") {
     throw new ConfigError("MATCH_WORKFLOW must be on or off");
   }
   return {
     port,
+    liveBackend,
+    ...(relay === undefined ? {} : { relay }),
     matchWorkflow: matchWorkflow === "on",
     databaseUrl: need("DATABASE_URL"),
     baseUrl: need("BASE_URL").replace(/\/$/, ""),

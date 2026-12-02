@@ -233,3 +233,20 @@ export const relayNights = (
       );
     }),
   );
+
+/**
+ * One look at the relay as the server starts: the API may have been away
+ * while a night went on. In the background, so the server starts whether or
+ * not the relay is there; when the relay starts later it says so
+ * (`relay-started`), and that looks again.
+ */
+export const lookAtRelayAtStart: Layer.Layer<never, never, RelayNights> = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const nights = yield* RelayNights;
+    yield* Effect.forkScoped(
+      nights.reconcile.pipe(
+        Effect.catchCause((cause) => Effect.logWarning("could not look at the relay at start-up; its next start will", cause)),
+      ),
+    );
+  }),
+);

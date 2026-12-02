@@ -8,8 +8,18 @@ import { createHash, randomBytes } from "node:crypto";
 import { SessionAssemblyInProcess } from "../assembly/index.ts";
 import { LiveKitLive } from "../livekit/LiveKitLive.ts";
 import { matchWatchable } from "../matches/MatchWatchableWorkflow.ts";
+import { makeSessionAssemblyInProcess } from "../assembly/SessionAssemblyWorkflow.ts";
+import { RelayLive } from "../relay/client.ts";
+import { LiveRoomOverRelay } from "../relay/liveRoom.ts";
+import { lookAtRelayAtStart, relayNights } from "../relay/RoomWorkflows.ts";
 import { WorkflowEngineLive } from "../workflows/engine.ts";
-import { clipRequestedTrigger, matchEndedTrigger, sessionEndedTrigger, workflows } from "../workflows/installed.ts";
+import {
+  clipRequestedTrigger,
+  matchEndedTrigger,
+  relayRoomCloseTrigger,
+  sessionEndedTrigger,
+  workflows,
+} from "../workflows/installed.ts";
 import { workflowRuns } from "../workflows/runs.ts";
 import { workflowTriggers } from "../workflows/triggers.ts";
 import * as Effect from "effect/Effect";
@@ -107,31 +117,63 @@ const durableWork = (config: ServerConfig) => {
   const rendering = (config.renderer ? makeClipRenderingRemote(config.renderer) : ClipRenderingInProcess).pipe(
     Layer.provide(ClipperFfmpeg),
   );
-  const registered = Layer.mergeAll(rendering, SessionAssemblyInProcess, config.matchWorkflow ? matchWatchable() : Layer.empty);
+  const onRelay = config.liveBackend === "relay";
+  const registered = Layer.mergeAll(
+    rendering,
+    // On the relay, assembly waits for the room's report instead of asking LiveKit what is still recording.
+    onRelay ? makeSessionAssemblyInProcess({ recorder: "relay" }) : SessionAssemblyInProcess,
+    // And a match can be cut from the live pieces while the night is still going.
+    config.matchWorkflow ? matchWatchable({ livePieces: onRelay }) : Layer.empty,
+  );
   const triggers = workflowTriggers([
     clipRequestedTrigger,
     sessionEndedTrigger,
     ...(config.matchWorkflow ? [matchEndedTrigger] : []),
+    // An ended night's room is seen through to closed, however it ended.
+    ...(onRelay ? [relayRoomCloseTrigger] : []),
   ]);
   // The workflows are registered before the triggers start them.
   return Layer.mergeAll(triggers, workflowRuns(workflows)).pipe(Layer.provideMerge(registered));
 };
 
-/** Every service the HTTP application needs. */
-export const services = (config: ServerConfig) => {
+/** What stands under everything else: the modules, LiveKit, the workflow engine, the read side, the bucket, the log. */
+const foundations = (config: ServerConfig) =>
+  // Assembly asks LiveKit what is still recording; the match workflow asks the modules for highlights.
+  // The game modules and what they bring: the detector's entry point, highlights, their reads.
+  Layer.mergeAll(liveKit(config), ModuleServicesLive).pipe(
+    Layer.provideMerge(WorkflowEngineLive),
+    Layer.provideMerge(ReadModelsPostgres),
+    Layer.provideMerge(mediaStore(config)),
+    Layer.provideMerge(writeSide(config)),
+  );
+
+const site = (config: ServerConfig) => {
   const auth = bootstrap(config).pipe(Layer.provideMerge(accounts(config)));
   return Layer.mergeAll(
     durableWork(config),
     auth,
     // Links for the desktop companion are signed with the same secret as sign-in.
     CompanionLive({ secret: config.authSecret, baseUrl: config.baseUrl }),
-  ).pipe(
-    // Assembly asks LiveKit what is still recording; the match workflow asks the modules for highlights.
-    // The game modules and what they bring: the detector's entry point, highlights, their reads.
-    Layer.provideMerge(Layer.mergeAll(liveKit(config), ModuleServicesLive)),
-    Layer.provideMerge(WorkflowEngineLive),
-    Layer.provideMerge(ReadModelsPostgres),
-    Layer.provideMerge(mediaStore(config)),
-    Layer.provideMerge(writeSide(config)),
   );
 };
+
+/** Every service the HTTP application needs, with LiveKit running the live room (`serveSite`). */
+export const services = (config: ServerConfig) => site(config).pipe(Layer.provideMerge(foundations(config)));
+
+/**
+ * The relay running the live room (DECISIONS.md D43): its client, the two
+ * durable waits, the live room over it, and one look at the relay as the
+ * server starts (the API may have been away while a night went on).
+ */
+const relayRoom = (config: ServerConfig) => {
+  if (config.relay === undefined) throw new Error("the relay's settings are missing: readConfig sets them when LIVE_BACKEND is relay");
+  return lookAtRelayAtStart.pipe(
+    Layer.provideMerge(LiveRoomOverRelay),
+    Layer.provideMerge(relayNights()),
+    Layer.provideMerge(RelayLive(config.relay)),
+  );
+};
+
+/** Every service the HTTP application needs, with the relay running the live room (`serveRelaySite`). */
+export const relayServices = (config: ServerConfig) =>
+  site(config).pipe(Layer.provideMerge(relayRoom(config)), Layer.provideMerge(foundations(config)));

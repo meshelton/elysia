@@ -36,7 +36,7 @@
  * are in `plan.ts` and `finish.ts`; this file only fetches, runs and records.
  */
 import { redactLinks } from "@smash-clips/clipper";
-import { Id, TrackKind } from "@smash-clips/core";
+import { Id, relayKeys, TrackKind, type LiveBackend } from "@smash-clips/core";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -50,6 +50,7 @@ import { WorkflowEngine, WorkflowInstance } from "effect/workflow/WorkflowEngine
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { roomClosedReported } from "../relay/night.ts";
 import { MediaToolError, type MediaInfo } from "../seed/ffmpeg.ts";
 import { SessionCommands, type SessionCommandsShape } from "../services/Commands.ts";
 import { LiveKit, type LiveKitShape } from "../services/LiveKit.ts";
@@ -139,6 +140,15 @@ const Previewed = Schema.Struct({ key: Schema.NullOr(Schema.String) });
 // ---------------------------------------------------------------------------
 
 export interface SessionAssemblyInProcessOptions {
+  /**
+   * Which media server recorded the nights this assembles. It decides one
+   * thing: how "is anything still being recorded" is answered. LiveKit is
+   * asked how many recordings of the room are in progress. The relay makes
+   * its files when the room closes and reports them all at once, so there
+   * the answer is "until its report has arrived" (`roomClosedReported`).
+   * Default `livekit`.
+   */
+  readonly recorder?: LiveBackend;
   /** Where temporary files go. Default: the system's temporary directory. */
   readonly tempRoot?: string;
   /** The ffmpeg and ffprobe work. Default: the real programs. Tests replace it to check the bookkeeping alone. */
@@ -257,11 +267,27 @@ const makeSteps = (parts: Parts, options: SessionAssemblyInProcessOptions, turn:
           const nothing = { activeRecordings: 0, recordedTracks: 0, rawFiles: 0 };
           if (session === undefined) return { status: "gone", ...nothing } satisfies Look;
           if (session.status !== "assembling") return { status: session.status, ...nothing } satisfies Look;
+          const recordedTracks = session.recordedTracks.length;
+          if (options.recorder === "relay") {
+            // Only two places in the room's raw folder say anything here:
+            // `recorded.json` (the relay has finished the room) and `files/`
+            // (the recordings it made). The packet log and the manifests
+            // beside them are not recordings and are not counted.
+            const finished = (yield* media.list(relayKeys.recorded(sessionId))).some(
+              (object) => object.key === relayKeys.recorded(sessionId),
+            );
+            const files = finished ? (yield* media.list(relayKeys.filePrefix(sessionId))).map((object) => object.key) : [];
+            // A file the log has not heard of is a report still on its way,
+            // or lost: the close is being asked for again (`relay/RoomWorkflows.ts`),
+            // which sends it again. So this waits, where LiveKit's lost
+            // webhooks leave the night for a person.
+            const reported = roomClosedReported({ finished, files, session });
+            return { status: "assembling", activeRecordings: reported ? 0 : 1, recordedTracks, rawFiles: 0 } satisfies Look;
+          }
           // With the media server gone, nothing is recording there any more.
           const activeRecordings = yield* livekit
             .activeRecordings(sessionId)
             .pipe(Effect.catchTag("LiveKitUnavailable", () => Effect.succeed(0)));
-          const recordedTracks = session.recordedTracks.length;
           const rawFiles =
             recordedTracks > 0 || activeRecordings > 0 ? 0 : (yield* media.list(rawPrefix(sessionId))).length;
           return { status: "assembling", activeRecordings, recordedTracks, rawFiles } satisfies Look;
@@ -279,6 +305,13 @@ const makeSteps = (parts: Parts, options: SessionAssemblyInProcessOptions, turn:
             commands.delete(sessionId, { cause: { _tag: "System" }, idempotencyKey: `session-assembly:delete:${sessionId}` }),
           ),
           Effect.catchTags({ NotFound: () => Effect.void, Rejected: () => Effect.void }),
+          // On the relay the room's folders hold a packet log and manifests
+          // even when no track left a file. Nothing points at them now.
+          Effect.andThen(
+            Effect.forEach(options.recorder === "relay" ? relayKeys.roomPrefixes(sessionId) : [], (prefix) => media.deletePrefix(prefix), {
+              discard: true,
+            }),
+          ),
           Effect.annotateLogs({ sessionId }),
         ),
       }),
