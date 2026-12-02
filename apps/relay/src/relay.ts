@@ -47,7 +47,7 @@ import { GapWatcher, nowMicros, PacketLog } from "./packetLog.ts";
 import { type Broadcast, overdue, RoomModel } from "./room.ts";
 import type { Storage } from "./s3.ts";
 import { accept, buildAnswer, dtlsRoles, parseOffer, produceParameters } from "./sdp.ts";
-import { consumeRefusal, describeTrack, feedOfPeerId, produceRefusal, type TrackCounters, trackManifest } from "./tracks.ts";
+import { consumeRefusal, describeTrack, feedOfPeerId, FullSizeGate, produceRefusal, type TrackCounters, trackManifest } from "./tracks.ts";
 
 /** A refused request: what the page is told. */
 export class RequestError extends Error {
@@ -117,16 +117,25 @@ type Room = {
   work: Set<Promise<unknown>>;
 };
 
-// H.264 only for video, so that recordings never need re-encoding. Three
-// profiles, because a publisher's profile must match one exactly: browsers send
-// constrained baseline, OBS's x264 defaults to high.
+// H.264 only for video, so that recordings never need re-encoding. Four
+// profiles, because a publisher's profile must match one exactly: browsers and
+// OBS declare constrained baseline (42e0), ffmpeg's WHIP output declares plain
+// baseline (4200) for the same x264 stream, and x264's own defaults are main
+// and high. Constrained baseline stays first: it is what a browser is asked
+// to send.
 const h264 = (profile: string): types.RouterRtpCodecCapability => ({
   kind: "video",
   mimeType: "video/H264",
   clockRate: 90000,
   parameters: { "packetization-mode": 1, "profile-level-id": profile, "level-asymmetry-allowed": 1 },
 });
-const MEDIA_CODECS: types.RouterRtpCodecCapability[] = [{ kind: "audio", mimeType: "audio/opus", clockRate: 48000, channels: 2 }, h264("42e01f"), h264("4d001f"), h264("64001f")];
+export const MEDIA_CODECS: types.RouterRtpCodecCapability[] = [
+  { kind: "audio", mimeType: "audio/opus", clockRate: 48000, channels: 2 },
+  h264("42e01f"),
+  h264("4d001f"),
+  h264("64001f"),
+  h264("42001f"),
+];
 
 // A copy of a track sent to another process on this machine. mediasoup would
 // otherwise estimate the "link" (default on, starting at 600 kbit/s), hear no
@@ -706,8 +715,15 @@ export class Relay {
       const tapConsumer = await media.tap.consume({ producerId: producer.id, rtpCapabilities: media.router.rtpCapabilities });
       const tapCodec = tapConsumer.rtpParameters.codecs[0];
       track.logged = { payloadType: tapCodec?.payloadType ?? 0, ssrc: tapConsumer.rtpParameters.encodings?.[0]?.ssrc };
+      // A camera in several sizes is logged from its full size on (`FullSizeGate`).
+      const gate = new FullSizeGate(facts.simulcastLayers, Date.now());
+      gate.layer(tapConsumer.currentLayers?.spatialLayer);
+      tapConsumer.on("layerschange", (layers) => gate.layer(layers?.spatialLayer));
       tapConsumer.on("rtp", (packet) => {
         const micros = nowMicros();
+        const pass = gate.passes(micros / 1000);
+        if (pass.gaveUp) void tapConsumer.requestKeyFrame().catch(() => {});
+        if (!pass.logged) return;
         track.counters.startedAtMicros ??= micros;
         track.counters.endedAtMicros = micros;
         track.counters.packets++;

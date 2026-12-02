@@ -258,7 +258,8 @@ const night = async (api: StandInApi) => {
   check("recorded.json is the callback's body", JSON.stringify(await bucket.json(relayKeys.recorded(room))) === JSON.stringify(closed));
   const cameraFile = files.find((f) => f.track.track.id === aliceTracks.camera)!;
   // How many frames of each width a file has. A simulcast camera's small layer reaches the relay a moment before its
-  // full one, so the packet log (which starts with the track) opens with a few small frames; the live pieces start later.
+  // full one; the packet log waits for the full one (`FullSizeGate`), so the file must not open with the small size
+  // (the site reads a track's size from the file's header, D45). A few small frames may follow a pause.
   // The full layer itself changes size when Chromium is short of CPU (1280, 960, 640 wide): all of those are the full layer.
   const sizes = (path: string) => {
     const counts = new Map<string, number>();
@@ -267,6 +268,8 @@ const night = async (api: StandInApi) => {
   };
   const show = (counts: Map<string, number>) => [...counts].map(([width, n]) => `${n} at ${width}`).join(", ");
   const logSizes = sizes(cameraFile.path);
+  const headerWidth = probe(cameraFile.path).width ?? 0;
+  check("a simulcast camera's file opens at its full size, not the small layer's", headerWidth > smallSent, `the file's header says ${headerWidth} wide; the small layer is ${smallSent}`);
   check("the packet log holds a simulcast camera's full-size layer (after the first moment, when only the small one has arrived)", (logSizes.get(String(smallSent)) ?? 0) <= 45 && [...logSizes.keys()].some((width) => Number(width) > smallSent), `frames by width: ${show(logSizes)}; ${Math.round((cameraFile.track.bytes * 8) / ((cameraFile.track.lastFrameAtMs - cameraFile.track.firstFrameAtMs) / 1000) / 1000)} kbit/s over the file`);
   const liveCamera = await joinLive(room, aliceTracks.camera, `${dir}/live-camera.mp4`);
   const liveSizes = sizes(`${dir}/live-camera.mp4`);

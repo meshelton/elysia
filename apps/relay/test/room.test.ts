@@ -4,7 +4,7 @@ import { parseConfig } from "../src/config.ts";
 import { parseRoomPath } from "../src/http.ts";
 import { overdue, RoomModel } from "../src/room.ts";
 import { readIncoming, responseError, responseOk } from "../src/signal.ts";
-import { codecOf, consumeRefusal, describeTrack, feedOfPeerId, produceRefusal, trackManifest } from "../src/tracks.ts";
+import { codecOf, consumeRefusal, describeTrack, feedOfPeerId, FULL_SIZE_WAIT_MS, FullSizeGate, produceRefusal, trackManifest } from "../src/tracks.ts";
 
 const T1 = Id.make("11111111-1111-4111-8111-111111111111");
 const T2 = Id.make("22222222-2222-4222-8222-222222222222");
@@ -172,6 +172,31 @@ describe("what the relay knows of a track", () => {
     expect(feedOfPeerId("feed:discord:42:1234")).toEqual({ userId: "discord:42", feedId: "1234" });
     expect(feedOfPeerId("alice")).toBeUndefined();
     expect(feedOfPeerId("feed:alice")).toBeUndefined();
+  });
+
+  // The first joined night's camera files opened at 320x180 and changed size a
+  // second in, and the site took the camera for a 320x180 one (D45).
+  it("logs a camera sent in two sizes from its full size on, and a track in one size from its first packet", () => {
+    const single = new FullSizeGate(1, 1000);
+    expect(single.passes(1000)).toEqual({ logged: true, gaveUp: false });
+
+    const camera = new FullSizeGate(2, 1000);
+    camera.layer(undefined);
+    expect(camera.passes(1100).logged).toBe(false);
+    camera.layer(0); // the small copy is flowing
+    expect(camera.passes(1500).logged).toBe(false);
+    camera.layer(1); // mediasoup says this before the full copy's keyframe
+    expect(camera.passes(1600)).toEqual({ logged: true, gaveUp: false });
+    camera.layer(0); // a publisher that later drops its full size is still recorded
+    expect(camera.passes(9000).logged).toBe(true);
+  });
+
+  it("stops waiting for a full size that never comes, once, so the caller can ask for a keyframe", () => {
+    const camera = new FullSizeGate(2, 1000);
+    camera.layer(0);
+    expect(camera.passes(1000 + FULL_SIZE_WAIT_MS - 1)).toEqual({ logged: false, gaveUp: false });
+    expect(camera.passes(1000 + FULL_SIZE_WAIT_MS)).toEqual({ logged: false, gaveUp: true });
+    expect(camera.passes(1000 + FULL_SIZE_WAIT_MS + 1)).toEqual({ logged: true, gaveUp: false });
   });
 });
 

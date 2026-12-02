@@ -8,7 +8,8 @@
 #                                  instead of "live": run the live room on the media relay
 #                                  (D40, D43). Writes the API's settings for a relay at
 #                                  <address> (default http://127.0.0.1:8787) into .env.dev.
-#                                  It does not start the relay: see the hook below.
+#                                  and starts the relay there from its image, with the API's
+#                                  secret and bucket (RELAY_START=0: settings only).
 #   scripts/dev-services.sh down   stop everything and delete its data
 #
 # Then:  set -a; source .env.dev; set +a
@@ -125,19 +126,31 @@ RELAY_INTERNAL_URL=$RELAY_ADDRESS
 RELAY_SECRET=$RELAY_DEV_SECRET
 ENV
     # ---- RELAY START HOOK ------------------------------------------------
-    # At integration, the relay's own start command goes here, e.g.
-    #   RELAY_SECRET=$RELAY_DEV_SECRET RELAY_API_URL=http://127.0.0.1:3000 \
-    #     RELAY_S3_ENDPOINT=http://127.0.0.1:9009 RELAY_S3_REGION=us-east-1 \
-    #     RELAY_S3_BUCKET=$BUCKET RELAY_S3_ACCESS_KEY=devaccess RELAY_S3_SECRET_KEY=devsecret123 \
-    #     apps/relay/scripts/dev.sh
-    # Until then the relay is started by hand with those settings: the same
-    # secret, the API's address for its callbacks, and the same bucket.
+    # The relay itself, from its image, when the address is on this machine:
+    # the API's secret, the API's address for its callbacks, and the API's
+    # own bucket. RELAY_START=0 only writes the settings (a relay that is
+    # run some other way). Everything else apps/relay/scripts/dev.sh reads
+    # from the environment passes through (RELAY_MEDIA_PORT, RELAY_DEV_MOUNT,
+    # RELAY_DEBUG, ...).
     # ----------------------------------------------------------------------
+    setting() { grep "^$1=" .env.dev | head -1 | cut -d= -f2-; }
+    RELAY_HOSTPORT="${RELAY_ADDRESS#*://}"
+    RELAY_HOST="${RELAY_HOSTPORT%%:*}"
+    case "$RELAY_HOSTPORT" in *:*) RELAY_PORT="${RELAY_HOSTPORT##*:}" ;; *) RELAY_PORT=80 ;; esac
+    if [ "${RELAY_START:-1}" != 0 ] && { [ "$RELAY_HOST" = 127.0.0.1 ] || [ "$RELAY_HOST" = localhost ]; }; then
+      RELAY_SECRET=$RELAY_DEV_SECRET RELAY_API_URL="http://127.0.0.1:$(setting PORT)" RELAY_HTTP_PORT=$RELAY_PORT \
+        RELAY_S3_ENDPOINT="$(setting S3_ENDPOINT)" RELAY_S3_REGION="$(setting S3_REGION)" RELAY_S3_BUCKET="$(setting S3_BUCKET)" \
+        RELAY_S3_ACCESS_KEY="$(setting S3_ACCESS_KEY)" RELAY_S3_SECRET_KEY="$(setting S3_SECRET_KEY)" \
+        apps/relay/scripts/dev.sh up >/dev/null
+      echo "The relay is running at $RELAY_ADDRESS (container ${RELAY_DEV_NAME:-sc-relay-dev}; 'apps/relay/scripts/dev.sh logs' follows it), on the API's bucket and secret."
+    else
+      echo "This did not start the relay. Start it with RELAY_SECRET=$RELAY_DEV_SECRET, RELAY_API_URL=http://127.0.0.1:$(setting PORT) and the bucket in .env.dev."
+    fi
     echo "The API will run the live room on the relay at $RELAY_ADDRESS. Settings added to .env.dev; restart the API."
-    echo "This did not start the relay. Start it with RELAY_SECRET=$RELAY_DEV_SECRET, RELAY_API_URL=http://127.0.0.1:3000 and the bucket in .env.dev."
     ;;
   down)
     docker rm -f "$LK" "$EG" "$IN" "$RD" >/dev/null 2>&1 || true
+    apps/relay/scripts/dev.sh down
     docker rm -f "$PG" "$S3" >/dev/null 2>&1 || true
     rm -f .env.dev
     echo "Stopped and removed."

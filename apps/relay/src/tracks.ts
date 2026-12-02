@@ -128,6 +128,47 @@ export const trackManifest = (input: {
   latePackets: input.counters.latePackets,
 });
 
+/** How long the packet log waits for a camera's full-size copy before it takes whatever size is coming. */
+export const FULL_SIZE_WAIT_MS = 4000;
+
+/**
+ * Whether a track's packets go into the packet log yet. A camera sent in
+ * several sizes reaches the relay small size first, and mediasoup hands that
+ * over until the full size's first keyframe arrives, a second or so later.
+ * Logged from its first packet, the track's file would open at 320x180 and
+ * change size a moment in: every reader of the file's header (the site's
+ * measuring, the clipper's layout) would take the camera for a 320x180 one
+ * (D45). So nothing is logged until mediasoup says the copy has reached the
+ * largest size, which it says just before that size's keyframe. A publisher
+ * that never sends its full size (short of CPU or bandwidth) is logged at
+ * what it does send after `FULL_SIZE_WAIT_MS`; the caller then asks for a
+ * keyframe, so that the file still opens on one.
+ */
+export class FullSizeGate {
+  private open: boolean;
+  private readonly top: number;
+  private readonly startedAtMs: number;
+
+  constructor(layers: number, startedAtMs: number) {
+    this.top = Math.max(1, layers) - 1;
+    this.open = this.top === 0;
+    this.startedAtMs = startedAtMs;
+  }
+
+  /** mediasoup's `layerschange` on the log's copy (undefined: no layer is flowing). */
+  layer(spatialLayer: number | undefined): void {
+    if (spatialLayer !== undefined && spatialLayer >= this.top) this.open = true;
+  }
+
+  /** Whether a packet arriving now is logged. `gaveUp` is true once, on the packet that ended the wait. */
+  passes(nowMs: number): { readonly logged: boolean; readonly gaveUp: boolean } {
+    if (this.open) return { logged: true, gaveUp: false };
+    if (nowMs - this.startedAtMs < FULL_SIZE_WAIT_MS) return { logged: false, gaveUp: false };
+    this.open = true;
+    return { logged: false, gaveUp: true };
+  }
+}
+
 /**
  * The owner and feed id inside a feed's peer id (`feed:<user id>:<feed id>`),
  * or undefined for a person's. The feed id is a UUID and has no colon; a user

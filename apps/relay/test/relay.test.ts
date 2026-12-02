@@ -288,4 +288,55 @@ describe("WHIP's answers before any media", () => {
     expect((await relay.whipDelete(`Bearer ${await whip(room)}`, "gone")).status).toBe(200);
     expect((await relay.whipDelete(undefined, "gone")).status).toBe(401);
   });
+
+  // ffmpeg's WHIP output declares x264's baseline as plain baseline (42001f),
+  // where OBS and browsers say constrained baseline (42e01f). The first joined
+  // run refused it: the router had no codec for that profile (D45).
+  const ffmpegOffer = (profile: string) =>
+    [
+      "v=0",
+      "o=FFmpeg 4489045141692799359 2 IN IP4 127.0.0.1",
+      "s=FFmpegPublishSession",
+      "t=0 0",
+      "a=group:BUNDLE 0 1",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+      "c=IN IP4 0.0.0.0",
+      "a=ice-ufrag:1d79b4aa",
+      "a=ice-pwd:84c050a62be5ac8b2de36fa75bdaf049",
+      "a=fingerprint:sha-256 B4:AC:60:6D:F5:DF:6C:0B:16:04:9D:B3:D5:79:86:FB:81:4E:B0:4D:CF:9A:57:19:18:73:B0:5D:4F:12:C6:99",
+      "a=setup:passive",
+      "a=mid:0",
+      "a=sendonly",
+      "a=rtcp-mux",
+      "a=rtpmap:111 opus/48000/2",
+      "a=ssrc:461072690 cname:FFmpeg",
+      "m=video 9 UDP/TLS/RTP/SAVPF 106 105",
+      "c=IN IP4 0.0.0.0",
+      "a=ice-ufrag:1d79b4aa",
+      "a=ice-pwd:84c050a62be5ac8b2de36fa75bdaf049",
+      "a=fingerprint:sha-256 B4:AC:60:6D:F5:DF:6C:0B:16:04:9D:B3:D5:79:86:FB:81:4E:B0:4D:CF:9A:57:19:18:73:B0:5D:4F:12:C6:99",
+      "a=setup:passive",
+      "a=mid:1",
+      "a=sendonly",
+      "a=rtcp-mux",
+      "a=rtcp-rsize",
+      "a=rtpmap:106 H264/90000",
+      `a=fmtp:106 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=${profile}`,
+      "a=rtcp-fb:106 nack",
+      "a=rtpmap:105 rtx/90000",
+      "a=fmtp:105 apt=106",
+      "a=ssrc-group:FID 461072691 461072692",
+      "a=ssrc:461072691 cname:FFmpeg",
+      "a=ssrc:461072692 cname:FFmpeg",
+      "",
+    ].join("\r\n");
+
+  it.each(["42001f", "42e01f", "4d001f", "64001f", "640032"])("takes a feed that declares H.264 profile %s, picture and sound", async (profile) => {
+    const room = newRoom();
+    await relay.openRoom(room);
+    const answer = await relay.whipPost(`Bearer ${await whip(room)}`, ffmpegOffer(profile), "127.0.0.1");
+    expect(answer.status).toBe(201);
+    expect(relay.roomState(room)!.tracks.map(({ track }) => `${track.source}/${track.origin} ${track.label}`).sort()).toEqual(["game-audio/obs Switch audio", "game/obs Switch"]);
+    relay.closeRoom(room);
+  });
 });
