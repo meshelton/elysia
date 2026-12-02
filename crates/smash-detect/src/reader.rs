@@ -220,7 +220,7 @@ impl Reader {
         // A hit shakes the whole meter for a moment, icons and all. Find
         // where they are now: the shift at which some place matches best.
         // (Not simply the first place: at high damage the game blinks the
-        // first icon grey, several times a second.)
+        // first icon grey, about once a second.)
         let places = layout::MAX_STOCK_ICONS;
         let mut best = (f32::MAX, (0, 0));
         for dy in -ICON_SHAKE..=ICON_SHAKE {

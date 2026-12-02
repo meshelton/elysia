@@ -42,7 +42,7 @@ pub struct Settings {
     pub hud_open_window: f64,
     pub hud_open_share: f64,
     /// No HUD for this long, with no "GAME!", closes a game as lost. Long,
-    /// because the screen can go dark for a while mid-game (seen once: 17 s).
+    /// because the screen can go dark for a while mid-game (seen once: 18 s).
     pub hud_lost_after: f64,
     /// A splash counts when it matches this well in two frames within 0.7 s.
     pub go_min: f32,

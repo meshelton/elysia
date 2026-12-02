@@ -1,6 +1,6 @@
 //! The whole night of 2026-11-30 against what is known of it. The footage is
 //! not in the repository; point `SMASH_FOOTAGE` at the directory that holds
-//! `game-preview.mp4` and `session.json` to run this (it takes four to six
+//! `game-preview.mp4` and `session.json` to run this (it takes about five
 //! minutes):
 //!
 //!   SMASH_FOOTAGE=~/.local/share/smash-clips-footage/2026-11-30-3s cargo test --release --test night -- --nocapture

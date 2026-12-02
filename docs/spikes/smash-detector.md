@@ -48,12 +48,12 @@ Four or more players use a different, smaller layout. There was no such game, so
 
 **Things the HUD does** that a reader has to know:
 
-- A meter shakes for a moment when its player is hit, portrait, number, icons and all, by up to about 5 px. The number also flashes and swells.
+- A meter shakes for a moment when its player is hit, portrait, number, icons and all, by a few pixels (the reader follows it up to 5 either way; the size of the shake was not measured). The number also flashes and swells.
 - The number's colour runs from white through orange to dark red with damage.
-- At high damage the game blinks a player's *first* stock icon grey, about 2.5 times a second.
+- At high damage the game blinks a player's *first* stock icon grey, a little more than once a second (seen as two frames grey, two frames normal at five frames a second).
 - A KO'd-out player's meter keeps its portrait, line and name and loses its number and icons.
 - A Mii fighter's outfit takes its team's colour, so the same Mii has a different portrait on the red side than on the blue.
-- Once, in game 15, the whole screen went to about a quarter brightness for 17 s mid-game (cause unknown). The HUD is there but too dark for the line test.
+- Once, in game 15, the whole screen went to about a quarter brightness for 18 s mid-game (cause unknown). The HUD is there but too dark for the line test.
 
 **The results screen.** One panel per player, left to right in port order, each with a big placement digit at its top right: a gold "1" with laurels, a silver "2", a bronze "3". The digit sits at the same place relative to its panel in both layouts. Each panel also lists KOs, falls, self-destructs and damage given and taken. A player who presses a button covers their panel with "READY FOR THE NEXT BATTLE", but the digit stays. The panels are up for one to three seconds. **In 2 of the 30 games nobody called the panels up at all**: the victory banner stayed until its timer ran out, and no placement digits were ever shown.
 
@@ -165,7 +165,7 @@ What this does not say: a room also drops frames, lowers the resolution by itsel
 
 ## Speed
 
-The whole night (114 minutes) takes **192 s with `--threads 4`**, 36 times faster than real time, on a 20-core desktop that other jobs were using (runs under heavier load took up to 270 s). Sound is 7 s of that. Nearly all the rest is ffmpeg decoding 720p H.264 and scaling: decoding alone, with nothing read, takes about 180 s (measured on five minutes and scaled up). The readers use one core.
+The whole night (114 minutes) takes **192 s with `--threads 4`**, 36 times faster than real time, and **279 s with the default two threads**, on a 20-core desktop that other jobs were using (four-thread runs under heavier load took up to 270 s). Sound is 7 s of that. Nearly all the rest is ffmpeg decoding 720p H.264 and scaling: decoding alone, with nothing read, takes about 180 s (measured on five minutes and scaled up). The readers use one core.
 
 Settings: 5 frames a second, frames at 1280x720; names and portraits read once a second, damage numbers every 0.4 s, everything else every frame; sound at 16 kHz mono.
 
