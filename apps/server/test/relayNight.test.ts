@@ -498,7 +498,13 @@ describe("a night on the relay, story by story", () => {
     const next = await joinAs(api, "mel");
     expect(next.room).not.toBe(mel.room);
     // The admin's list of durable work shows the close, seen through, beside the assembly.
-    const runs = (await call(api, "admin", "GET", "/api/admin/workflows")).json as { runs: Array<{ workflow: string; status: string; outcome?: string }> };
+    // (The close run looks again a moment after it asked: `closeResendSeconds`. Assembly can be done before that.)
+    type Runs = { runs: Array<{ workflow: string; status: string; outcome?: string }> };
+    let runs = (await call(api, "admin", "GET", "/api/admin/workflows")).json as Runs;
+    for (let n = 0; n < 50 && runs.runs.find((run) => run.workflow === "RelayRoomClose")?.status !== "done"; n++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      runs = (await call(api, "admin", "GET", "/api/admin/workflows")).json as Runs;
+    }
     expect(runs.runs.find((run) => run.workflow === "RelayRoomClose")).toMatchObject({ status: "done" });
     expect(runs.runs.find((run) => run.workflow === "SessionAssembly")).toMatchObject({ status: "done" });
     // Nothing secret went into the workflow engine's tables.
@@ -649,6 +655,31 @@ describe("a night on the relay, story by story", () => {
     expect((await sessionOf(api, mel.room))!.status).toBe("recording");
     expect(closeCommands(world, mel.room)).toEqual([]);
     expect(world.relay.isOpen(mel.room)).toBe(true);
+  });
+
+  // D43 left this open, D45 closed it: a session's zero is on the relay's clock, and "Clip that!" used the API's.
+  it("9. the relay's clock is a minute and a half behind ours: markers and matches still land where they were pressed", async () => {
+    const world = await newWorld();
+    world.relay.clockOffsetMs = -90_000;
+    const api = await startApi(world);
+    const mel = await enter(world, api, "mel");
+    const camera = await publish(world, mel, { source: "camera" });
+    // The session's zero is the relay's time, ninety seconds before ours.
+    expect(Date.now() - camera.startedAtMs).toBeGreaterThan(89_000);
+    const marker = await call(api, "mel", "POST", "/api/live/markers", {});
+    expect(marker.status).toBe(200);
+    // Pressed a moment into the night, not ninety seconds in.
+    expect(marker.json.at).toBeGreaterThanOrEqual(0);
+    expect(marker.json.at).toBeLessThan(5);
+    const match = await call(api, "mel", "POST", "/api/live/matches", {});
+    expect(match.status).toBe(200);
+    expect(match.json.startedAt).toBeLessThan(5);
+    // And the night's end is on the same clock as its start.
+    expect((await call(api, "admin", "POST", "/api/live/end")).status).toBe(204);
+    const ended = (await eventsOf(world, mel.room)).find((event) => event.type === "SessionEnded")!;
+    const length = Date.parse((ended.payload as { endedAt: string }).endedAt) - camera.startedAtMs;
+    expect(length).toBeGreaterThanOrEqual(0);
+    expect(length).toBeLessThan(10_000);
   });
 
   it("8c. a room nobody ever published in closes the same way, and leaves no session", async () => {

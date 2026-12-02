@@ -128,6 +128,30 @@ export const startMultipartUpload = async (config: S3Config, key: string): Promi
   };
 };
 
+/**
+ * Ends every unfinished upload in parts of one key, and says how many there
+ * were. A conversion that was cut off (the relay died while a room was being
+ * closed) leaves its parts in the bucket, where they are stored and paid for
+ * but belong to no object; the next close of that room clears them (D45).
+ * The listing is asked for by the exact key: MinIO answers `prefix` only for
+ * a whole object name, and that is all this needs.
+ */
+export const abortMultipartUploads = async (config: S3Config, key: string): Promise<number> => {
+  let aborted = 0;
+  for (let rounds = 0; rounds < 20; rounds++) {
+    const xml = await (await ok(await request(config, "GET", "", { uploads: "", prefix: key }), `list uploads of ${key}`)).text();
+    const uploads = [...xml.matchAll(/<Upload>.*?<Key>(.*?)<\/Key>.*?<UploadId>(.*?)<\/UploadId>.*?<\/Upload>/gs)]
+      .map((m) => ({ key: unescapeXml(m[1]!), uploadId: unescapeXml(m[2]!) }))
+      .filter((upload) => upload.key === key);
+    if (uploads.length === 0) break;
+    for (const upload of uploads) {
+      await (await ok(await request(config, "DELETE", key, { uploadId: upload.uploadId }), `abort upload of ${key}`)).arrayBuffer().catch(() => {});
+      aborted++;
+    }
+  }
+  return aborted;
+};
+
 /** What the relay does with storage, so that tests can stand in for it. */
 export type Storage = {
   put: (key: string, body: Uint8Array | string) => Promise<void>;
@@ -135,6 +159,8 @@ export type Storage = {
   getIfThere: (key: string) => Promise<Buffer | undefined>;
   list: (prefix: string) => Promise<{ key: string; size: number }[]>;
   multipart: (key: string) => Promise<MultipartUpload>;
+  /** Ends every unfinished upload in parts of this key; how many there were. */
+  abortUploads: (key: string) => Promise<number>;
 };
 
 export const s3Storage = (config: S3Config): Storage => ({
@@ -143,4 +169,5 @@ export const s3Storage = (config: S3Config): Storage => ({
   getIfThere: (key) => getObjectIfThere(config, key),
   list: (prefix) => listObjects(config, prefix),
   multipart: (key) => startMultipartUpload(config, key),
+  abortUploads: (key) => abortMultipartUploads(config, key),
 });

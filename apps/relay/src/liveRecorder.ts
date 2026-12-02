@@ -8,7 +8,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { createInterface } from "node:readline";
-import { type Id, relayKeys } from "@smash-clips/core";
+import type { Id } from "@smash-clips/core";
 import { initOf, LiveIndexBook } from "./liveIndex.ts";
 import type { Storage } from "./s3.ts";
 
@@ -27,6 +27,8 @@ type Live = {
   track: RecorderTrack;
   part: number;
   book: LiveIndexBook;
+  /** Writes of this track's index, one after the other. */
+  indexing: Promise<void>;
   /** Uploads of this track, one after the other. */
   uploads: Promise<void>;
   removing: boolean;
@@ -182,7 +184,7 @@ export class LiveRecorder {
   }
 
   add(track: RecorderTrack) {
-    const entry: Live = { track, part: 0, book: new LiveIndexBook(track.room, track.id, track.kind), uploads: Promise.resolve(), removing: false };
+    const entry: Live = { track, part: 0, book: new LiveIndexBook(track.room, track.id, track.kind), uploads: Promise.resolve(), indexing: Promise.resolve(), removing: false };
     this.live.set(track.id, entry);
     if (this.ready) this.listen(entry);
   }
@@ -207,13 +209,22 @@ export class LiveRecorder {
     await rm(`${this.spoolDir}/${entry.track.room}/${entry.track.id}`, { recursive: true, force: true });
   }
 
-  private async writeIndex(entry: Live) {
-    if (!entry.book.dirty) return;
-    entry.book.dirty = false;
-    await this.storage.put(relayKeys.liveIndex(entry.track.room, entry.track.id), JSON.stringify(entry.book.index())).catch((error) => {
-      entry.book.dirty = true;
-      console.error(`recorder: index upload failed: ${error instanceof Error ? error.message : String(error)}`);
+  /**
+   * Puts what the bucket's index lacks. Only the index's newest file as a
+   * rule (and once, the one before it, with its last pieces): what is written
+   * here does not grow with the night. One write of a track at a time, so an
+   * older version of a file can never land on a newer one.
+   */
+  private writeIndex(entry: Live): Promise<void> {
+    entry.indexing = entry.indexing.then(async () => {
+      for (const write of entry.book.pending()) {
+        await this.storage.put(write.key, write.body).then(
+          () => entry.book.wrote(write),
+          (error) => console.error(`recorder: index upload failed: ${error instanceof Error ? error.message : String(error)}`),
+        );
+      }
     });
+    return entry.indexing;
   }
 
   private async writeIndexes() {

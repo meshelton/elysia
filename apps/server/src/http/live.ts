@@ -26,7 +26,6 @@ import {
   type User,
 } from "@smash-clips/core";
 import * as Cause from "effect/Cause";
-import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
@@ -136,7 +135,7 @@ export const LiveLive = HttpApiBuilder.group(Api, "live", (handlers) =>
           const readModels = yield* ReadModels;
           const session = yield* liveSessionOrNotFound;
           const marker = {
-            at: secondsInto(session, yield* Clock.currentTimeMillis),
+            at: secondsInto(session, yield* (yield* LiveRoom).mediaNow),
             label: payload.label?.trim() || DEFAULT_MARKER_LABEL,
             source: "user" as const,
           };
@@ -151,7 +150,7 @@ export const LiveLive = HttpApiBuilder.group(Api, "live", (handlers) =>
           const matches = yield* MatchCommands;
           const readModels = yield* ReadModels;
           const session = yield* liveSessionOrNotFound;
-          const now = secondsInto(session, yield* Clock.currentTimeMillis);
+          const now = secondsInto(session, yield* (yield* LiveRoom).mediaNow);
           // "New match" also means "the last one is over": one button is
           // enough between games.
           const detail = yield* readModels.getSession(session.id);
@@ -180,7 +179,7 @@ export const LiveLive = HttpApiBuilder.group(Api, "live", (handlers) =>
           const match = yield* readModels.getMatch(params.matchId);
           // A match of an earlier night is not one the live room can end.
           if (match === undefined || match.sessionId !== session.id) return yield* Effect.fail(new ApiNotFound());
-          const endedAt = secondsInto(session, yield* Clock.currentTimeMillis);
+          const endedAt = secondsInto(session, yield* (yield* LiveRoom).mediaNow);
           yield* matches.end(match.id, { endedAt }, causedBy(user));
           yield* readModels.caughtUp;
           return matchView({ ...match, endedAt });
@@ -219,7 +218,7 @@ export const LiveAdminLive = HttpApiBuilder.group(Api, "liveAdmin", (handlers) =
       const session: SessionRecord = yield* liveSessionOrNotFound;
       // The session first: from here on the night is over whatever happens
       // to the room, and nothing published late is added to it.
-      yield* sessions.end(session.id, { endedAt: new Date(yield* Clock.currentTimeMillis) }, causedBy(user));
+      yield* sessions.end(session.id, { endedAt: new Date(yield* liveRoom.mediaNow) }, causedBy(user));
       // Closing the room disconnects everyone, OBS included, and finishes
       // every recording. The media server reports them as they finish
       // (LiveKit's `egress_ended` webhooks, the relay's `room-closed`), and

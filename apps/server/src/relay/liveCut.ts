@@ -5,7 +5,15 @@
  * uploads the result. Everything it decides is decided by the plain
  * functions there.
  */
-import { relayKeys, RelayLiveIndex, RelayTrackManifest, type RelayTrackFacts } from "@smash-clips/core";
+import {
+  joinLiveIndexes,
+  liveIndexFilesFor,
+  relayKeys,
+  RelayLiveIndex,
+  type RelayLivePiece,
+  RelayTrackManifest,
+  type RelayTrackFacts,
+} from "@smash-clips/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -43,11 +51,9 @@ export const readObject = (media: MediaStoreShape, key: string): Effect.Effect<U
     }),
   );
 
-/** An object as JSON of a known shape, or undefined when it is not there or is not that. */
+/** An object that a listing showed, as JSON of a known shape, or undefined when it is not that. */
 const readJson = <S extends Schema.Top>(media: MediaStoreShape, key: string, schema: S) =>
   Effect.gen(function* () {
-    const found = (yield* media.list(key)).some((object) => object.key === key);
-    if (!found) return undefined;
     const text = new TextDecoder().decode(yield* readObject(media, key));
     try {
       const decoded = Schema.decodeUnknownOption(schema as unknown as Schema.Codec<S["Type"]>)(JSON.parse(text));
@@ -58,17 +64,48 @@ const readJson = <S extends Schema.Top>(media: MediaStoreShape, key: string, sch
     }
   });
 
-/** Every track the relay has a manifest for in this room, and the live index of each that has one. */
-export const readLiveTracks = (media: MediaStoreShape, room: string) =>
+/** A stretch of the night, in Unix milliseconds on the relay's clock. */
+export interface LiveRange {
+  readonly fromMs: number;
+  readonly toMs: number;
+}
+
+/**
+ * What a track's live index says about a range: the pieces of the index
+ * files that can hold any of it, and of the newest file, whose last piece
+ * says how far the track has got (`liveIndexFilesFor`). One listing and two
+ * or three small files, however long the night has been going (D45).
+ *
+ * Only the track's own pieces are kept: an index cannot point the reader
+ * elsewhere in the bucket.
+ */
+export const readLiveIndex = (media: MediaStoreShape, room: string, trackId: string, range: LiveRange) =>
+  Effect.gen(function* () {
+    const listed = (yield* media.list(relayKeys.liveIndexPrefix(room, trackId))).map((object) => object.key);
+    const indexes: Array<RelayLiveIndex> = [];
+    for (const key of liveIndexFilesFor(listed, range.fromMs, range.toMs)) {
+      const index = yield* readJson(media, key, RelayLiveIndex);
+      if (index !== undefined && index.track === trackId) indexes.push(index);
+    }
+    const own = relayKeys.liveTrackPrefix(room, trackId);
+    return joinLiveIndexes(indexes).filter((piece) => piece.key.startsWith(own));
+  });
+
+/**
+ * Every track the relay has a manifest for in this room, and what the live
+ * index of each says about the range (tracks with no index yet are left out
+ * of `indexes`).
+ */
+export const readLiveTracks = (media: MediaStoreShape, room: string, range: LiveRange) =>
   Effect.gen(function* () {
     const tracks: Array<RelayTrackFacts> = [];
-    const indexes = new Map<string, RelayLiveIndex>();
+    const indexes = new Map<string, { readonly pieces: ReadonlyArray<RelayLivePiece> }>();
     for (const object of yield* media.list(relayKeys.manifestPrefix(room))) {
       const manifest = yield* readJson(media, object.key, RelayTrackManifest);
       if (manifest === undefined || manifest.track.room !== room) continue;
       tracks.push(manifest.track);
-      const index = yield* readJson(media, relayKeys.liveIndex(room, manifest.track.id), RelayLiveIndex);
-      if (index !== undefined) indexes.set(manifest.track.id, index);
+      const pieces = yield* readLiveIndex(media, room, manifest.track.id, range);
+      if (pieces.length > 0) indexes.set(manifest.track.id, { pieces });
     }
     return { tracks, indexes };
   });
@@ -101,10 +138,7 @@ export const cutLiveRange = (
         const base = baseSecondsFor(request.fromMs);
         const inputs: Array<LiveCutInput> = [];
         for (const track of request.tracks) {
-          const index = yield* readJson(media, relayKeys.liveIndex(request.room, track.trackId), RelayLiveIndex);
-          const prefix = relayKeys.liveTrackPrefix(request.room, track.trackId);
-          // Only this track's own pieces: an index cannot point the reader elsewhere in the bucket.
-          const pieces = (index?.pieces ?? []).filter((piece) => piece.key.startsWith(prefix));
+          const pieces = yield* readLiveIndex(media, request.room, track.trackId, request);
           for (const part of piecesByPart(pieces, request.fromMs, request.toMs)) {
             const bodies: Array<Uint8Array> = [];
             for (const piece of part) bodies.push(yield* readObject(media, piece.key));

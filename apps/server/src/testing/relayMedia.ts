@@ -12,7 +12,7 @@
  * years in, so those are made from zero and their fragments' decode times
  * moved afterwards, with the same box work the server uses to move them back.
  */
-import { relayKeys, type RelayLiveIndex, type RelayLivePiece, type RelayTrackFacts, type RelayTrackManifest } from "@smash-clips/core";
+import { RELAY_LIVE_INDEX_PIECES, relayKeys, type RelayLiveIndex, type RelayLivePiece, type RelayTrackFacts, type RelayTrackManifest } from "@smash-clips/core";
 import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -132,7 +132,7 @@ export const writeLiveTrack = (
   bucket: string,
   track: RelayTrackFacts,
   pieces: ReadonlyArray<RelayLivePiece>,
-  options: { readonly ended?: boolean } = {},
+  options: { readonly ended?: boolean; readonly piecesPerFile?: number } = {},
 ): void => {
   const manifest: RelayTrackManifest = {
     version: 1,
@@ -144,16 +144,19 @@ export const writeLiveTrack = (
     lostPackets: 0,
     latePackets: 0,
   };
-  const index: RelayLiveIndex = {
-    version: 1,
-    track: track.id,
-    kind: track.codec.mimeType.startsWith("video/") ? "video" : "audio",
-    pieces: [...pieces],
-  };
-  for (const [key, body] of [
-    [relayKeys.manifest(track.room, track.id), manifest],
-    [relayKeys.liveIndex(track.room, track.id), index],
-  ] as const) {
+  // The index as the relay keeps it: files of at most `piecesPerFile` pieces, each named after its first piece's time.
+  const files: Array<readonly [string, RelayLiveIndex]> = [];
+  const perFile = options.piecesPerFile ?? RELAY_LIVE_INDEX_PIECES;
+  for (let at = 0; at < pieces.length; at += perFile) {
+    const some = pieces.slice(at, at + perFile);
+    const first = some.find((piece) => piece.pts !== null);
+    if (first === undefined) continue;
+    files.push([
+      relayKeys.liveIndexFile(track.room, track.id, first.pts! / 1e6),
+      { version: 1, track: track.id, kind: track.codec.mimeType.startsWith("video/") ? "video" : "audio", pieces: some },
+    ]);
+  }
+  for (const [key, body] of [[relayKeys.manifest(track.room, track.id), manifest] as const, ...files]) {
     mkdirSync(dirname(join(bucket, key)), { recursive: true });
     writeFileSync(join(bucket, key), JSON.stringify(body));
   }

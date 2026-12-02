@@ -6,13 +6,17 @@ import {
   ALL_RELAY_SOURCES,
   describeRelayTrack,
   isRelaySourceAllowed,
+  joinLiveIndexes,
+  liveIndexFilesFor,
   liveKitTrackOf,
   livePiecesInRange,
   mediaOfSource,
   parseLiveBackend,
+  parseLiveIndexKey,
   parsePacketLogKey,
   RELAY_CALLBACK_PATH,
   RELAY_COMMAND_PATHS,
+  RELAY_LIVE_INDEX_SLACK_MS,
   RELAY_PAGE_TOKEN_SECONDS,
   RELAY_PROTOCOL_VERSION,
   RELAY_SIGNATURE_TOLERANCE_SECONDS,
@@ -415,14 +419,17 @@ describe("storage layout", () => {
     expect(relayKeys.manifest(ROOM, TRACK)).toBe(`raw/${ROOM}/tracks/${TRACK}.json`);
     expect(relayKeys.file(ROOM, TRACK)).toBe(`raw/${ROOM}/files/${TRACK}.mp4`);
     expect(relayKeys.recorded(ROOM)).toBe(`raw/${ROOM}/recorded.json`);
-    expect(relayKeys.liveIndex(ROOM, TRACK)).toBe(`live/${ROOM}/${TRACK}/index.json`);
+    expect(relayKeys.liveIndexPrefix(ROOM, TRACK)).toBe(`live/${ROOM}/${TRACK}/index/`);
+    expect(relayKeys.liveIndexFile(ROOM, TRACK, NOW + 0.7)).toBe(`live/${ROOM}/${TRACK}/index/${String(NOW).padStart(13, "0")}.json`);
+    expect(relayKeys.liveIndexFile(ROOM, TRACK, NOW).startsWith(relayKeys.liveIndexPrefix(ROOM, TRACK))).toBe(true);
+    expect(relayKeys.liveIndexFile(ROOM, TRACK, NOW).startsWith(relayKeys.liveTrackPrefix(ROOM, TRACK))).toBe(true);
     expect(relayKeys.livePiece(ROOM, TRACK, 2, 0)).toBe(`live/${ROOM}/${TRACK}/2/00000.m4s`);
     expect(relayKeys.livePiece(ROOM, TRACK, 1, 12)).toBe(`live/${ROOM}/${TRACK}/1/00012.m4s`);
     expect(relayTrackStorage(facts)).toEqual({
       manifest: `raw/${ROOM}/tracks/${TRACK}.json`,
       packetLogPrefix: `raw/${ROOM}/pcap/${RUN}/`,
       livePrefix: `live/${ROOM}/${TRACK}/`,
-      liveIndex: `live/${ROOM}/${TRACK}/index.json`,
+      liveIndex: `live/${ROOM}/${TRACK}/index/`,
     });
   });
 
@@ -444,6 +451,44 @@ describe("storage layout", () => {
     const index = { track: TRACK, kind: "video", pieces: [{ key: relayKeys.livePiece(ROOM, TRACK, 1, 0), init: true, pts: null, duration: 0, bytes: 700 }] };
     expect(roundTrip(RelayLiveIndex, index)).toEqual(index);
     refuses(RelayLiveIndex, { ...index, kind: "smell" });
+  });
+
+  // D45: one index.json per track, rewritten whole, grew without bound. The index is now files of five minutes.
+  it("reads a track's index from its files: which ones a range needs, and their pieces as one list", () => {
+    const at = (minutes: number) => NOW + minutes * 60_000;
+    const file = (minutes: number) => relayKeys.liveIndexFile(ROOM, TRACK, at(minutes));
+    expect(parseLiveIndexKey(file(5))).toEqual({ room: ROOM, trackId: TRACK, firstPieceAtMs: at(5) });
+    expect(parseLiveIndexKey(relayKeys.livePiece(ROOM, TRACK, 1, 1))).toBeUndefined();
+    expect(parseLiveIndexKey(`live/${ROOM}/${TRACK}/index.json`)).toBeUndefined();
+
+    // Files starting at 0, 5, 10, 15 and 20 minutes, listed in no order, with a stray key among them.
+    const keys = [file(10), file(0), relayKeys.livePiece(ROOM, TRACK, 1, 0), file(20), file(5), file(15)];
+    // A range inside one file: that file, and the newest (how far the track has got).
+    expect(liveIndexFilesFor(keys, at(6), at(7))).toEqual([file(5), file(20)]);
+    // A range across a boundary takes both sides.
+    expect(liveIndexFilesFor(keys, at(9), at(11))).toEqual([file(5), file(10), file(20)]);
+    // Close to a boundary, the neighbour comes too: a piece may sit a few seconds from where its time says.
+    expect(liveIndexFilesFor(keys, at(10) + RELAY_LIVE_INDEX_SLACK_MS / 2, at(11))).toEqual([file(5), file(10), file(20)]);
+    expect(liveIndexFilesFor(keys, at(10) + 2 * RELAY_LIVE_INDEX_SLACK_MS, at(11))).toEqual([file(10), file(20)]);
+    // Before everything and after everything: the newest only, or with the first.
+    expect(liveIndexFilesFor(keys, at(40), at(41))).toEqual([file(20)]);
+    expect(liveIndexFilesFor(keys, at(-9), at(-8))).toEqual([file(20)]);
+    expect(liveIndexFilesFor([], at(0), at(1))).toEqual([]);
+
+    const piece = (part: number, n: number, atMs: number | null) => ({
+      key: relayKeys.livePiece(ROOM, TRACK, part, n),
+      init: atMs === null,
+      pts: atMs === null ? null : atMs * 1e6,
+      duration: atMs === null ? 0 : 2e9,
+      bytes: 1,
+    });
+    // Two files, the second holding a piece of part 1 that was uploaded late, and one piece listed in both.
+    const joined = joinLiveIndexes([
+      { pieces: [piece(2, 0, null), piece(2, 1, NOW + 9000), piece(1, 3, NOW + 4000), piece(1, 2, NOW + 2000)] },
+      { pieces: [piece(1, 0, null), piece(1, 1, NOW), piece(1, 2, NOW + 2000)] },
+    ]);
+    expect(joined.map((p) => p.key.split("/").slice(-2).join("/"))).toEqual(["1/00000.m4s", "1/00001.m4s", "1/00002.m4s", "1/00003.m4s", "2/00000.m4s", "2/00001.m4s"]);
+    expect(livePiecesInRange(joined, NOW + 4500, NOW + 9500).map((p) => p.key.split("/").slice(-2).join("/"))).toEqual(["1/00003.m4s", "2/00001.m4s"]);
   });
 
   it("finds the live pieces of a time range", () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Id, relayKeys, type RelayTrackManifest } from "@smash-clips/core";
+import { Id, joinLiveIndexes, liveIndexFilesFor, livePiecesInRange, RELAY_LIVE_INDEX_PIECES, relayKeys, type RelayTrackManifest } from "@smash-clips/core";
 import { converterArguments, convertRun, type FileSink, firstFragmentSeconds, TrackConversion } from "../src/convert.ts";
 import { finishRoom, readManifests, readRecorded, roomClosedOf } from "../src/finish.ts";
 import { initOf, LiveIndexBook, withoutInit } from "../src/liveIndex.ts";
@@ -57,6 +57,8 @@ const pcap = (records: { timeMicros: number; port: number; payload: Buffer }[]):
 const memory = (objects: Record<string, Buffer | string> = {}) => {
   const store = new Map<string, Buffer>(Object.entries(objects).map(([key, body]) => [key, Buffer.from(body)]));
   const gets: string[] = [];
+  /** Unfinished uploads in parts, by key: what a conversion that was cut off leaves behind. */
+  const unfinished = new Map<string, number>();
   const storage: Storage = {
     put: async (key, body) => void store.set(key, Buffer.from(body)),
     get: async (key) => {
@@ -70,8 +72,13 @@ const memory = (objects: Record<string, Buffer | string> = {}) => {
     multipart: async () => {
       throw new Error("not used");
     },
+    abortUploads: async (key) => {
+      const n = unfinished.get(key) ?? 0;
+      unfinished.delete(key);
+      return n;
+    },
   };
-  return { store, storage, gets };
+  return { store, storage, gets, unfinished };
 };
 
 /** A sink that keeps the pcap stream it is given instead of running GStreamer. */
@@ -297,6 +304,27 @@ describe("finishing a room from the bucket", () => {
     expect(closed.closedAtMs).toBe(4_500_000);
   });
 
+  // D42 left this open: a relay that dies while converting leaves uploads in parts that nothing ever completes.
+  it("clears the unfinished uploads an earlier close left behind, before it makes the files again", async () => {
+    const { storage, unfinished } = night();
+    unfinished.set(relayKeys.file(ROOM, id(1)), 2);
+    unfinished.set(relayKeys.file(ROOM, id(2)), 1);
+    unfinished.set(relayKeys.file(id(8), id(1)), 1); // another room's: not ours to touch
+    const notes: string[] = [];
+    const closed = await finishRoom({ ...deps(storage), note: (note) => notes.push(note) }, ROOM, 4_000_000);
+    expect(closed.recorded).toHaveLength(2);
+    expect([...unfinished.keys()]).toEqual([relayKeys.file(id(8), id(1))]);
+    expect(notes.join("\n")).toContain("cleared 3 unfinished uploads");
+  });
+
+  it("closes the room all the same when the leftovers cannot be cleared", async () => {
+    const { storage } = night();
+    const notes: string[] = [];
+    const closed = await finishRoom({ ...deps({ ...storage, abortUploads: () => Promise.reject(new Error("storage said no")) }), note: (note) => notes.push(note) }, ROOM, 4_000_000);
+    expect(closed.recorded).toHaveLength(2);
+    expect(notes.join("\n")).toContain("could not be cleared: storage said no");
+  });
+
   it("closes a room nobody published in with nothing recorded", async () => {
     const { storage, store } = memory();
     const closed = await finishRoom(deps(storage), ROOM, 1);
@@ -363,36 +391,94 @@ describe("fragmented MP4, as far as the relay reads it", () => {
 });
 
 describe("a track's live index", () => {
+  const key = (name: string) => `live/${ROOM}/${id(1)}/${name}`;
+  const names = (pieces: readonly { key: string }[]) => pieces.map((p) => p.key.split("/").slice(-2).join("/"));
+
   it("files the recorder's file n as object n + 1, after the part's init piece", () => {
     const book = new LiveIndexBook(ROOM, id(1), "video");
-    expect(book.initKey(1)).toBe(`live/${ROOM}/${id(1)}/1/00000.m4s`);
-    expect(book.pieceKey(1, 0)).toBe(`live/${ROOM}/${id(1)}/1/00001.m4s`);
+    expect(book.initKey(1)).toBe(key("1/00000.m4s"));
+    expect(book.pieceKey(1, 0)).toBe(key("1/00001.m4s"));
     book.addInit(1, 700);
-    book.add({ part: 1, n: 0, pts: 10e9, duration: 2e9, bytes: 5000 });
-    book.add({ part: 1, n: 1, pts: 12e9, duration: 2e9, bytes: 6000 });
+    expect(book.dirty).toBe(false); // an index file is named after its first piece with a time: nothing to write yet
+    book.add({ part: 1, n: 0, pts: 1796000010_000e6, duration: 2e9, bytes: 5000 });
+    book.add({ part: 1, n: 1, pts: 1796000012_000e6, duration: 2e9, bytes: 6000 });
     expect(book.dirty).toBe(true);
-    expect(book.index()).toEqual({
+    const writes = book.pending();
+    expect(writes.map((w) => w.key)).toEqual([key("index/1796000010000.json")]);
+    expect(JSON.parse(writes[0]!.body)).toEqual({
       version: 1,
       track: id(1),
       kind: "video",
       pieces: [
-        { key: `live/${ROOM}/${id(1)}/1/00000.m4s`, init: true, pts: null, duration: 0, bytes: 700 },
-        { key: `live/${ROOM}/${id(1)}/1/00001.m4s`, init: false, pts: 10e9, duration: 2e9, bytes: 5000 },
-        { key: `live/${ROOM}/${id(1)}/1/00002.m4s`, init: false, pts: 12e9, duration: 2e9, bytes: 6000 },
+        { key: key("1/00000.m4s"), init: true, pts: null, duration: 0, bytes: 700 },
+        { key: key("1/00001.m4s"), init: false, pts: 1796000010_000e6, duration: 2e9, bytes: 5000 },
+        { key: key("1/00002.m4s"), init: false, pts: 1796000012_000e6, duration: 2e9, bytes: 6000 },
       ],
     });
+    book.wrote(writes[0]!);
+    expect(book.dirty).toBe(false);
   });
 
-  it("keeps pieces oldest first across parts, whatever order they were reported in, and none twice", () => {
+  it("lists no piece twice, and leaves out a file whose time is unknown", () => {
     const book = new LiveIndexBook(ROOM, id(1), "audio");
-    book.addInit(2, 600);
-    book.add({ part: 2, n: 0, pts: 30e9, duration: 2e9, bytes: 1 });
     book.addInit(1, 600);
-    book.add({ part: 1, n: 1, pts: 12e9, duration: 2e9, bytes: 1 });
     book.add({ part: 1, n: 0, pts: 10e9, duration: 2e9, bytes: 1 });
     book.add({ part: 1, n: 0, pts: 10e9, duration: 2e9, bytes: 1 });
-    book.add({ part: 2, n: 1, pts: null, duration: 0, bytes: 1 }); // a file whose time is unknown is not listed
-    expect(book.index().pieces.map((p) => p.key.split("/").slice(-2).join("/"))).toEqual(["1/00000.m4s", "1/00001.m4s", "1/00002.m4s", "2/00000.m4s", "2/00001.m4s"]);
-    expect(book.length).toBe(5);
+    book.addInit(1, 600);
+    book.add({ part: 1, n: 1, pts: null, duration: 0, bytes: 1 });
+    expect(names(book.pieces())).toEqual(["1/00000.m4s", "1/00001.m4s"]);
+    expect(book.length).toBe(2);
+  });
+
+  // The first relay rewrote one index.json whole every two seconds: 650 KB per track per write after three hours (D42, D45).
+  it("rewrites a bounded file however long the track runs: three hours of pieces, and each write is five minutes' worth", () => {
+    const book = new LiveIndexBook(ROOM, id(1), "video");
+    const puts: { key: string; bytes: number }[] = [];
+    const store = new Map<string, string>();
+    const flush = () => {
+      for (const write of book.pending()) {
+        puts.push({ key: write.key, bytes: write.body.length });
+        store.set(write.key, write.body);
+        book.wrote(write);
+      }
+    };
+    const T0 = 1796000000_000;
+    book.addInit(1, 700);
+    for (let n = 0; n < 5400; n++) {
+      book.add({ part: 1, n, pts: (T0 + n * 2000) * 1e6, duration: 2e9, bytes: 250_000 });
+      flush(); // as the recorder does every two seconds
+    }
+    expect(Math.max(...puts.map((put) => put.bytes))).toBeLessThan(30_000);
+    expect(store.size).toBe(Math.ceil(5401 / RELAY_LIVE_INDEX_PIECES));
+    // A file with a successor is never written again: each key's writes stop once the next key appears.
+    const lastWriteOf = new Map(puts.map((put, i) => [put.key, i]));
+    const firstWriteOf = new Map([...puts.entries()].reverse().map(([i, put]) => [put.key, i]));
+    const keys = [...store.keys()].sort();
+    keys.slice(0, -1).forEach((k, i) => expect(lastWriteOf.get(k)!).toBeLessThanOrEqual(firstWriteOf.get(keys[i + 1]!)!));
+    // A reader gets every piece back, in order, and needs two files for a range in the middle.
+    const all = joinLiveIndexes([...store.values()].map((body) => JSON.parse(body)));
+    expect(all.length).toBe(5401);
+    expect(names(all).slice(0, 3)).toEqual(["1/00000.m4s", "1/00001.m4s", "1/00002.m4s"]);
+    const from = T0 + 90 * 60_000;
+    const needed = liveIndexFilesFor(keys, from, from + 60_000);
+    expect(needed.length).toBeLessThanOrEqual(3);
+    expect(needed.at(-1)).toBe(keys.at(-1));
+    const inRange = livePiecesInRange(joinLiveIndexes(needed.map((k) => JSON.parse(store.get(k)!))), from, from + 60_000);
+    expect(inRange.length).toBe(30);
+    expect(inRange[0]!.pts).toBe(from * 1e6);
+  });
+
+  it("starts a new part's init piece in the file of the part's first piece, and a late upload is still found", () => {
+    const book = new LiveIndexBook(ROOM, id(1), "video", 4);
+    book.addInit(1, 700);
+    for (let n = 0; n < 2; n++) book.add({ part: 1, n, pts: (1000 + n * 2) * 1e9, duration: 2e9, bytes: 1 });
+    book.addInit(2, 700); // the recorder restarted: the file has room for one more, but an init is not left behind alone
+    book.add({ part: 2, n: 0, pts: 1010e9, duration: 2e9, bytes: 1 });
+    book.add({ part: 1, n: 2, pts: 1004e9, duration: 2e9, bytes: 1 }); // reported late
+    const writes = book.pending();
+    expect(writes.map((w) => w.key)).toEqual([key("index/0000001000000.json"), key("index/0000001010000.json")]);
+    expect(names(JSON.parse(writes[1]!.body).pieces)).toEqual(["2/00000.m4s", "2/00001.m4s", "1/00003.m4s"]);
+    const joined = joinLiveIndexes(writes.map((w) => JSON.parse(w.body)));
+    expect(names(joined)).toEqual(["1/00000.m4s", "1/00001.m4s", "1/00002.m4s", "1/00003.m4s", "2/00000.m4s", "2/00001.m4s"]);
   });
 });

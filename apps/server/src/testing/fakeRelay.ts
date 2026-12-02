@@ -185,7 +185,8 @@ export class FakeRelay {
     if (method === "GET" && path === "/v1/health") {
       return {
         status: 200,
-        body: { version: RELAY_PROTOCOL_VERSION, run: this.run, startedAtMs: this.startedAtMs, rooms: this.rooms.size, recorder: "running" },
+        // `nowMs` as the real relay sends it: its own clock, which need not be this machine's.
+        body: { nowMs: this.now(), version: RELAY_PROTOCOL_VERSION, run: this.run, startedAtMs: this.startedAtMs, rooms: this.rooms.size, recorder: "running" },
       };
     }
     const header = request.headers[RELAY_SIGNATURE_HEADER];

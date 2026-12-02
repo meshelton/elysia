@@ -933,7 +933,7 @@ export const RelayTrackStorage = Schema.Struct({
   packetLogPrefix: Schema.String,
   /** `live/<room>/<track>/`: the track's live pieces. */
   livePrefix: Schema.String,
-  /** `live/<room>/<track>/index.json`: a `RelayLiveIndex`. */
+  /** `live/<room>/<track>/index/`: the prefix of the track's index of live pieces (`RelayLiveIndex` files, see `relayKeys`). */
   liveIndex: Schema.String,
 });
 export type RelayTrackStorage = typeof RelayTrackStorage.Type;
@@ -972,7 +972,22 @@ export const RELAY_AUDIO_MIME = "audio/mp4";
  *                                            its presence means the room is finished
  *   live/<room>/<track>/<part>/00000.m4s    the live recorder's init piece of a part
  *   live/<room>/<track>/<part>/00001.m4s .. pieces, each playable alone (init + one fragment)
- *   live/<room>/<track>/index.json          a RelayLiveIndex, rewritten every 2 s
+ *   live/<room>/<track>/index/<ms>.json     the track's index of pieces, in files of at most
+ *                                            RELAY_LIVE_INDEX_PIECES pieces (a RelayLiveIndex each),
+ *                                            named after the Unix millisecond its first piece starts
+ *                                            at, 13 digits. Only the newest is rewritten (every 2 s
+ *                                            while the track is live); one that has a successor
+ *                                            never changes again.
+ *
+ * THE LIVE INDEX IS IN FILES OF FIVE MINUTES (D45). The first relay wrote one
+ * `index.json` per track and rewrote it whole every 2 s: after three hours
+ * that is 5400 pieces and 650 KB per track, per write. Now what is rewritten
+ * is bounded (150 pieces, under 30 KB), and a reader of a time range needs
+ * one listing of the prefix and the two or three files `liveIndexFilesFor`
+ * picks, however long the night. Pieces are listed in the order they were
+ * uploaded, which is the order they were recorded in but for a late upload;
+ * a reader puts them in order with `joinLiveIndexes`. Protocol version 1 was
+ * never run with the single file outside tests, so the number did not change.
  *
  * The packet log is the record of the night (D40); the live pieces are for
  * reading a time range while the night is still on. A part is one run of
@@ -994,7 +1009,10 @@ export const relayKeys = {
   recorded: (room: string): string => `raw/${room}/recorded.json`,
   livePrefix: (room: string): string => `live/${room}/`,
   liveTrackPrefix: (room: string, trackId: string): string => `live/${room}/${trackId}/`,
-  liveIndex: (room: string, trackId: string): string => `live/${room}/${trackId}/index.json`,
+  liveIndexPrefix: (room: string, trackId: string): string => `live/${room}/${trackId}/index/`,
+  /** One file of a track's index: the one whose first piece starts at `firstPieceAtMs`. */
+  liveIndexFile: (room: string, trackId: string, firstPieceAtMs: number): string =>
+    `live/${room}/${trackId}/index/${digits(Math.max(0, Math.floor(firstPieceAtMs)), 13)}.json`,
   /** Piece 0 is the part's init piece. */
   livePiece: (room: string, trackId: string, part: number, piece: number): string =>
     `live/${room}/${trackId}/${part}/${digits(piece, 5)}.m4s`,
@@ -1005,7 +1023,7 @@ export const relayTrackStorage = (track: { readonly room: string; readonly id: s
   manifest: relayKeys.manifest(track.room, track.id),
   packetLogPrefix: relayKeys.packetLogRunPrefix(track.room, track.run),
   livePrefix: relayKeys.liveTrackPrefix(track.room, track.id),
-  liveIndex: relayKeys.liveIndex(track.room, track.id),
+  liveIndex: relayKeys.liveIndexPrefix(track.room, track.id),
 });
 
 /** The run and number of a packet-log piece, or undefined for a key that is not one. */
@@ -1050,7 +1068,14 @@ export const RelayLivePiece = Schema.Struct({
 });
 export type RelayLivePiece = typeof RelayLivePiece.Type;
 
-/** A track's live pieces so far, oldest first, at `relayKeys.liveIndex`. */
+/** How many pieces one file of a track's live index holds at most: five minutes of two-second pieces. */
+export const RELAY_LIVE_INDEX_PIECES = 150;
+
+/**
+ * One file of a track's index of live pieces, at `relayKeys.liveIndexFile`:
+ * up to `RELAY_LIVE_INDEX_PIECES` pieces, in the order they were uploaded.
+ * A part's init piece is listed in the file of the part's first piece.
+ */
 export const RelayLiveIndex = Schema.Struct({
   version: Schema.optionalKey(Schema.Int),
   track: Id,
@@ -1061,6 +1086,59 @@ export type RelayLiveIndex = typeof RelayLiveIndex.Type;
 
 /** The part a live piece belongs to, from its key. */
 const partOfPiece = (key: string): string | undefined => key.split("/").at(-2);
+
+/** When the first piece of an index file starts, from its key; undefined for a key that is not one. */
+export const parseLiveIndexKey = (
+  key: string,
+): { readonly room: string; readonly trackId: string; readonly firstPieceAtMs: number } | undefined => {
+  const match = /^live\/([^/]+)\/([^/]+)\/index\/(\d{13})\.json$/.exec(key);
+  return match ? { room: match[1]!, trackId: match[2]!, firstPieceAtMs: Number(match[3]) } : undefined;
+};
+
+/**
+ * A piece can start a little before the file after its own does (a late
+ * upload, or the last piece of a part running on by its own duration), so a
+ * reader of a range also takes the files this close to it.
+ */
+export const RELAY_LIVE_INDEX_SLACK_MS = 10_000;
+
+/**
+ * Which of a track's index files a reader of `[fromMs, toMs]` needs, out of
+ * a listing of `relayKeys.liveIndexPrefix`: the files whose pieces can
+ * overlap the range, and always the newest one, which says how far the
+ * track has got. In time order. Keys that are not index files are ignored.
+ */
+export const liveIndexFilesFor = (keys: ReadonlyArray<string>, fromMs: number, toMs: number): ReadonlyArray<string> => {
+  const files = keys
+    .flatMap((key) => {
+      const parsed = parseLiveIndexKey(key);
+      return parsed ? [{ key, at: parsed.firstPieceAtMs }] : [];
+    })
+    .sort((a, b) => a.at - b.at);
+  return files
+    .filter((file, i) => {
+      const next = files[i + 1];
+      if (next === undefined) return true;
+      return next.at > fromMs - RELAY_LIVE_INDEX_SLACK_MS && file.at < toMs + RELAY_LIVE_INDEX_SLACK_MS;
+    })
+    .map((file) => file.key);
+};
+
+/** Where a piece sorts: by part, then by its number in the part. */
+const pieceOrder = (key: string): number => {
+  const [part = "0", name = "0"] = key.split("/").slice(-2);
+  return Number(part) * 1e6 + Number(name.split(".")[0]);
+};
+
+/**
+ * The pieces of several index files as one list, oldest first (by part and
+ * number), none twice: what `livePiecesInRange` takes.
+ */
+export const joinLiveIndexes = (indexes: ReadonlyArray<Pick<RelayLiveIndex, "pieces">>): ReadonlyArray<RelayLivePiece> => {
+  const byKey = new Map<string, RelayLivePiece>();
+  for (const index of indexes) for (const piece of index.pieces) byKey.set(piece.key, piece);
+  return [...byKey.values()].sort((a, b) => pieceOrder(a.key) - pieceOrder(b.key));
+};
 
 /**
  * The live pieces that overlap a time range, for reading part of a track

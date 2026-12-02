@@ -4,6 +4,7 @@
  * call for call and in the same order.
  */
 import { feedIdentity, newId, obsFeedKey, type Id } from "@smash-clips/core";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { LiveKit, LiveKitUnavailable } from "../services/LiveKit.ts";
@@ -19,6 +20,7 @@ export const LiveRoomOverLiveKit: Layer.Layer<LiveRoom, never, LiveKit | ReadMod
 
     const shape: LiveRoomShape = {
       backend: "livekit",
+      mediaNow: Clock.currentTimeMillis,
       available: livekit.available,
       joinable: livekit.publicUrl === undefined ? Effect.succeed(false) : livekit.available,
       roomForTonight: Effect.gen(function* () {

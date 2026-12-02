@@ -9,10 +9,13 @@ import { createServer, type Server } from "node:http";
 import * as Schema from "effect/Schema";
 import {
   ALL_RELAY_SOURCES,
+  joinLiveIndexes,
   RELAY_CALLBACK_PATH,
   RELAY_COMMAND_PATHS,
   RELAY_SIGNATURE_HEADER,
   RelayCallback,
+  relayKeys,
+  type RelayLiveIndex,
   relaySignalUrl,
   type RelaySource,
   relayWhipUrl,
@@ -286,6 +289,12 @@ export const bucket = {
   list: (prefix: string) => listObjects(settings.s3, prefix),
   get: (key: string) => getObject(settings.s3, key),
   json: async (key: string) => JSON.parse((await getObject(settings.s3, key)).toString("utf8")),
+  /** A track's whole index of live pieces: every file under its index prefix, as one list (and how many files that was). */
+  liveIndex: async (room: string, trackId: string): Promise<{ pieces: RelayLiveIndex["pieces"]; files: number }> => {
+    const files = await listObjects(settings.s3, relayKeys.liveIndexPrefix(room, trackId));
+    const indexes = await Promise.all(files.map(async ({ key }) => JSON.parse((await getObject(settings.s3, key)).toString("utf8")) as RelayLiveIndex));
+    return { pieces: joinLiveIndexes(indexes), files: files.length };
+  },
 };
 
 /**

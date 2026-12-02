@@ -11,7 +11,7 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { livePiecesInRange, type RelayCallback, type RelayLiveIndex, relayKeys, whipResourcePath } from "@smash-clips/core";
+import { livePiecesInRange, type RelayCallback, relayKeys, whipResourcePath } from "@smash-clips/core";
 import { withoutInit } from "../src/liveIndex.ts";
 import { isRtcp, readRecords } from "../src/pcap.ts";
 import {
@@ -94,7 +94,7 @@ const fetchRecorded = async (closed: Extract<RelayCallback, { event: "room-close
 };
 
 const liveParts = async (room: string, trackId: string) => {
-  const index = (await bucket.json(relayKeys.liveIndex(room, trackId))) as RelayLiveIndex;
+  const index = await bucket.liveIndex(room, trackId);
   const parts = new Set(index.pieces.map((p) => p.key.split("/").at(-2)));
   return { index, parts: [...parts] };
 };
@@ -215,8 +215,8 @@ const night = async (api: StandInApi) => {
   check("the API is told it was stopped", (await api.waitFor("track-ended", (c) => c.trackId === card)).reason === "stopped");
 
   say("reading a time range of the game feed while the night goes on");
-  let index = (await bucket.json(relayKeys.liveIndex(room, gameVideo.id))) as RelayLiveIndex;
-  await until("five pieces of the game feed in its index", async () => (index = (await bucket.json(relayKeys.liveIndex(room, gameVideo.id))) as RelayLiveIndex).pieces.filter((p) => !p.init).length >= 5, 30);
+  let index = await bucket.liveIndex(room, gameVideo.id);
+  await until("five pieces of the game feed in its index", async () => (index = await bucket.liveIndex(room, gameVideo.id)).pieces.filter((p) => !p.init).length >= 5, 30);
   // From half a second into the second piece, for three seconds (a piece is one to two seconds of a game feed).
   const fromMs = index.pieces.filter((p) => !p.init)[1]!.pts! / 1e6 + 500;
   const inRange = livePiecesInRange(index.pieces, fromMs, fromMs + 3000);
@@ -544,7 +544,7 @@ const recorderKill = async (api: StandInApi) => {
     const media = index.pieces.filter((p) => p.pts !== null);
     const lastOfFirst = media.filter((p) => p.key.split("/").at(-2) === "1").at(-1)!;
     const firstOfSecond = media.find((p) => p.key.split("/").at(-2) === "2");
-    console.log(`    live pieces of ${index.kind} ${id.slice(0, 8)}: parts ${parts.join(",")}; part 1 ends ${new Date((lastOfFirst.pts! + lastOfFirst.duration) / 1e6).toISOString().slice(11, 23)}, part 2 starts ${firstOfSecond ? new Date(firstOfSecond.pts! / 1e6).toISOString().slice(11, 23) : "never"} (hole ${firstOfSecond ? ((firstOfSecond.pts! - lastOfFirst.pts! - lastOfFirst.duration) / 1e9).toFixed(1) : "?"} s; killed at ${new Date(killedAt).toISOString().slice(11, 23)})`);
+    console.log(`    live pieces of ${id.slice(0, 8)}: parts ${parts.join(",")}; part 1 ends ${new Date((lastOfFirst.pts! + lastOfFirst.duration) / 1e6).toISOString().slice(11, 23)}, part 2 starts ${firstOfSecond ? new Date(firstOfSecond.pts! / 1e6).toISOString().slice(11, 23) : "never"} (hole ${firstOfSecond ? ((firstOfSecond.pts! - lastOfFirst.pts! - lastOfFirst.duration) / 1e9).toFixed(1) : "?"} s; killed at ${new Date(killedAt).toISOString().slice(11, 23)})`);
     check(`track ${id.slice(0, 8)}: live recording resumed as part 2`, parts.includes("1") && parts.includes("2"));
   }
   const gameFile = files.find((f) => f.track.track.id === gameStarted.track.id)!;
@@ -654,7 +654,7 @@ const sigterm = async (api: StandInApi) => {
   check("the relay exited by itself, in good time", took < 15_000 && docker("inspect", "-f", "{{.State.ExitCode}}", settings.container).trim() === "0", `${took} ms, exit code ${docker("inspect", "-f", "{{.State.ExitCode}}", settings.container).trim()}`);
   check("the manifests were written a last time: ended, with the last packet's time", manifest.ended === true && Math.abs(manifest.endedAtMicros / 1000 - stoppedAt) < 1500, `the last packet ${(stoppedAt - manifest.endedAtMicros / 1000).toFixed(0)} ms before the stop`);
   check("the packet log was flushed: every packet the manifest counts is in the bucket, up to the last", logged === manifest.packets && last === manifest.endedAtMicros, `${logged} of ${manifest.packets} packets in ${pieces.length} pieces`);
-  const index = (await bucket.json(relayKeys.liveIndex(room, tracks.mic))) as RelayLiveIndex;
+  const index = await bucket.liveIndex(room, tracks.mic);
   const lastPiece = index.pieces.at(-1)!;
   console.log(`    the microphone's live pieces end ${((manifest.endedAtMicros * 1000 - lastPiece.pts! - lastPiece.duration) / 1e9).toFixed(1)} s before its last packet (${index.pieces.length} pieces)`);
   say("the relay is started again and the API closes the night it never saw");

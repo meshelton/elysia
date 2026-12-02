@@ -72,6 +72,25 @@ export const roomClosedOf = (room: Id, run: string, closedAtMs: number, converte
   return { version: RELAY_PROTOCOL_VERSION, id: relayEventIds.roomClosed(room), run, event: "room-closed", room, closedAtMs, recorded, unrecorded };
 };
 
+/** Ends the unfinished uploads of a room's files. A failure here is reported and does not stop the close. */
+export const abortLeftovers = async (
+  storage: Pick<Storage, "abortUploads">,
+  room: string,
+  manifests: readonly RelayTrackManifest[],
+  note: (message: string) => void,
+): Promise<number> => {
+  let aborted = 0;
+  for (const manifest of manifests) {
+    try {
+      aborted += await storage.abortUploads(relayKeys.file(room, manifest.track.id));
+    } catch (error) {
+      note(`room ${room}: unfinished uploads of track ${manifest.track.id} could not be cleared: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  if (aborted > 0) note(`room ${room}: cleared ${aborted} unfinished upload${aborted === 1 ? "" : "s"} left by an earlier close`);
+  return aborted;
+};
+
 /**
  * Makes a closed room's files and its record, and returns the callback to
  * send. If the record is already there the room was finished before: it is
@@ -87,7 +106,11 @@ export const finishRoom = async (deps: {
   const before = await readRecorded(deps.storage, room);
   if (before) return { ...before, run: deps.run };
   const converted: ConvertedTrack[] = [];
-  for (const [run, manifests] of await readManifests(deps.storage, room, deps.note)) {
+  const byRun = await readManifests(deps.storage, room, deps.note);
+  // A close that was cut off (the relay died while converting) left uploads in parts that will never be
+  // completed. Only one close of a room runs at a time, so whatever is unfinished now is such a leftover.
+  await abortLeftovers(deps.storage, room, [...byRun.values()].flat(), deps.note);
+  for (const [run, manifests] of byRun) {
     const started = deps.now();
     const results = await convertRun(deps.storage, room, run, manifests, deps.openSink, deps.note);
     converted.push(...results);

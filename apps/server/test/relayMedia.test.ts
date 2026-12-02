@@ -28,7 +28,7 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ffmpegMediaTools, probeRecording } from "../src/assembly/media.ts";
 import { makeClipperFfmpeg } from "../src/clipper/ClipperFfmpeg.ts";
-import { cutLiveRange, readLiveTracks, readObject } from "../src/relay/liveCut.ts";
+import { cutLiveRange, readLiveIndex, readLiveTracks, readObject } from "../src/relay/liveCut.ts";
 import {
   baseSecondsFor,
   joinPieces,
@@ -404,7 +404,8 @@ describe("cutting a range from the live pieces in the bucket", () => {
     ]);
     const part = (trackId: string, number: number, name: string, unixSeconds: number) =>
       writeLivePart(bucket(), { room, trackId, part: number, file: file(name), unixSeconds });
-    writeLiveTrack(bucket(), game, [...part(game.id, 1, "part1.mp4", NIGHT), ...part(game.id, 2, "part2.mp4", NIGHT + 8)]);
+    // The game's index in files of four pieces, as a long night's is in files of 150 (D45): the reader joins them.
+    writeLiveTrack(bucket(), game, [...part(game.id, 1, "part1.mp4", NIGHT), ...part(game.id, 2, "part2.mp4", NIGHT + 8)], { piecesPerFile: 4 });
     writeLiveTrack(bucket(), gameAudio, part(gameAudio.id, 1, "liveGameAudio.mp4", NIGHT));
     writeLiveTrack(bucket(), mic, part(mic.id, 1, "liveMic.mp4", NIGHT + 2), { ended: true });
     writeLiveTrack(bucket(), camera, part(camera.id, 1, "liveCamera.mp4", NIGHT));
@@ -412,8 +413,16 @@ describe("cutting a range from the live pieces in the bucket", () => {
 
   it("reads the room's tracks and indexes from the contract's layout", async () => {
     const media = makeMediaStoreLocal(bucket());
-    const found = await Effect.runPromise(readLiveTracks(media, room));
+    const whole = { fromMs: NIGHT * 1000, toMs: (NIGHT + 12) * 1000 };
+    const found = await Effect.runPromise(readLiveTracks(media, room, whole));
     expect(found.tracks.map((track) => track.id).sort()).toEqual([game.id, gameAudio.id, mic.id, camera.id].sort());
+    // The game's index is three files; the others' one each.
+    const indexFiles = async (trackId: string) => (await Effect.runPromise(media.list(relayKeys.liveIndexPrefix(room, trackId)))).map((object) => object.key);
+    expect(await indexFiles(game.id)).toEqual([NIGHT, NIGHT + 3, NIGHT + 8].map((seconds) => relayKeys.liveIndexFile(room, game.id, seconds * 1000)));
+    expect(await indexFiles(mic.id)).toHaveLength(1);
+    // Read alone, the same pieces; an index that names another track's pieces is not believed.
+    expect(await Effect.runPromise(readLiveIndex(media, room, game.id, whole))).toEqual(found.indexes.get(game.id)!.pieces);
+    expect(await Effect.runPromise(readLiveIndex(media, room, newId(), whole))).toEqual([]);
     const index = found.indexes.get(game.id)!;
     // Six pieces and an init in the first part, four and an init in the second.
     expect(index.pieces.filter((each) => each.init)).toHaveLength(2);
@@ -424,7 +433,7 @@ describe("cutting a range from the live pieces in the bucket", () => {
       "2/00002.m4s",
     ]);
     // A room with nothing in the bucket has no tracks; an object that is not there cannot be read.
-    expect(await Effect.runPromise(readLiveTracks(media, newId()))).toEqual({ tracks: [], indexes: new Map() });
+    expect(await Effect.runPromise(readLiveTracks(media, newId(), whole))).toEqual({ tracks: [], indexes: new Map() });
     await expect(Effect.runPromise(readObject(media, "live/nothing/here.m4s"))).rejects.toThrow();
   });
 
@@ -432,7 +441,7 @@ describe("cutting a range from the live pieces in the bucket", () => {
     const media = makeMediaStoreLocal(bucket());
     const fromMs = (NIGHT + 2.5) * 1000;
     const toMs = (NIGHT + 5.5) * 1000;
-    const source = liveSourceFor({ ...(await Effect.runPromise(readLiveTracks(media, room))), fromMs, toMs, nowMs: (NIGHT + 12) * 1000 });
+    const source = liveSourceFor({ ...(await Effect.runPromise(readLiveTracks(media, room, { fromMs, toMs }))), fromMs, toMs, nowMs: (NIGHT + 12) * 1000 });
     expect(source).toMatchObject({ _tag: "Ready", tracks: [{ trackId: game.id }, { trackId: gameAudio.id }, { trackId: mic.id }] });
     if (source._tag !== "Ready") throw new Error("not ready");
     const outputKey = `sessions/${room}/matches/${newId()}.mp4`;

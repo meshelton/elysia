@@ -8,6 +8,34 @@ import { relayKeys, type Id, type RelayRoomState } from "@smash-clips/core";
 import { sessionIdOfRoom } from "../livekit/room.ts";
 import type { SessionDetailRecord, SessionRecord } from "../services/ReadModels.ts";
 
+/** A health answer that took longer than this says too little about the relay's clock to be used. */
+export const CLOCK_SAMPLE_MAX_ROUND_TRIP_MS = 500;
+/** How long a measured difference is used before it is measured again. */
+export const CLOCK_OFFSET_FRESH_MS = 60_000;
+
+/**
+ * How far the relay's clock is ahead of this server's, in milliseconds, from
+ * one health answer (`RelayHealth.nowMs`), or undefined when the answer
+ * cannot say: an older relay sends no clock, and an answer that was long on
+ * its way could have been read at any moment of that time. The relay is
+ * taken to have read its clock half-way through the round trip, so the
+ * measurement is off by at most half of it.
+ *
+ * Why it matters: a session's zero is its first track's start on the
+ * relay's clock, and a marker or a match is "now, minus zero". With this
+ * server's own "now", every marker of a night would sit wrong by the
+ * difference between the two machines' clocks (D43, D45).
+ */
+export const clockOffsetFrom = (sample: {
+  readonly sentAtMs: number;
+  readonly answeredAtMs: number;
+  readonly relayNowMs: number | undefined;
+}): number | undefined => {
+  const roundTrip = sample.answeredAtMs - sample.sentAtMs;
+  if (sample.relayNowMs === undefined || roundTrip < 0 || roundTrip > CLOCK_SAMPLE_MAX_ROUND_TRIP_MS) return undefined;
+  return Math.round(sample.relayNowMs - (sample.sentAtMs + sample.answeredAtMs) / 2);
+};
+
 /**
  * The room tonight's joiners should use, or undefined when a new id must be
  * drawn. The night being recorded always keeps its room, whether or not the

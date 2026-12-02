@@ -30,6 +30,7 @@ const storage: Storage = {
   getIfThere: async (key) => store.get(key),
   list: async (prefix) => [...store.keys()].filter((key) => key.startsWith(prefix)).sort().map((key) => ({ key, size: store.get(key)!.length })),
   multipart: async () => Promise.reject(new Error("not used")),
+  abortUploads: async () => 0,
 };
 const told: RelayCallback[] = [];
 let relay: Relay;

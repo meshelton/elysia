@@ -23,13 +23,14 @@ import {
   relaySignalUrl,
   relayWhipUrl,
 } from "@smash-clips/core";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { LiveRoom, type LiveRoomShape } from "../services/LiveRoom.ts";
 import { ReadModels } from "../services/ReadModels.ts";
 import { Relay, RelayUnavailable } from "../services/Relay.ts";
 import { RelayNights } from "../services/RelayNights.ts";
-import { relayRoomToJoin } from "./night.ts";
+import { CLOCK_OFFSET_FRESH_MS, clockOffsetFrom, relayRoomToJoin } from "./night.ts";
 
 export const LiveRoomOverRelay: Layer.Layer<LiveRoom, never, Relay | ReadModels | RelayNights> = Layer.effect(
   LiveRoom,
@@ -38,14 +39,42 @@ export const LiveRoomOverRelay: Layer.Layer<LiveRoom, never, Relay | ReadModels 
     const readModels = yield* ReadModels;
     const nights = yield* RelayNights;
 
+    // How far the relay's clock is ahead of ours, as last measured, and when (on our clock).
+    let clock: { readonly offsetMs: number; readonly measuredAtMs: number } | undefined;
+
+    /** The relay's health, with its clock compared to ours on the way. */
+    const health = Effect.gen(function* () {
+      const sentAtMs = yield* Clock.currentTimeMillis;
+      const answer = yield* relay.health;
+      const answeredAtMs = yield* Clock.currentTimeMillis;
+      const offsetMs = clockOffsetFrom({ sentAtMs, answeredAtMs, relayNowMs: answer.nowMs });
+      if (offsetMs !== undefined) {
+        if (Math.abs(offsetMs - (clock?.offsetMs ?? 0)) >= 1000) {
+          yield* Effect.logWarning(`the relay's clock is ${offsetMs} ms ahead of this server's; markers and matches are placed with the relay's`);
+        }
+        clock = { offsetMs, measuredAtMs: answeredAtMs };
+      }
+      return answer;
+    });
+
     // A relay that speaks another protocol version is no use to this API.
-    const available = relay.health.pipe(
-      Effect.map((health) => health.version === RELAY_PROTOCOL_VERSION),
+    const available = health.pipe(
+      Effect.map((answer) => answer.version === RELAY_PROTOCOL_VERSION),
       Effect.catchTag("RelayUnavailable", () => Effect.succeed(false)),
     );
 
+    // The last measurement while it is fresh; else a new one; else the last one however old, or our own clock.
+    const mediaNow = Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      if (clock === undefined || now - clock.measuredAtMs > CLOCK_OFFSET_FRESH_MS) {
+        yield* health.pipe(Effect.catchTag("RelayUnavailable", () => Effect.void));
+      }
+      return (yield* Clock.currentTimeMillis) + (clock?.offsetMs ?? 0);
+    });
+
     const shape: LiveRoomShape = {
       backend: "relay",
+      mediaNow,
       available,
       joinable: available,
       roomForTonight: Effect.gen(function* () {

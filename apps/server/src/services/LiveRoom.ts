@@ -29,6 +29,15 @@ export interface LiveRoomShape {
   readonly backend: LiveBackend;
   /** True when the media server answers. Never fails. */
   readonly available: Effect.Effect<boolean>;
+  /**
+   * Now, in Unix milliseconds, on the clock a night's media times are on:
+   * what a marker or a match pressed this moment is placed with. LiveKit's
+   * times are this server's own. The relay's are the relay's (a session's
+   * zero is its first track's start there), so its answer is this server's
+   * clock moved by the difference last measured against the relay's
+   * (`relay/night.ts`, `clockOffsetFrom`). Never fails.
+   */
+  readonly mediaNow: Effect.Effect<number>;
   /** True when people can be let in right now: it answers, and there is an address to send them to. Never fails. */
   readonly joinable: Effect.Effect<boolean>;
   /**

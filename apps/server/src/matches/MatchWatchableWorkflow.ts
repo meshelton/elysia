@@ -181,7 +181,7 @@ const makeSteps = (parts: Parts, options: MatchWatchableOptions) => {
           const fromMs = zeroMs + match.startedAt * 1000;
           const toMs = zeroMs + match.endedAt * 1000;
           const found = liveSourceFor({
-            ...(yield* readLiveTracks(media, session.id)),
+            ...(yield* readLiveTracks(media, session.id, { fromMs, toMs })),
             fromMs,
             toMs,
             nowMs: yield* Clock.currentTimeMillis,

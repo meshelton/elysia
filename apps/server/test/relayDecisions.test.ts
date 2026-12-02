@@ -25,7 +25,14 @@ import { offsetOf } from "../src/assembly/plan.ts";
 import { readFeedToken, signFeedToken } from "../src/companion/codes.ts";
 import { commandsForCallback, readRelayCallback, type CallbackFacts } from "../src/relay/callbacks.ts";
 import { tokenName } from "../src/relay/client.ts";
-import { afterLookingAtRelay, relayMediaPrefixes, relayRoomToJoin, roomClosedReported } from "../src/relay/night.ts";
+import {
+  afterLookingAtRelay,
+  CLOCK_SAMPLE_MAX_ROUND_TRIP_MS,
+  clockOffsetFrom,
+  relayMediaPrefixes,
+  relayRoomToJoin,
+  roomClosedReported,
+} from "../src/relay/night.ts";
 import type { RecordedTrack } from "../src/services/ReadModels.ts";
 
 const room = newId();
@@ -238,6 +245,20 @@ describe("a track's place on the timeline", () => {
     ] as const) {
       expect(offsetOf(new Date(zero).toISOString(), new Date(first).toISOString())).toBe(relayTrackOffsetSeconds(zero, first));
     }
+  });
+});
+
+describe("the relay's clock against ours", () => {
+  it("is measured from a health answer, taken as read half-way through the round trip", () => {
+    expect(clockOffsetFrom({ sentAtMs: 1000, answeredAtMs: 1010, relayNowMs: 1005 })).toBe(0);
+    expect(clockOffsetFrom({ sentAtMs: 1000, answeredAtMs: 1010, relayNowMs: 91_005 })).toBe(90_000);
+    expect(clockOffsetFrom({ sentAtMs: 1000, answeredAtMs: 1010, relayNowMs: 505 })).toBe(-500);
+  });
+
+  it("is not measured from a relay that sends no clock, or from an answer that was long on its way", () => {
+    expect(clockOffsetFrom({ sentAtMs: 1000, answeredAtMs: 1010, relayNowMs: undefined })).toBeUndefined();
+    expect(clockOffsetFrom({ sentAtMs: 1000, answeredAtMs: 1001 + CLOCK_SAMPLE_MAX_ROUND_TRIP_MS, relayNowMs: 1200 })).toBeUndefined();
+    expect(clockOffsetFrom({ sentAtMs: 1000, answeredAtMs: 990, relayNowMs: 1000 })).toBeUndefined(); // our own clock stepped back meanwhile
   });
 });
 
