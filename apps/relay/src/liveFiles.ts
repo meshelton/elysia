@@ -4,8 +4,8 @@
 //       every track, every part, as one MP4 each (pieces joined, nothing re-encoded)
 //   node src/liveFiles.ts range <room> <from> <to> <output.mp4> <track id> [<track id> ...]
 //       the pieces of those tracks that overlap [from, to] (Unix seconds on the
-//       relay's clock), cut to the frame with ffmpeg (picture re-encoded, sound
-//       copied) and muxed into one file. Works
+//       relay's clock), cut to the frame with ffmpeg (re-encoded) and muxed
+//       into one file. Works
 //       while the tracks are still being recorded: it uses only what is in storage.
 //
 // A track's pieces are <prefix>/<part>/00000.m4s (the init piece) and 00001.m4s
@@ -42,6 +42,30 @@ export const initOf = (piece: Buffer): Buffer => {
     if (type === "moov") break;
   }
   return piece.subarray(0, at);
+};
+
+/**
+ * The same file with every fragment's decode time (tfdt) moved `seconds`
+ * earlier. Only the 64-bit form the recorder's muxer writes is handled.
+ */
+export const movedEarlier = (file: Buffer, seconds: number): Buffer => {
+  const out = Buffer.from(file);
+  let timescale = 0;
+  const walk = (from: number, to: number) => {
+    let at = from;
+    while (at + 8 <= to) {
+      const size = out.readUInt32BE(at);
+      const type = out.toString("latin1", at + 4, at + 8);
+      if (size < 8) return;
+      if (["moov", "trak", "mdia", "moof", "traf"].includes(type)) walk(at + 8, at + size);
+      // mdhd: version (1 byte) and flags, then two times (4 or 8 bytes each), then the timescale.
+      if (type === "mdhd") timescale = out.readUInt32BE(at + (out[at + 8] === 1 ? 28 : 20));
+      if (type === "tfdt" && out[at + 8] === 1) out.writeBigUInt64BE(out.readBigUInt64BE(at + 12) - BigInt(seconds) * BigInt(timescale), at + 12);
+      at += size;
+    }
+  };
+  walk(0, out.length);
+  return out;
 };
 
 /** The pieces of an index that overlap [from, to], in Unix seconds; a piece runs until the next one starts. */
@@ -89,29 +113,41 @@ if (isMain) {
   } else if (mode === "range") {
     const [from, to, output, ...tracks] = process.argv.slice(4);
     const started = Date.now();
+    // Timestamps inside the pieces are Unix time. ffmpeg mis-cuts files whose
+    // timestamps are that large (the sound came out 460 s away from the
+    // picture), so each joined file is first moved back by a whole number of
+    // seconds, the same for every track, to start near zero.
+    const base = Math.floor(Number(from)) - 60;
     const inputs: string[] = [];
     for (const track of tracks) {
       const index = await indexOf(track);
       const pieces = piecesInRange(index.pieces, Number(from), Number(to));
       if (pieces.length === 0) throw new Error(`track ${track} has nothing in that range`);
       const file = `${output}.${track.slice(0, 4)}.tmp.mp4`;
-      writeFileSync(file, await join(pieces));
+      writeFileSync(file, movedEarlier(await join(pieces), base));
       console.log(`${index.kind} ${track.slice(0, 4)}: ${pieces.length} pieces, ${pieces[0]!.pts! / 1e9} to ${pieces.at(-1)!.pts! / 1e9}`);
       inputs.push(file);
     }
-    // The pieces carry Unix time. Keep those timestamps while cutting, so the
-    // tracks stay lined up, then shift the result to start at zero.
+    // Both picture and sound are decoded, trimmed to the range and encoded again,
+    // as the worker that makes a watchable version will. (Copying the sound
+    // through `-ss`/`-to` put it 45 s away from the picture; a copy of the
+    // picture could only start on a keyframe.)
+    const kinds = await Promise.all(tracks.map(async (track) => (await indexOf(track)).kind));
+    const start = Number(from) - base;
+    const end = Number(to) - base;
+    const chains = kinds.map((kind, i) =>
+      kind === "video" ? `[${i}:v]trim=start=${start}:end=${end},setpts=PTS-${start}/TB[o${i}]` : `[${i}:a]atrim=start=${start}:end=${end},asetpts=PTS-${start}/TB[o${i}]`,
+    );
     execFileSync(
       "ffmpeg",
       [
         "-v", "error", "-y",
+        // -copyts: without it ffmpeg starts every input at zero and the tracks no longer line up.
         ...inputs.flatMap((f) => ["-copyts", "-i", f]),
-        ...inputs.flatMap((_, i) => ["-map", String(i)]),
-        "-ss", String(from), "-to", String(to),
-        // The picture is re-encoded, as the worker that makes a watchable version
-        // will: a copy could only start on a keyframe, that is, on a piece boundary.
-        "-c:v", "libx264", "-preset", "veryfast", "-c:a", "copy",
-        "-output_ts_offset", String(-Number(from)), output!,
+        "-filter_complex", chains.join(";"),
+        ...kinds.flatMap((_, i) => ["-map", `[o${i}]`]),
+        "-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac",
+        output!,
       ],
       { stdio: "inherit" },
     );

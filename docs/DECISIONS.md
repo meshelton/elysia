@@ -750,3 +750,30 @@ A recording that cannot be read or encoded is left out, as before. A preview tha
 - The match workflow makes its clips from whichever detector run ended the match first. A later run that moves the match's times, or drops the match, does not change them. The whole match is cut off at ten minutes, the longest a clip may be.
 - `interrupt` waits for the step at work, so abandoning a run in the middle of a long encode takes until the encode ends.
 - The engine's modules are marked unstable in 4.1.7, and `runs.ts` reads the engine's tables directly: both need a look on every Effect upgrade.
+
+## D38. A mediasoup relay that records, to replace LiveKit (spike)
+
+Asked for by the user, 2026-12-02. A spike only: nothing here is deployed and nothing in the server, web app, companion or infra was changed. Report with every measurement: `docs/spikes/mediasoup-relay.md`. Code: `apps/relay/`.
+
+**Why.** LiveKit needs a 4-vCPU media server that is created for each night (D6, D37), with Egress as a separate recorder and Ingress for OBS. The user wants one small server that is always on: each person uploads each stream once, the relay fans it out and records every track itself without re-encoding. This sets aside DESIGN.md's choice of LiveKit and its two-server plan; DESIGN.md is not yet edited.
+
+**What the spike found: it works, with conditions.** Browsers (mediasoup-client), ffmpeg and a real OBS driven by the unchanged companion (WHIP) published into a Node relay on mediasoup 3.32.2; every track was recorded twice, bit-identical to what was sent; picture and sound from one instant landed within 7 ms across publishers; a time range was cut from storage mid-recording. A five-person night cost a quarter to a half of one desktop core and under 450 MB, in three processes.
+
+**Choices made in the spike** (the user decided the first three as it went):
+
+- **Node, not Rust.** mediasoup's Rust crate is complete and released with the Node package, and hands packets to our code two to three times more cheaply (2.4% against 5 to 7% of a core for a whole night's packets), but must compile the C++ worker itself (Python, pip, a C++20 compiler, 20 CPU-minutes), where Node downloads it. The rest of the server is Node. `apps/relay` is a workspace package; `mediasoup`, `mediasoup-client` and `esbuild` are pinned in the catalog and mediasoup's install script is allowed in `pnpm-workspace.yaml`.
+- **GStreamer turns packets into files; we wrote no depacketiser or muxer.** One recorder process holds a pipeline per track (threads, not processes), fed by mediasoup over local UDP so packets do not pass through Node. A 200-line Python program (GStreamer's own bindings) adds and removes pipelines.
+- **Recordings are short fragmented-MP4 pieces, one object each, with Unix time inside**, put in the bucket by GStreamer's S3 sink, plus an index per track. Any range of any track can be read during the night.
+- **A raw packet log (pcap) is kept as well**, uploaded every 2 seconds. The live recorder loses the first second or two of a track and several seconds if it dies; the log does not, and GStreamer converts it afterwards. It costs about a fifth of a core and doubles what is stored until it is deleted.
+- **Browsers use mediasoup-client with our JSON calls; OBS uses WHIP with an SDP bridge of ours** (260 lines). No maintained bridge exists.
+- **mediasoup must not estimate bandwidth on the copies it sends to the recorder** (`enableBwe: false`); left on, cameras were recorded at their smallest size and then not at all.
+
+**Conditions before deciding to move over**
+
+- GStreamer's S3 sinks (gst-plugins-rs 0.15.4) cannot make a request as shipped. The spike builds the plugin with two lines changed. We would carry that until upstream fixes it.
+- Cost is extrapolated to a 2-vCPU server, not measured on one, and every measurement shared the machine with other jobs.
+- Untried: real networks (no TURN; TCP fallback untested), Firefox and Safari, DigitalOcean Spaces or R2, anything longer than four minutes.
+- The live recorder sometimes restarts a camera's file at a change of resolution. Repairing gaps from the packet log is designed, not built.
+- This machine's Chromium cannot watch a publisher that declares H.264 High; OBS declares baseline while sending High, which was recorded but not watched in a browser.
+
+**If adopted**, it replaces `apps/server/src/livekit/`, `apps/web/src/features/live/livekitRoom.ts` (the page's `LiveRoom` interface stays), the media half of `infra/`, and the raw-recording contract assembly reads (pieces instead of one file per track). The companion and its contract are unchanged. Roughly two to three months of work; the report lists it.

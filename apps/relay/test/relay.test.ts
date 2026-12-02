@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { initOf, piecesInRange, withoutInit } from "../src/liveFiles.ts";
 import { GapWatcher } from "../src/packetLog.ts";
 import { inOrder, senderReports, timestampZeroOnPublisherClock, timestampZeroOnRelayClock } from "../src/packets.ts";
 import { fileHeader, isRtcp, type PcapRecord, readRecords, RECORD_OVERHEAD, senderReport, writeRecord } from "../src/pcap.ts";
@@ -187,5 +188,30 @@ describe("SDP for WHIP", () => {
     expect(answer).toContain("a=candidate:udpcandidate 1 udp 1076302079 127.0.0.1 44444 typ host\r\n");
     expect(answer).toContain("m=application 0 ");
     expect(answer.match(/^m=/gm)).toHaveLength(3);
+  });
+});
+
+describe("the live recorder's pieces", () => {
+  const box = (type: string, bytes: number): Buffer => {
+    const b = Buffer.alloc(bytes, type.charCodeAt(0));
+    b.writeUInt32BE(bytes, 0);
+    b.write(type, 4, "latin1");
+    return b;
+  };
+  const piece = Buffer.concat([box("ftyp", 24), box("moov", 600), box("moof", 100), box("mdat", 5000)]);
+
+  it("splits a piece into its init boxes and its fragment", () => {
+    expect(initOf(piece).length).toBe(624);
+    expect(withoutInit(piece).length).toBe(5100);
+    expect(withoutInit(piece).toString("latin1", 4, 8)).toBe("moof");
+  });
+
+  it("finds the pieces that overlap a time range, each running until the next starts", () => {
+    const at = (seconds: number, part = 1) => ({ key: `live/room/track/${part}/0000${seconds}.m4s`, init: false, pts: seconds * 1e9, duration: 2e9, bytes: 1 });
+    const pieces = [at(10), at(12), at(14), at(20, 2), at(22, 2)];
+    expect(piecesInRange(pieces, 13, 14.5).map((p) => p.pts! / 1e9)).toEqual([12, 14]);
+    // The last piece of a part ends by its own length, not at the next part's start.
+    expect(piecesInRange(pieces, 17, 19)).toEqual([]);
+    expect(piecesInRange(pieces, 15.5, 21).map((p) => p.pts! / 1e9)).toEqual([14, 20]);
   });
 });
