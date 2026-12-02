@@ -1,0 +1,21 @@
+{
+  "name": "@smash-clips/vision",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:native": "node scripts/build-native.mjs",
+    "spike:crash": "node scripts/spike-crash.ts",
+    "spike:boundary": "node scripts/spike-boundary.ts",
+    "spike:load": "node scripts/spike-load.ts",
+    "spike:image": "scripts/spike-image.sh"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "typescript": "catalog:"
+  }
+}

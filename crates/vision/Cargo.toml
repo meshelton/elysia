@@ -1,0 +1,31 @@
+# The vision library: detectors in Rust, loaded into Node with Neon.
+# See docs/spikes/vision-neon.md and docs/DECISIONS.md (D35).
+#
+# Build the Node addon with `pnpm --filter @smash-clips/vision build:native`
+# (packages/vision/scripts/build-native.mjs), not with an install hook.
+[package]
+name = "sc-vision"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.94"
+publish = false
+
+[lib]
+# cdylib is the Node addon (a .so renamed to .node); rlib is for `cargo test`
+# and for other Rust code that wants the detectors without Node.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Neon 1.1.2 is the latest stable release (crates.io, 2026-10-02); 1.2.0 is
+# still alpha. napi-8 is Neon's default Node-API level; Node 26 provides it.
+# Every dependency is pinned exactly, as the pnpm catalog is (D2).
+neon = { version = "=1.1.2", default-features = false, features = ["napi-8"] }
+serde_json = "=1.0.154"
+
+[profile.release]
+# Keep unwinding: the feed thread catches a detector's panic and turns it into
+# a rejected promise. With panic = "abort" a panic would kill the process.
+panic = "unwind"
+opt-level = 3
+lto = "thin"
+debug = "line-tables-only"

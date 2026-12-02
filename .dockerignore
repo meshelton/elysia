@@ -8,7 +8,10 @@
 docs
 # The desktop app is not part of either image, and its build output is gigabytes.
 companion
-# Rust build output, wherever a crate lives.
+# Rust build output, wherever a crate lives (gigabytes after a few builds).
 **/target
+# The vision addon built on this machine: an image builds its own (packages/vision/Dockerfile).
+packages/vision/native
+packages/vision/.spike
 # Not part of any image.
 .github
