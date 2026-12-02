@@ -29,7 +29,7 @@ const sendJson = (response: ServerResponse, status: number, body: unknown) => {
 const sendError = (response: ServerResponse, status: number, message: string) => sendJson(response, status, { error: message });
 
 /** The pieces of a command's path: `/v1/rooms/<room>[/close | /peers/<peer>]`. Undefined for anything else. */
-export const parseRoomPath = (pathname: string): { room: string; rest: "" | "close" | "peer"; peer?: string } | undefined => {
+export const parseRoomPath = (pathname: string): { room: string; rest: "" | "close" | "files" | "peer"; peer?: string } | undefined => {
   const parts = pathname.split("/");
   if (parts.length < 4 || parts[0] !== "" || parts[1] !== "v1" || parts[2] !== "rooms") return undefined;
   let room: string;
@@ -42,6 +42,7 @@ export const parseRoomPath = (pathname: string): { room: string; rest: "" | "clo
   }
   if (parts.length === 4) return { room, rest: "" };
   if (parts.length === 5 && parts[4] === "close") return { room, rest: "close" };
+  if (parts.length === 5 && parts[4] === "files") return { room, rest: "files" };
   if (peer !== undefined && peer !== "") return { room, rest: "peer", peer };
   return undefined;
 };
@@ -112,6 +113,10 @@ export const startHttp = (config: Config, relay: Relay): Promise<{ server: Serve
       return state ? sendJson(response, 200, state) : sendError(response, 404, "the relay does not have that room");
     }
     if (target.rest === "close" && method === "POST") return sendJson(response, 202, relay.closeRoom(target.room));
+    if (target.rest === "files" && method === "POST") {
+      const remade = relay.remakeFiles(target.room);
+      return remade.status === 202 ? sendJson(response, 202, remade.state) : sendError(response, remade.status, remade.message);
+    }
     if (target.rest === "peer" && method === "DELETE") {
       relay.removePeer(target.room, target.peer!);
       response.writeHead(204);

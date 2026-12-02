@@ -11,7 +11,7 @@ It knows no users. It lets in only what carries a token the site's API signed, o
 | `wss://<relay>/v1/signal` | the room page's one WebSocket: fifteen requests, seven notifications |
 | `POST`, `DELETE`, `PATCH /v1/whip` | OBS (and ffmpeg) over WHIP, with a feed's token as the bearer |
 | `GET /v1/health` | not signed |
-| `GET /v1/rooms`, `PUT` and `GET /v1/rooms/<room>`, `POST /v1/rooms/<room>/close`, `DELETE /v1/rooms/<room>/peers/<peer>` | the API's commands, each signed |
+| `GET /v1/rooms`, `PUT` and `GET /v1/rooms/<room>`, `POST /v1/rooms/<room>/close`, `POST /v1/rooms/<room>/files`, `DELETE /v1/rooms/<room>/peers/<peer>` | the API's commands, each signed. `…/files` makes a closed room's files again from its packet log, whatever `recorded.json` says (D46) |
 | one UDP and one TCP port (44444) | all media |
 
 It sends `relay-started`, `track-started`, `track-ended`, `room-emptied` and `room-closed` to `<RELAY_API_URL>/api/webhooks/relay`, each until it is acknowledged.

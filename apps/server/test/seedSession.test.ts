@@ -36,6 +36,7 @@ const recordingCommands = (failOn?: string) => {
     addMarker: (sessionId, input, context) => Effect.as(note("addMarker", sessionId, input, context), newId()),
     end: (sessionId, input, context) => note("end", sessionId, input, context),
     assemble: (sessionId, input, context) => note("assemble", sessionId, input, context),
+    reassemble: (sessionId, input, context) => note("reassemble", sessionId, input, context),
     rename: (sessionId, input, context) => note("rename", sessionId, input, context),
     delete: (sessionId, context) => note("delete", sessionId, {}, context),
   };

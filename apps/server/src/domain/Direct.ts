@@ -72,6 +72,8 @@ export const SessionCommandsDirect: Layer.Layer<SessionCommands, never, EventSto
       end: (sessionId, input, context) => run(sessionId, sessionLogic, { type: "end", ...input }, context).pipe(Effect.asVoid),
       assemble: (sessionId, input, context) =>
         run(sessionId, sessionLogic, { type: "assemble", ...input }, context).pipe(Effect.asVoid),
+      reassemble: (sessionId, input, context) =>
+        run(sessionId, sessionLogic, { type: "reassemble", ...input }, context).pipe(Effect.asVoid),
       rename: (sessionId, input, context) =>
         run(sessionId, sessionLogic, { type: "rename", ...input }, context).pipe(Effect.asVoid),
       delete: (sessionId, context) => run(sessionId, sessionLogic, { type: "delete" }, context).pipe(Effect.asVoid),

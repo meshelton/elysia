@@ -18,7 +18,7 @@ import { parseStreamId, type Id, type StoredEvent, type StreamKind } from "@smas
 import * as Effect from "effect/Effect";
 import type * as Workflow from "effect/workflow/Workflow";
 import type { WorkflowEngine } from "effect/workflow/WorkflowEngine";
-import { SessionAssemblyWorkflow } from "../assembly/SessionAssemblyWorkflow.ts";
+import { SessionAssemblyWorkflow, SessionReassemblyWorkflow } from "../assembly/SessionAssemblyWorkflow.ts";
 import { ClipRenderWorkflow } from "../clipper/ClipRenderWorkflow.ts";
 import { MatchWatchableWorkflow } from "../matches/MatchWatchableWorkflow.ts";
 import { RelayEmptyRoomWorkflow, RelayRoomCloseWorkflow } from "../relay/RoomWorkflows.ts";
@@ -29,6 +29,8 @@ export const workflows = [
   ClipRenderWorkflow,
   SessionAssemblyWorkflow,
   MatchWatchableWorkflow,
+  // An admin's "assemble this session again" (D46); no event starts it.
+  SessionReassemblyWorkflow,
   // Effect's "any workflow" type does not accept a concrete one's `execute` (4.1.7), hence the cast.
 ] as unknown as ReadonlyArray<Workflow.AnyWithProps>;
 

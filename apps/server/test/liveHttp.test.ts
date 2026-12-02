@@ -194,6 +194,7 @@ const sessionCommandsFake: SessionCommandsShape = {
       world.sessions.set(sessionId, { ...found, status: "assembling" });
     }),
   assemble: unused,
+  reassemble: unused,
   rename: unused,
   delete: (sessionId, context) =>
     Effect.gen(function* () {
@@ -344,6 +345,7 @@ const runtime = ManagedRuntime.make(
       CompanionLive({ secret: "a-test-secret-for-companion-links-123456", baseUrl: SITE_URL }),
       Layer.succeed(SessionAssembly, {
         start: (sessionId: Id) => Effect.sync(() => void world.assemblyStarted.push(sessionId)),
+        reassemble: () => Effect.die("not used by the live room"),
       }),
       collectLogs,
     ]),

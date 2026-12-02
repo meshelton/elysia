@@ -242,4 +242,37 @@ describe("session: decide", () => {
       expect(check(after(start, end), assemble(id, [id], -1))).toMatchObject({ ok: false });
     });
   });
+
+  describe("reassemble (D46)", () => {
+    const reassemble = (referenceTrackId: Id, trackIds: ReadonlyArray<Id> = [referenceTrackId], duration = 3500): SessionCommand => ({
+      type: "reassemble",
+      requestedByUserId: "u-admin",
+      referenceTrackId,
+      duration,
+      tracks: trackIds.map(assembled),
+    });
+
+    it("assembles an assembled session again: its length changes, it stays assembled", () => {
+      const id = newId();
+      const ready = after(start, end, assemble(id));
+      expect(recorded(decide(ready, reassemble(id)))).toEqual(["SessionReassembled"]);
+      expect(after(start, end, assemble(id), reassemble(id, [id], 3500))).toMatchObject({ status: "assembled", duration: 3500 });
+      // And again.
+      expect(recorded(decide(after(start, end, assemble(id), reassemble(id)), reassemble(id)))).toEqual(["SessionReassembled"]);
+      // Markers can still be added within its new length.
+      expect(recorded(decide(after(start, end, assemble(id), reassemble(id, [id], 100)), marker(100)))).toEqual(["MarkerAdded"]);
+    });
+
+    it("refuses a session that is not assembled, a list without its reference track, a track twice, and no tracks", () => {
+      const id = newId();
+      expect(decide(after(start), reassemble(id))).toEqual(rejected);
+      expect(decide(after(start, end), reassemble(id))).toEqual(rejected);
+      const ready = after(start, end, assemble(id));
+      expect(decide(ready, reassemble(id, [newId()]))).toEqual(rejected);
+      expect(decide(ready, reassemble(id, [id, id]))).toEqual(rejected);
+      expect(decide(ready, { type: "reassemble", requestedByUserId: "u-admin", referenceTrackId: id, duration: 1, tracks: [] })).toEqual(rejected);
+      expect(decide(initial, reassemble(id))).toEqual(notFound);
+      expect(decide(after(start, end, assemble(id), { type: "delete" }), reassemble(id))).toEqual(notFound);
+    });
+  });
 });

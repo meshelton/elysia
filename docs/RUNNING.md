@@ -122,6 +122,8 @@ curl -s -b jar -X POST $BASE_URL/api/admin/workflows/ClipRender/<executionId>/ab
 - **resume** continues a failed run from its failed step. Use it when the trouble has passed: storage was away, the database could not be written.
 - **restart** starts the job again from its first step as a new run. Use it when continuing would only fail the same way ("none of the session's recordings could be read").
 - **abandon** ends a run at its next step. An abandoned clip is recorded as failed.
+- **Assemble a session again** (D46), after something about its recordings changed: **Assemble again** on the admin page's storage list, or `curl -s -b jar -X POST $BASE_URL/api/admin/sessions/<id>/reassemble`. Only an assembled session. Every recording is measured again and every preview made again, as a `SessionReassembly` run in the list above, and the result is recorded as `SessionReassembled`; markers, matches and clips stay as they are.
+- **On the relay, make a night's files again from its packet log** (D46), for example after a fix to the converter: `curl -s -b jar -X POST $BASE_URL/api/admin/sessions/<id>/remake-files` (204; 400 while the night is on or on LiveKit, 503 when the relay is away). The relay makes them in the background (its log says "making its files again"; seconds for a short night, about 25 s for half an hour) and writes `recorded.json` anew; then assemble the session again, which takes the new first and last frames from `recorded.json`.
 - `triggers` shows how far each trigger has read the event log (`position`) against its end (`head`). One that stays behind cannot start its workflow: look in the API's log for `trigger <name> will try again`.
 
 The same list with psql, when the API is down:

@@ -12,6 +12,7 @@ import {
   SessionDeleted,
   SessionEnded,
   SessionModuleSet,
+  SessionReassembled,
   SessionRenamed,
   SessionStarted,
   TrackRecorded,
@@ -78,6 +79,14 @@ export type SessionCommand =
   | { readonly type: "addMarker"; readonly markerId: Id; readonly at: number; readonly label: string; readonly source: "user" | "detector" | "seed" }
   | { readonly type: "end"; readonly endedAt: Date }
   | { readonly type: "assemble"; readonly duration: number; readonly referenceTrackId: Id; readonly tracks: ReadonlyArray<AssembledTrack> }
+  /** An admin's "assemble it again": only an assembled session, and nothing but its tracks and length change. */
+  | {
+      readonly type: "reassemble";
+      readonly requestedByUserId: string;
+      readonly duration: number;
+      readonly referenceTrackId: Id;
+      readonly tracks: ReadonlyArray<AssembledTrack>;
+    }
   | { readonly type: "rename"; readonly title: string }
   /** The night turned out to be a night of this game: its detector has reported in. */
   | { readonly type: "setModule"; readonly moduleId: string }
@@ -115,6 +124,8 @@ export const evolve = (state: SessionState, event: Fact): SessionState => {
       return state.status === "recording" ? { ...state, status: "ended" } : state;
     case "SessionAssembled":
       return { ...state, status: "assembled", duration: event.payload.duration };
+    case "SessionReassembled":
+      return state.status === "assembled" ? { ...state, duration: event.payload.duration } : state;
     case "SessionRenamed":
       return { ...state, title: event.payload.title };
     case "SessionModuleSet":
@@ -225,6 +236,21 @@ export const decide = (state: SessionState, command: SessionCommand): Decision =
       if (!ids.includes(command.referenceTrackId)) return reject("the reference track is not among the tracks");
       return accept(
         draft(SessionAssembled, {
+          duration: command.duration,
+          referenceTrackId: command.referenceTrackId,
+          tracks: command.tracks,
+        }),
+      );
+    }
+    case "reassemble": {
+      if (state.status !== "assembled") return reject("only an assembled session can be assembled again");
+      const ids = command.tracks.map((track) => track.trackId);
+      if (ids.length === 0) return reject("a session needs a track");
+      if (new Set(ids).size !== ids.length) return reject("a track is listed twice");
+      if (!ids.includes(command.referenceTrackId)) return reject("the reference track is not among the tracks");
+      return accept(
+        draft(SessionReassembled, {
+          requestedByUserId: command.requestedByUserId,
           duration: command.duration,
           referenceTrackId: command.referenceTrackId,
           tracks: command.tracks,

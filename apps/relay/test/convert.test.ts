@@ -344,6 +344,20 @@ describe("finishing a room from the bucket", () => {
     expect(gets).toEqual([]);
   });
 
+  // `POST /v1/rooms/<room>/files` (D46): after a fix to the converter, a night's files are made again.
+  it("makes the files again from the packet log when asked, keeping the night's end and the fact's id", async () => {
+    const { storage, store } = night();
+    const first = await finishRoom(deps(storage), ROOM, 4_000_000);
+    const sink = collecting();
+    const again = await finishRoom(deps(storage, sink, "1796000999999"), ROOM, 9_000_000, { again: true });
+    expect(sink.ended.length).toBe(first.recorded.length + first.unrecorded.filter((u) => u.reason !== "no media arrived").length);
+    expect(again).toEqual({ ...first, run: "1796000999999" });
+    expect(again.closedAtMs).toBe(4_000_000);
+    expect(JSON.parse(String(store.get(relayKeys.recorded(ROOM))))).toEqual(again);
+    // And again: the same answer.
+    expect(await finishRoom(deps(storage, collecting(), "1796000999999"), ROOM, 9_500_000, { again: true })).toEqual(again);
+  });
+
   it("starts over when it died part-way: no record means every track is made again", async () => {
     const { storage, store } = night();
     const dying = { ...storage, put: (key: string, body: Uint8Array | string) => (key === relayKeys.recorded(ROOM) ? Promise.reject(new Error("the relay died here")) : storage.put(key, body)) };

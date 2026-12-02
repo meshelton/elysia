@@ -102,9 +102,10 @@ export const finishRoom = async (deps: {
   run: string;
   now: () => number;
   note: (message: string) => void;
-}, room: Id, closedAtMs: number): Promise<RoomClosed> => {
+}, room: Id, closedAtMs: number, options: { readonly again?: boolean } = {}): Promise<RoomClosed> => {
+  // `again`: the files are made anew from the packet log whatever the record says (`POST /v1/rooms/<room>/files`).
   const before = await readRecorded(deps.storage, room);
-  if (before) return { ...before, run: deps.run };
+  if (before && !options.again) return { ...before, run: deps.run };
   const converted: ConvertedTrack[] = [];
   const byRun = await readManifests(deps.storage, room, deps.note);
   // A close that was cut off (the relay died while converting) left uploads in parts that will never be
@@ -122,7 +123,8 @@ export const finishRoom = async (deps: {
       deps.note(`room ${room}: track ${manifest.track.id} ${manifest.track.source} "${manifest.track.label}": ${"recorded" in outcome ? `${outcome.recorded.bytes} bytes` : `no file: ${outcome.unrecorded}`}${counts}`);
     }
   }
-  const closed = roomClosedOf(room, deps.run, closedAtMs, converted);
+  // Made again: the night ended when it ended the first time.
+  const closed = roomClosedOf(room, deps.run, before?.closedAtMs ?? closedAtMs, converted);
   await deps.storage.put(relayKeys.recorded(room), JSON.stringify(closed));
   return closed;
 };

@@ -103,6 +103,10 @@ export class FakeRelay {
   unavailable = false;
   /** While false, a close stops at `closing`: the relay "died while making its files". */
   finishCloses = true;
+  /** How long after its publishing a track's first frame is recorded. A test changes it to see files made again. */
+  firstFrameDelayMs = 40;
+  /** The rooms whose files were asked to be made again (`POST …/files`). */
+  readonly remakes: Array<string> = [];
   /** Where callbacks go: the API's origin. */
   apiUrl = "";
   /** Added to this machine's clock to make the relay's. */
@@ -201,7 +205,7 @@ export class FakeRelay {
     if (method === "GET" && path === "/v1/rooms") {
       return { status: 200, body: { run: this.run, rooms: [...this.rooms.keys()].map((room) => this.stateOf(room)) } };
     }
-    const match = /^\/v1\/rooms\/([^/]+)(\/close|\/peers\/([^/]+))?$/.exec(path);
+    const match = /^\/v1\/rooms\/([^/]+)(\/close|\/files|\/peers\/([^/]+))?$/.exec(path);
     if (!match) return { status: 404 };
     const room = decodeURIComponent(match[1]!);
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(room)) return { status: 400 };
@@ -221,6 +225,13 @@ export class FakeRelay {
       const state = { room, run: this.run, state: "closing", openedAtMs: this.rooms.get(room)?.openedAtMs ?? this.now(), peers: [], tracks: [] };
       // In the background, as the contract says: the answer does not wait for the files.
       void this.closeRoom(room);
+      return { status: 202, body: state };
+    }
+    if (match[2] === "/files" && method === "POST") {
+      if (this.rooms.get(room)?.state === "open") return { status: 409 };
+      this.remakes.push(room);
+      const state = { room, run: this.run, state: "closing", openedAtMs: this.now(), peers: [], tracks: [] };
+      void this.closeRoom(room, { again: true });
       return { status: 202, body: state };
     }
     if (match[3] !== undefined && method === "DELETE") {
@@ -457,8 +468,8 @@ export class FakeRelay {
    * sent. For a finished room the report is sent again from `recorded.json`.
    * With `finishCloses` off it stops before the files.
    */
-  async closeRoom(room: string): Promise<void> {
-    if (this.isFinished(room)) {
+  async closeRoom(room: string, options: { readonly again?: boolean } = {}): Promise<void> {
+    if (this.isFinished(room) && !options.again) {
       await this.emit(JSON.parse(readFileSync(this.path(relayKeys.recorded(room)), "utf8")) as RelayCallback);
       return;
     }
@@ -485,8 +496,8 @@ export class FakeRelay {
         file,
         mimeType: mediaOfSource(track.source) === "video" ? RELAY_VIDEO_MIME : RELAY_AUDIO_MIME,
         // The recorder's first frame comes a moment after the track is published.
-        firstFrameAtMs: track.startedAtMs + 40,
-        lastFrameAtMs: Math.max(track.startedAtMs + 40, (manifest.endedAtMicros ?? track.startedAtMs * 1000) / 1000),
+        firstFrameAtMs: track.startedAtMs + this.firstFrameDelayMs,
+        lastFrameAtMs: Math.max(track.startedAtMs + this.firstFrameDelayMs, (manifest.endedAtMicros ?? track.startedAtMs * 1000) / 1000),
         bytes: statSync(this.path(file)).size,
       });
     }

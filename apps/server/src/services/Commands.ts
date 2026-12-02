@@ -81,6 +81,12 @@ export interface SessionCommandsShape {
     input: { duration: number; referenceTrackId: Id; tracks: ReadonlyArray<AssembledTrack> },
     context: CommandContext,
   ) => Effect.Effect<void, CommandError>;
+  /** An assembled session assembled again (`SessionReassembled`). Only its tracks and length change. */
+  readonly reassemble: (
+    sessionId: Id,
+    input: { requestedByUserId: string; duration: number; referenceTrackId: Id; tracks: ReadonlyArray<AssembledTrack> },
+    context: CommandContext,
+  ) => Effect.Effect<void, CommandError>;
   readonly rename: (sessionId: Id, input: { title: string }, context: CommandContext) => Effect.Effect<void, CommandError>;
   readonly delete: (sessionId: Id, context: CommandContext) => Effect.Effect<void, CommandError>;
 }

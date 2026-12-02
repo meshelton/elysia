@@ -1353,6 +1353,17 @@ export const RELAY_CLOSE_RESEND_SECONDS = 60;
  *                                            room is finished from the bucket.
  *                                            Sent again for a finished room, `room-closed` is
  *                                            sent again from `recorded.json`.
+ *   POST   /v1/rooms/<room>/files        202 RelayRoomState with state `closing`. Makes the room's
+ *                                            files again from its packet log, as a close does, even
+ *                                            when `recorded.json` exists, then writes it again and
+ *                                            sends `room-closed` again (the same fact id: the API
+ *                                            takes it as the same report). The files keep their keys;
+ *                                            each is replaced whole. For a night whose files came out
+ *                                            wrong, after a fix to the converter. 409 while the room
+ *                                            is open. Sent while the files are being made (by a close
+ *                                            or by this), it answers the room's state and starts
+ *                                            nothing new. Added in protocol 1 (D46): a relay that does
+ *                                            not know it answers 405.
  *   DELETE /v1/rooms/<room>/peers/<peer> 204, also when the peer is not there. Removes one peer:
  *                                            a feed from OBS (its `feedId` is then refused until
  *                                            the room closes) or a person (told `ended: removed`).
@@ -1383,6 +1394,7 @@ export const RELAY_COMMAND_PATHS = {
   rooms: "/v1/rooms",
   room: (room: string): string => `/v1/rooms/${encodeURIComponent(room)}`,
   closeRoom: (room: string): string => `/v1/rooms/${encodeURIComponent(room)}/close`,
+  remakeFiles: (room: string): string => `/v1/rooms/${encodeURIComponent(room)}/files`,
   peer: (room: string, peerId: string): string => `/v1/rooms/${encodeURIComponent(room)}/peers/${encodeURIComponent(peerId)}`,
 } as const;
 

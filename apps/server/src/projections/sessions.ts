@@ -15,6 +15,30 @@ import { entityId } from "./entityId.ts";
 import { listMatches } from "./matches.ts";
 import { defineProjection } from "./Projection.ts";
 
+
+/** An assembly's tracks and length become the session's, replacing whatever an earlier one said. */
+const replaceTracks = (
+  event: { readonly streamId: string; readonly type: string; readonly payload: { readonly duration: number; readonly tracks: ReadonlyArray<AssembledTrack> } },
+  status: "ready",
+) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient;
+    const sessionId = yield* entityId(event, "session");
+    yield* sql`update read_sessions set status = ${status}, duration = ${event.payload.duration} where id = ${sessionId}`;
+    // A session assembled again replaces its tracks.
+    yield* sql`delete from read_session_tracks where session_id = ${sessionId}`;
+    for (const [position, track] of event.payload.tracks.entries()) {
+      yield* sql`
+        insert into read_session_tracks
+          (session_id, position, track_id, kind, label, owner_user_id, offset_seconds,
+           original, preview, width, height, fps, has_audio)
+        values
+          (${sessionId}, ${position}, ${track.trackId}, ${track.kind}, ${track.label},
+           ${track.ownerUserId ?? null}, ${track.offset}, ${track.original}, ${track.preview ?? null},
+           ${track.width ?? null}, ${track.height ?? null}, ${track.fps ?? null}, ${track.hasAudio})`;
+    }
+  });
+
 export const sessionsProjection = defineProjection(coreEvents, {
   name: "sessions",
   tables: ["read_sessions", "read_session_recordings", "read_session_tracks", "read_session_markers"],
@@ -61,24 +85,9 @@ export const sessionsProjection = defineProjection(coreEvents, {
         yield* sql`update read_sessions set status = 'assembling' where id = ${sessionId}`;
       }),
 
-    SessionAssembled: (event) =>
-      Effect.gen(function* () {
-        const sql = yield* SqlClient;
-        const sessionId = yield* entityId(event, "session");
-        yield* sql`update read_sessions set status = 'ready', duration = ${event.payload.duration} where id = ${sessionId}`;
-        // A session assembled again replaces its tracks.
-        yield* sql`delete from read_session_tracks where session_id = ${sessionId}`;
-        for (const [position, track] of event.payload.tracks.entries()) {
-          yield* sql`
-            insert into read_session_tracks
-              (session_id, position, track_id, kind, label, owner_user_id, offset_seconds,
-               original, preview, width, height, fps, has_audio)
-            values
-              (${sessionId}, ${position}, ${track.trackId}, ${track.kind}, ${track.label},
-               ${track.ownerUserId ?? null}, ${track.offset}, ${track.original}, ${track.preview ?? null},
-               ${track.width ?? null}, ${track.height ?? null}, ${track.fps ?? null}, ${track.hasAudio})`;
-        }
-      }),
+    SessionAssembled: (event) => replaceTracks(event, "ready"),
+    // Assembled again by an admin: the same, and the session stays ready. Markers and matches are not touched.
+    SessionReassembled: (event) => replaceTracks(event, "ready"),
 
     SessionRenamed: (event) =>
       Effect.gen(function* () {

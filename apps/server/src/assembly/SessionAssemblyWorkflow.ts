@@ -36,7 +36,7 @@
  * are in `plan.ts` and `finish.ts`; this file only fetches, runs and records.
  */
 import { redactLinks } from "@smash-clips/clipper";
-import { Id, relayKeys, TrackKind, type LiveBackend } from "@smash-clips/core";
+import { Id, newId, relayKeys, TrackKind, type LiveBackend } from "@smash-clips/core";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -50,6 +50,7 @@ import { WorkflowEngine, WorkflowInstance } from "effect/workflow/WorkflowEngine
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readObject } from "../relay/liveCut.ts";
 import { roomClosedReported } from "../relay/night.ts";
 import { MediaToolError, type MediaInfo } from "../seed/ffmpeg.ts";
 import { SessionCommands, type SessionCommandsShape } from "../services/Commands.ts";
@@ -59,6 +60,7 @@ import { ReadModels, type ReadModelsShape, type RecordedTrack } from "../service
 import { SessionAssembly } from "../services/SessionAssembly.ts";
 import { Attempt, runKey, step, StepFailed } from "../workflows/steps.ts";
 import { afterLook, defaultWaitTimes, notWaitedYet, rawPrefix, type Look, type WaitTimes } from "./finish.ts";
+import { currentRecordings, reassemblyIdempotencyKey, relayRecordOf } from "./reassemble.ts";
 import { ffmpegMediaTools, type MediaTools } from "./media.ts";
 import {
   assemblyIdempotencyKey,
@@ -94,6 +96,20 @@ export const SessionAssemblyWorkflow = Workflow.make("SessionAssembly", {
 })
   // A step that fails parks the run for an admin instead of ending it.
   .annotate(Workflow.SuspendOnFailure, true);
+
+/**
+ * An admin's "assemble this session again" (`reassemble.ts`): an assembled
+ * session's recordings measured afresh, their previews made again, and the
+ * result recorded as `SessionReassembled`. Each request is a run of its own
+ * (`request` is a new id per request); markers, matches and clips are left
+ * as they are.
+ */
+export const SessionReassemblyWorkflow = Workflow.make("SessionReassembly", {
+  payload: { sessionId: Id, request: Id, requestedByUserId: Schema.String, attempt: Attempt },
+  success: Schema.Literals(["reassembled", "skipped"]),
+  error: StepFailed,
+  idempotencyKey: ({ sessionId, request, attempt }) => runKey(`${sessionId}/${request}`, attempt),
+}).annotate(Workflow.SuspendOnFailure, true);
 
 const Looked = Schema.Struct({
   status: Schema.Literals(["gone", "recording", "assembling", "ready"]),
@@ -427,6 +443,52 @@ const makeSteps = (parts: Parts, options: SessionAssemblyInProcessOptions, turn:
             Effect.annotateLogs({ sessionId }),
           ),
       }),
+
+    /**
+     * The recordings an assembled session is assembled again from, fixed
+     * for this run: the log's, with the times of the relay's current record
+     * of the room where it has one (its files may have been made again).
+     */
+    reassemblyTracks: (sessionId: Id) =>
+      step({
+        name: "tracks",
+        success: Night,
+        ...sturdy,
+        execute: Effect.gen(function* () {
+          yield* readModels.caughtUp;
+          const session = yield* readModels.getSession(sessionId);
+          if (session === undefined || session.status !== "ready") return { _tag: "Skip" as const };
+          const seen = new Set<string>();
+          const unique = session.recordedTracks.filter((track) => !seen.has(track.trackId) && seen.add(track.trackId));
+          let record: ReturnType<typeof relayRecordOf> = undefined;
+          if (options.recorder === "relay") {
+            const there = (yield* media.list(relayKeys.recorded(sessionId))).some((object) => object.key === relayKeys.recorded(sessionId));
+            if (there) record = relayRecordOf(new TextDecoder().decode(yield* readObject(media, relayKeys.recorded(sessionId))), sessionId);
+          }
+          return { _tag: "Tracks" as const, startedAt: session.startedAt, tracks: currentRecordings(sessionId, unique, record) };
+        }).pipe(Effect.annotateLogs({ sessionId })),
+      }),
+
+    /** Records the session assembled again. A session deleted or not ready meanwhile is left alone. */
+    recordReassembly: (
+      sessionId: Id,
+      request: Id,
+      requestedByUserId: string,
+      input: Parameters<SessionCommandsShape["assemble"]>[1],
+    ) =>
+      step({
+        name: "record",
+        success: Schema.Literals(["reassembled", "skipped"]),
+        ...sturdy,
+        execute: commands
+          .reassemble(sessionId, { requestedByUserId, ...input }, { cause: { _tag: "User", userId: requestedByUserId }, idempotencyKey: reassemblyIdempotencyKey(sessionId, request) })
+          .pipe(
+            Effect.andThen(readModels.caughtUp),
+            Effect.as("reassembled" as const),
+            Effect.catchTags({ NotFound: () => Effect.succeed("skipped" as const), Rejected: () => Effect.succeed("skipped" as const) }),
+            Effect.annotateLogs({ sessionId }),
+          ),
+      }),
   };
 
   /** The log would not take the assembly. Gone for good if the session is; a failure otherwise. */
@@ -466,9 +528,23 @@ const body = (steps: ReturnType<typeof makeSteps>, times: WaitTimes) =>
       yield* DurableClock.sleep({ name: `wait/${n}`, duration: Duration.seconds(next.seconds) });
     }
 
-    // 2. Measure every recording and place it on the session's timeline.
+    // 2. and 3. Measure every recording, place it, and make the previews.
     const night = yield* steps.tracks(sessionId);
     if (night._tag === "Skip") return "skipped" as const;
+    const { input, previews } = yield* measureAndPreview(steps, sessionId, night);
+
+    // 4. Record it.
+    return yield* steps.record(sessionId, input, previews);
+  });
+
+/**
+ * Measures every recording of `night`, places it on the session's
+ * timeline and makes a preview for every game picture and camera: what an
+ * assembly records. Shared by the first assembly and by an admin's
+ * reassembly, so both treat a track that cannot be read the same way.
+ */
+const measureAndPreview = (steps: ReturnType<typeof makeSteps>, sessionId: Id, night: Extract<typeof Night.Type, { _tag: "Tracks" }>) =>
+  Effect.gen(function* () {
     const placed: Array<PlacedTrack> = [];
     for (const recorded of night.tracks) {
       const { info } = yield* steps.measure(sessionId, recorded);
@@ -480,8 +556,6 @@ const body = (steps: ReturnType<typeof makeSteps>, times: WaitTimes) =>
         message: `none of the session's ${night.tracks.length} recordings could be read`,
       });
     }
-
-    // 3. A preview for every game picture and camera.
     const previews = new Map<string, string>();
     const dropped = new Set<string>();
     for (const track of placed) {
@@ -495,17 +569,23 @@ const body = (steps: ReturnType<typeof makeSteps>, times: WaitTimes) =>
     if (referenceTrackId === undefined) {
       return yield* new StepFailed({ step: "preview", message: "no preview could be made for any of the session's recordings" });
     }
-
-    // 4. Record it.
-    return yield* steps.record(
-      sessionId,
-      {
+    return {
+      input: {
         duration: sessionDuration(kept),
         referenceTrackId,
         tracks: kept.map((track) => toAssembledTrack(track, previews.get(track.recorded.trackId))),
       },
-      [...previews.values()],
-    );
+      previews: [...previews.values()],
+    };
+  });
+
+/** An admin's reassembly: the same work on an assembled session, recorded as `SessionReassembled`. */
+const reassemblyBody = (steps: ReturnType<typeof makeSteps>) =>
+  Effect.fn(function* ({ sessionId, request, requestedByUserId }: { readonly sessionId: Id; readonly request: Id; readonly requestedByUserId: string }) {
+    const night = yield* steps.reassemblyTracks(sessionId);
+    if (night._tag === "Skip") return "skipped" as const;
+    const { input } = yield* measureAndPreview(steps, sessionId, night);
+    return yield* steps.recordReassembly(sessionId, request, requestedByUserId, input);
   });
 
 // ---------------------------------------------------------------------------
@@ -525,7 +605,8 @@ export const makeSessionAssemblyInProcess = (
       };
       const engine = yield* WorkflowEngine;
       const turn = yield* Semaphore.make(1);
-      const run = body(makeSteps(parts, options, turn), { ...defaultWaitTimes, ...options.waitTimes });
+      const steps = makeSteps(parts, options, turn);
+      const run = body(steps, { ...defaultWaitTimes, ...options.waitTimes });
 
       /** Tells `onFinished`, and the log, how a run ended or that it is parked. */
       const reported = (payload: { readonly sessionId: Id }) =>
@@ -548,7 +629,10 @@ export const makeSessionAssemblyInProcess = (
           Effect.annotateLogs({ sessionId: payload.sessionId }),
         );
 
-      const registered = SessionAssemblyWorkflow.toLayer(reported);
+      const registered = Layer.merge(
+        SessionAssemblyWorkflow.toLayer(reported),
+        SessionReassemblyWorkflow.toLayer((payload) => reassemblyBody(steps)(payload).pipe(Effect.annotateLogs({ sessionId: payload.sessionId }))),
+      );
       const service = Layer.succeed(SessionAssembly, {
         start: (sessionId) =>
           // The contract takes any string, but only a real id names a session.
@@ -562,6 +646,13 @@ export const makeSessionAssemblyInProcess = (
                 Effect.annotateLogs({ sessionId }),
               )
             : Effect.logError(`cannot assemble a session with the malformed id ${JSON.stringify(sessionId)}`),
+        reassemble: (sessionId, requestedByUserId) =>
+          Effect.gen(function* () {
+            const request = newId();
+            const payload = { sessionId, request, requestedByUserId };
+            yield* SessionReassemblyWorkflow.execute(payload, { discard: true }).pipe(Effect.provideService(WorkflowEngine, engine));
+            return { workflow: SessionReassemblyWorkflow._tag, executionId: yield* SessionReassemblyWorkflow.executionId(payload) };
+          }),
       });
       return Layer.merge(registered, service);
     }),

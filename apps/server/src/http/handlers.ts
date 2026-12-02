@@ -20,6 +20,7 @@
 import { Api, CurrentUser, newId, type Cause as EventCause, type Id, type User } from "@smash-clips/core";
 import * as Effect from "effect/Effect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as Layer from "effect/Layer";
 import { Auth } from "../services/Auth.ts";
 import { ClipRendering } from "../services/Clipper.ts";
@@ -30,6 +31,8 @@ import { Highlights } from "../services/Highlights.ts";
 import { LiveRoom } from "../services/LiveRoom.ts";
 import { MediaStore, mediaKeys, type MediaStoreError } from "../services/MediaStore.ts";
 import { ReadModels } from "../services/ReadModels.ts";
+import { Relay } from "../services/Relay.ts";
+import { SessionAssembly } from "../services/SessionAssembly.ts";
 import { CompanionHandlersLive } from "./companion.ts";
 import { answering, ApiNotFound, BadRequest } from "./errors.ts";
 import { LiveHandlersLive } from "./live.ts";
@@ -183,6 +186,9 @@ export const PublicLive = HttpApiBuilder.group(Api, "public", (handlers) =>
 
 export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
   Effect.gen(function* () {
+    // Only there when the relay runs the live room.
+    const relay = yield* Effect.serviceOption(Relay);
+    const assembly = yield* SessionAssembly;
     const readModels = yield* ReadModels;
     const media = yield* MediaStore;
     const sessions = yield* SessionCommands;
@@ -270,6 +276,27 @@ export const AdminLive = HttpApiBuilder.group(Api, "admin", (handlers) =>
           // The admin page reloads its overview right after this answer.
           yield* readModels.caughtUp;
         }).pipe(answering("admin.deleteSession", "change")),
+      )
+      .handle("reassembleSession", ({ params }) =>
+        Effect.gen(function* () {
+          const user = yield* CurrentUser;
+          const record = yield* readModels.getSession(params.sessionId).pipe(Effect.flatMap(orNotFound));
+          if (record.status !== "ready") return yield* Effect.fail(new BadRequest());
+          return yield* assembly.reassemble(params.sessionId, user.id);
+        }).pipe(answering("admin.reassembleSession", "change")),
+      )
+      .handle("remakeSessionFiles", ({ params }) =>
+        Effect.gen(function* () {
+          const record = yield* readModels.getSession(params.sessionId).pipe(Effect.flatMap(orNotFound));
+          if (relay._tag === "None" || record.status === "recording") return yield* Effect.fail(new BadRequest());
+          const answer = yield* relay.value.remakeFiles(params.sessionId);
+          // Still open on the relay: the night has not been closed there yet.
+          if (answer === "open") return yield* Effect.fail(new BadRequest());
+        }).pipe(
+          // The relay being away is a 503, as for the live room; everything else as usual.
+          Effect.catchTag("RelayUnavailable", () => Effect.succeed(HttpServerResponse.jsonUnsafe({ _tag: "ServiceUnavailable" }, { status: 503 }))),
+          answering("admin.remakeSessionFiles", "change"),
+        ),
       )
       .handle("renameClip", ({ params, payload }) =>
         // Answer: the clip's record with the new title written over it.

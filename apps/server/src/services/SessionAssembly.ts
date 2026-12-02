@@ -20,6 +20,15 @@ export interface SessionAssemblyShape {
    * is already being finished, or is already assembled, does nothing.
    */
   readonly start: (sessionId: Id) => Effect.Effect<void>;
+  /**
+   * Start assembling an assembled session again, for an admin
+   * (`SessionReassembled`): a new run each time, which the workflows list
+   * shows. Returns at once with the run's name and id.
+   */
+  readonly reassemble: (
+    sessionId: Id,
+    requestedByUserId: string,
+  ) => Effect.Effect<{ readonly workflow: string; readonly executionId: string }, unknown>;
 }
 
 export class SessionAssembly extends Context.Service<SessionAssembly, SessionAssemblyShape>()(

@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
     overview: vi.fn(),
     renameSession: vi.fn(),
     deleteSession: vi.fn(),
+    reassembleSession: vi.fn(),
     renameClip: vi.fn(),
     deleteClip: vi.fn(),
     listUsers: vi.fn(),
@@ -76,6 +77,23 @@ describe("storage", () => {
     api.admin.overview.mockRejectedValue(new Forbidden({}));
     render(<AdminPage />);
     expect((await region("Storage").findByRole("alert")).textContent).toMatch(/Could not load.*not allowed/);
+  });
+});
+
+describe("assemble again (D46)", () => {
+  it("asks for the session to be assembled again and says where the work is", async () => {
+    api.admin.reassembleSession.mockResolvedValue({ workflow: "SessionReassembly", executionId: "run-1" });
+    const { user } = await openPage();
+    await user.click(region("Storage").getByRole("button", { name: `Assemble ${sessionA.title} again` }));
+    expect(api.admin.reassembleSession).toHaveBeenCalledWith({ params: { sessionId: sessionA.id } });
+    expect((await region("Storage").findByText(/is being assembled again/)).textContent).toMatch(/workflows list/);
+  });
+
+  it("says why when it is refused", async () => {
+    api.admin.reassembleSession.mockRejectedValue(new Forbidden({}));
+    const { user } = await openPage();
+    await user.click(region("Storage").getByRole("button", { name: `Assemble ${sessionB.title} again` }));
+    expect((await region("Storage").findByRole("alert")).textContent).toMatch(/Could not assemble .* again/);
   });
 });
 

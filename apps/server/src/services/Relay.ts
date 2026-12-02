@@ -32,6 +32,11 @@ export interface RelayShape {
   readonly room: (room: string) => Effect.Effect<RelayRoomState | undefined, RelayUnavailable>;
   /** End the night in this room. The relay answers at once and reports with `room-closed` when the files are made. */
   readonly closeRoom: (room: string) => Effect.Effect<void, RelayUnavailable>;
+  /**
+   * Make a closed room's files again from its packet log (D46). Answers at
+   * once; `room-closed` follows. `open` when the room is still open there.
+   */
+  readonly remakeFiles: (room: string) => Effect.Effect<"started" | "open", RelayUnavailable>;
   /** Remove one peer: a feed from OBS, or a person. A peer that is not there is fine. */
   readonly removePeer: (room: string, peerId: string) => Effect.Effect<void, RelayUnavailable>;
   /** A page token: lets this person open the relay's socket for this room. Works without the relay. */

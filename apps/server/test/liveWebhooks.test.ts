@@ -470,6 +470,7 @@ const makeWorld = () => {
       ),
     addMarker: unused,
     assemble: unused,
+    reassemble: unused,
     rename: unused,
   };
 
@@ -520,6 +521,7 @@ const makeWorld = () => {
     Layer.succeed(LiveKit, livekit),
     Layer.succeed(SessionAssembly, {
       start: (sessionId: IdType) => Effect.sync(() => void world.assemblyStarted.push(sessionId)),
+      reassemble: () => Effect.die("not used by the webhook handler"),
     }),
   );
 

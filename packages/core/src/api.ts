@@ -136,6 +136,25 @@ export const AdminApi = HttpApiGroup.make("admin")
     }),
   )
   .add(
+    // Assemble an assembled session again from its recordings as they are now (D46): a durable run
+    // of its own, shown in the workflows list. Markers, matches and clips are left as they are.
+    // `BadRequest`: the session is not assembled.
+    HttpApiEndpoint.post("reassembleSession", "/api/admin/sessions/:sessionId/reassemble", {
+      params: sessionId,
+      success: Schema.Struct({ workflow: Schema.String, executionId: Schema.String }),
+      error: changeErrors,
+    }),
+  )
+  .add(
+    // On the relay: make the night's files again from its packet log (D46), then reassemble.
+    // `BadRequest`: the night is still being recorded, or the site does not run the relay.
+    HttpApiEndpoint.post("remakeSessionFiles", "/api/admin/sessions/:sessionId/remake-files", {
+      params: sessionId,
+      success: HttpApiSchema.NoContent,
+      error: [NotFound, BadRequest, ServiceUnavailable],
+    }),
+  )
+  .add(
     HttpApiEndpoint.patch("renameClip", "/api/admin/clips/:clipId", {
       params: clipId,
       payload: rename,

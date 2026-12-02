@@ -145,6 +145,7 @@ const commandsFake = (options: { readonly sessions?: Array<SessionDetailRecord>;
     recordTrack: () => unused,
     addMarker: () => unused,
     end: () => unused,
+    reassemble: () => unused,
     assemble: (sessionId, input, context) =>
       options.notFound
         ? Effect.fail(new NotFound({ kind: "session", id: sessionId }))

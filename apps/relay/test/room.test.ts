@@ -222,6 +222,7 @@ describe("what comes in over the socket and over HTTP", () => {
   it("takes a command's path apart", () => {
     expect(parseRoomPath(`/v1/rooms/${ROOM}`)).toEqual({ room: ROOM, rest: "" });
     expect(parseRoomPath(`/v1/rooms/${ROOM}/close`)).toEqual({ room: ROOM, rest: "close" });
+    expect(parseRoomPath(`/v1/rooms/${ROOM}/files`)).toEqual({ room: ROOM, rest: "files" });
     expect(parseRoomPath(`/v1/rooms/${ROOM}/peers/feed%3Aalice%3A1234`)).toEqual({ room: ROOM, rest: "peer", peer: "feed:alice:1234" });
     expect(parseRoomPath(`/v1/rooms/${ROOM}/peers/a%2Fb`)).toEqual({ room: ROOM, rest: "peer", peer: "a/b" });
     expect(parseRoomPath(`/v1/rooms/${ROOM}/peers/`)).toBeUndefined();

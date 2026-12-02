@@ -270,6 +270,7 @@ const sessionCommandsFake: SessionCommandsShape = {
   recordTrack: unused,
   end: unused,
   assemble: unused,
+  reassemble: unused,
   addMarker: (sessionId, input, context) =>
     Effect.gen(function* () {
       const found = yield* session(sessionId);
@@ -420,7 +421,7 @@ const runtime = ManagedRuntime.make(
       // The live room has its own tests (liveHttp.test.ts); here it is off.
       LiveKitLive({ apiKey: "unused", apiSecret: "x".repeat(32) }),
       Layer.succeed(MatchCommands, { start: () => Effect.die("unused"), end: () => Effect.die("unused"), recordCut: () => Effect.die("unused") }),
-      Layer.succeed(SessionAssembly, { start: () => Effect.void }),
+      Layer.succeed(SessionAssembly, { start: () => Effect.void, reassemble: () => Effect.die("unused") }),
       collectLogs,
     ]),
   ),

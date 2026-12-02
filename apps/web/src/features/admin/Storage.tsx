@@ -25,6 +25,8 @@ export function StorageSection() {
   const [loading, setLoading] = useState(true);
   const [pending, setPending] = useState<PendingDelete>();
   const [deleting, setDeleting] = useState(false);
+  // What came of the last "Assemble again".
+  const [reassembly, setReassembly] = useState<string>();
   const heading = useRef<HTMLHeadingElement>(null);
 
   const load = useCallback(async () => {
@@ -54,6 +56,18 @@ export function StorageSection() {
   const renameClip = async (clip: OverviewClip, title: string) => {
     const renamed = await runSignedIn((api) => api.admin.renameClip({ params: { clipId: clip.id }, payload: { title } }));
     setOverview((current) => current && renameClipIn(current, clip.id, renamed.title));
+  };
+
+  /** Assembles a session again from its recordings as they are now (D46). The work is a run in the workflows list. */
+  const reassemble = async (session: OverviewSession) => {
+    setReassembly(`Asking for "${session.title}" to be assembled again…`);
+    try {
+      await runSignedIn((api) => api.admin.reassembleSession({ params: { sessionId: session.id } }));
+      setReassembly(`"${session.title}" is being assembled again. Its run is in the workflows list; markers, matches and clips stay as they are.`);
+    } catch (cause) {
+      setReassembly(undefined);
+      setError(`Could not assemble "${session.title}" again. ${errorReason(cause)}`);
+    }
   };
 
   const confirmDelete = async () => {
@@ -94,6 +108,9 @@ export function StorageSection() {
         </button>
       </div>
 
+      <p className="admin-muted" role="status">
+        {reassembly ?? ""}
+      </p>
       {error && (
         <p className="admin-error" role="alert">
           {error}
@@ -117,6 +134,7 @@ export function StorageSection() {
                   onRename={(title) => renameSession(session, title)}
                   onRenameClip={renameClip}
                   onDelete={() => setPending({ kind: "session", session })}
+                  onReassemble={() => void reassemble(session)}
                   onDeleteClip={(clip) => setPending({ kind: "clip", clip })}
                 />
               ))}
@@ -161,9 +179,10 @@ function SessionRow(props: {
   onRename: (title: string) => Promise<void>;
   onRenameClip: (clip: OverviewClip, title: string) => Promise<void>;
   onDelete: () => void;
+  onReassemble: () => void;
   onDeleteClip: (clip: OverviewClip) => void;
 }) {
-  const { session, onRename, onRenameClip, onDelete, onDeleteClip } = props;
+  const { session, onRename, onRenameClip, onDelete, onReassemble, onDeleteClip } = props;
   // Clips start folded away, as on the old page: a year of sessions stays scannable.
   const [open, setOpen] = useState(false);
   const clipsId = useId();
@@ -190,6 +209,11 @@ function SessionRow(props: {
             onClick={() => setOpen(!open)}
           >
             <span aria-hidden="true">{open && clipCount > 0 ? "▾" : "▸"}</span> {plural(clipCount, "clip")}
+          </button>
+        }
+        more={
+          <button type="button" onClick={onReassemble} aria-label={`Assemble ${session.title} again`}>
+            Assemble again
           </button>
         }
       />
@@ -220,10 +244,12 @@ function Row(props: {
   detail?: ReactNode;
   size: number;
   extra?: ReactNode;
+  /** More actions, before Rename. */
+  more?: ReactNode;
   onRename: (title: string) => Promise<void>;
   onDelete: () => void;
 }) {
-  const { kind, title, href, detail, size, extra, onRename, onDelete } = props;
+  const { kind, title, href, detail, size, extra, more, onRename, onDelete } = props;
   const [editing, setEditing] = useState(false);
   const renameButton = useRef<HTMLButtonElement>(null);
   // Closing the editor removes the focused input, so focus is handed back to
@@ -254,6 +280,7 @@ function Row(props: {
       </div>
       <div className="admin-size">{formatBytes(size)}</div>
       {extra}
+      {more}
       <button
         type="button"
         ref={renameButton}

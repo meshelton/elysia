@@ -40,6 +40,9 @@ import { join } from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { MediaTools } from "../src/assembly/media.ts";
 import { makeSessionAssemblyInProcess } from "../src/assembly/SessionAssemblyWorkflow.ts";
+import { timelineColours } from "@smash-clips/clipper/testing";
+import { makeRelayAudio, makeRelayVideo } from "../src/testing/relayMedia.ts";
+import { statSync } from "node:fs";
 import { readFeedToken } from "../src/companion/codes.ts";
 import { ClipCommandsDirect, MatchCommandsDirect, SessionCommandsDirect } from "../src/domain/index.ts";
 import { EventStoreMigrations, EventStorePostgres } from "../src/eventstore/index.ts";
@@ -148,13 +151,13 @@ const tools: MediaTools = {
   cameraPreview: (request) => Effect.sync(() => writeFileSync(request.output, "preview")),
 };
 
-const newWorld = async (): Promise<World> => {
+const newWorld = async (options: { readonly fileFor?: typeof fileFor } = {}): Promise<World> => {
   const directory = mkdtempSync(join(root, "world-"));
   const bucket = join(directory, "bucket");
   const tempRoot = join(directory, "tmp");
   mkdirSync(bucket);
   mkdirSync(tempRoot);
-  const relay = new FakeRelay({ secret: SECRET, bucket, fileFor });
+  const relay = new FakeRelay({ secret: SECRET, bucket, fileFor: options.fileFor ?? fileFor });
   await relay.listen();
   const world = { databaseUrl: freshDatabase().url, bucket, relay, tempRoot };
   worlds.push({ world, apis: [] });
@@ -162,7 +165,7 @@ const newWorld = async (): Promise<World> => {
 };
 
 /** Starts an API process over the world, and points the relay's callbacks at it. */
-const startApi = async (world: World, options: { readonly internalUrl?: string; readonly secret?: string } = {}): Promise<Api> => {
+const startApi = async (world: World, options: { readonly internalUrl?: string; readonly secret?: string; readonly realTools?: boolean } = {}): Promise<Api> => {
   const durable = Layer.mergeAll(
     // The log starts assembly, and sees an ended night's room through to closed.
     workflowTriggers([sessionEndedTrigger, relayRoomCloseTrigger], { pollInterval: "20 millis" }),
@@ -173,7 +176,8 @@ const startApi = async (world: World, options: { readonly internalUrl?: string; 
       makeSessionAssemblyInProcess({
         recorder: "relay",
         tempRoot: world.tempRoot,
-        tools,
+        // `realTools`: ffprobe and ffmpeg themselves, on real files.
+        ...(options.realTools ? {} : { tools }),
         attempts: 1,
         stepAttempts: 1,
         waitTimes: { settleSeconds: 0.02, recordingSeconds: 0.05, emptySeconds: 0.05, goneSeconds: 0.02, goneLooks: 3 },
@@ -511,6 +515,89 @@ describe("a night on the relay, story by story", () => {
     const stored = await everythingStored(world.databaseUrl);
     expect(stored).not.toContain(SECRET);
     expect(stored).not.toContain(feed.streamKey);
+  });
+
+  // D46: after a fix to the converter, a night's files are made again from its packet log and the
+  // session is assembled again from them. Real ffprobe and ffmpeg on real files.
+  it("5c. an admin has the files made again and the session assembled again: markers, matches and clips stay", async () => {
+    const media = join(root, "real-media");
+    if (!existsSync(join(media, "audio.mp4"))) {
+      await makeRelayVideo(join(media, "video.mp4"), { width: 320, height: 180, colours: timelineColours.slice(0, 4) });
+      await makeRelayAudio(join(media, "audio.mp4"), { hz: 440, seconds: 4 });
+    }
+    const real = (track: RelayTrackFacts) => readFileSync(join(media, track.codec.mimeType.startsWith("video/") ? "video.mp4" : "audio.mp4"));
+    const world = await newWorld({ fileFor: real });
+    const api = await startApi(world, { realTools: true });
+    const mel = await enter(world, api, "mel");
+    const game = await publish(world, mel, { source: "game", origin: "device", label: "Switch" });
+    await publish(world, mel, { source: "mic" });
+    expect((await call(api, "mel", "POST", "/api/live/markers", {})).status).toBe(200);
+    expect((await call(api, "mel", "POST", "/api/live/matches", {})).status).toBe(200);
+    const room = mel.room;
+
+    // Not while the night is on.
+    expect((await call(api, "admin", "POST", `/api/admin/sessions/${room}/remake-files`)).status).toBe(400);
+    expect((await call(api, "admin", "POST", `/api/admin/sessions/${room}/reassemble`)).status).toBe(400);
+    expect((await call(api, "admin", "POST", "/api/live/end")).status).toBe(204);
+    const first = (await status(world, api, room, "ready"))!;
+    expect(first.tracks.find((track) => track.trackId === game.id)!.offset).toBeCloseTo(0.04, 6);
+    const clip = await call(api, "mel", "POST", `/api/sessions/${room}/clips`, {
+      title: "Before",
+      start: 0,
+      end: 2,
+      layout: { gameTrackId: game.id, cams: [], audioTrackIds: [] },
+    });
+    expect(clip.status).toBe(200);
+    const preview = join(world.bucket, `sessions/${room}/preview/${game.id}.mp4`);
+    const previewMadeAt = statSync(preview).mtimeMs;
+
+    // Admins only.
+    expect((await call(api, "mel", "POST", `/api/admin/sessions/${room}/remake-files`)).status).toBe(403);
+    expect((await call(api, "mel", "POST", `/api/admin/sessions/${room}/reassemble`)).status).toBe(403);
+
+    // The files made again: this time each track's first frame is half a second later.
+    world.relay.firstFrameDelayMs = 540;
+    const reports = () => world.relay.sent.filter((sent) => sent.callback.event === "room-closed").length;
+    const before = reports();
+    expect((await call(api, "admin", "POST", `/api/admin/sessions/${room}/remake-files`)).status).toBe(204);
+    expect(world.relay.remakes).toEqual([room]);
+    await eventually(async () => reports(), (n) => n > before, "the files to be made again");
+    // The report, sent again for a session that is ready, changes nothing on the log.
+    expect((await typesOf(world, room)).filter((type) => type === "TrackRecorded")).toHaveLength(2);
+
+    const asked = await call(api, "admin", "POST", `/api/admin/sessions/${room}/reassemble`);
+    expect(asked.status).toBe(200);
+    expect(asked.json).toMatchObject({ workflow: "SessionReassembly" });
+    const again = await eventually(
+      () => sessionOf(api, room),
+      (session) => session?.tracks.find((track) => track.trackId === game.id)?.offset !== first.tracks.find((track) => track.trackId === game.id)!.offset,
+      "the session to be assembled again",
+      60_000,
+    );
+    // Placed by the files' new first frames, measured afresh, previews made again.
+    expect(again!.tracks.find((track) => track.trackId === game.id)).toMatchObject({ offset: expect.closeTo(0.54, 6), width: 320, height: 180 });
+    expect(again!.status).toBe("ready");
+    expect(statSync(preview).mtimeMs).toBeGreaterThan(previewMadeAt);
+    const reassembled = (await eventsOf(world, room)).filter((event) => event.type === "SessionReassembled");
+    expect(reassembled).toHaveLength(1);
+    expect(reassembled[0]!.payload).toMatchObject({ requestedByUserId: "u-admin", referenceTrackId: game.id });
+    expect(reassembled[0]!.meta).toMatchObject({ schemaVersion: 1, cause: { _tag: "User", userId: "u-admin" } });
+    // Markers, matches and clips are as they were.
+    expect(again!.markers).toEqual(first.markers);
+    expect(again!.matches).toEqual(first.matches);
+    const detail = (await call(api, "mel", "GET", `/api/sessions/${room}`)).json as { clips: Array<{ title: string }>; markers: unknown[]; matches: unknown[] };
+    expect(detail.clips.map((listed) => listed.title)).toEqual(["Before"]);
+    expect(detail.markers).toHaveLength(1);
+    expect(detail.matches).toHaveLength(1);
+
+    // The run is in the admin's list of durable work.
+    type Runs = { runs: Array<{ workflow: string; status: string }> };
+    const runs = await eventually(
+      async () => ((await call(api, "admin", "GET", "/api/admin/workflows")).json as Runs).runs,
+      (list) => list.some((run) => run.workflow === "SessionReassembly" && run.status === "done"),
+      "the reassembly to show as done",
+    );
+    expect(runs.filter((run) => run.workflow === "SessionReassembly")).toHaveLength(1);
   });
 
   it("5b. the relay dies while making the files: the close is asked for again until the report comes", async () => {

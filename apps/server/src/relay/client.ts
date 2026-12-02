@@ -134,6 +134,14 @@ export const makeRelay = (config: RelayConfig): RelayShape => {
         // 202 is the contract's answer; any 2xx means it was taken.
         if (answer.status < 200 || answer.status >= 300) return yield* unexpected("POST", path, answer.status);
       }),
+    remakeFiles: (room) =>
+      Effect.gen(function* () {
+        const path = RELAY_COMMAND_PATHS.remakeFiles(room);
+        const answer = yield* send("POST", path);
+        if (answer.status === 409) return "open" as const;
+        if (answer.status < 200 || answer.status >= 300) return yield* unexpected("POST", path, answer.status);
+        return "started" as const;
+      }),
     removePeer: (room, peerId) =>
       Effect.gen(function* () {
         const path = RELAY_COMMAND_PATHS.peer(room, peerId);

@@ -350,7 +350,25 @@ export class Relay {
     return answer;
   }
 
-  private async finish(room: Room, closedAtMs: number) {
+  /**
+   * `POST /v1/rooms/<room>/files`: makes a room's files again from its
+   * packet log, as a close does, whatever `recorded.json` says. 409 for a
+   * room that is open; for one whose files are being made already, its
+   * state, and nothing new is started.
+   */
+  remakeFiles(roomId: Id): { status: 202; state: RelayRoomState } | { status: 409; message: string } {
+    const existing = this.rooms.get(roomId);
+    if (existing?.state === "open") return { status: 409, message: "the room is open: close it, and its files are made" };
+    if (existing?.state === "closing") return { status: 202, state: this.stateOf(existing) };
+    const now = Date.now();
+    const room: Room = { id: roomId, state: "closing", openedAtMs: now, media: undefined, model: new RoomModel(), peers: new Map(), tracks: new Map(), removedFeeds: new Set(), work: new Set() };
+    this.rooms.set(roomId, room);
+    console.log(`room ${roomId}: making its files again from the packet log`);
+    void this.finish(room, now, { again: true });
+    return { status: 202, state: this.stateOf(room) };
+  }
+
+  private async finish(room: Room, closedAtMs: number, options: { readonly again?: boolean } = {}) {
     try {
       console.log(`room ${room.id}: closing`);
       for (const peer of [...room.peers.values()]) this.dropPeer(room, peer, "room-closed", "closed");
@@ -364,6 +382,7 @@ export class Relay {
         { storage: this.storage, openSink: gstFileSink(this.storage), run: this.run, now: Date.now, note: (message) => console.log(`relay: ${message}`) },
         room.id,
         closedAtMs,
+        options,
       );
       this.finished.add(room.id);
       this.tell(closed);

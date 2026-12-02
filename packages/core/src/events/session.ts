@@ -104,6 +104,22 @@ export const SessionAssembled = defineEvent("SessionAssembled", {
   }),
 });
 
+/**
+ * An admin had an assembled session assembled again from its recordings as
+ * they are now: each measured afresh, its preview made again. The tracks and
+ * length replace those of `SessionAssembled` (or of an earlier
+ * reassembly); markers, matches and clips are untouched. `requestedByUserId`
+ * is the admin who asked.
+ */
+export const SessionReassembled = defineEvent("SessionReassembled", {
+  schema: Schema.Struct({
+    requestedByUserId: Schema.String,
+    duration: Seconds,
+    referenceTrackId: Id,
+    tracks: Schema.Array(AssembledTrack),
+  }),
+});
+
 export const SessionRenamed = defineEvent("SessionRenamed", {
   schema: Schema.Struct({ title: Title }),
 });
@@ -132,4 +148,5 @@ export const sessionEvents = [
   SessionRenamed,
   SessionModuleSet,
   SessionDeleted,
+  SessionReassembled,
 ] as const;
