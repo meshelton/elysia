@@ -67,7 +67,14 @@ fn refresh(app: AppHandle) {
 
 #[tauri::command]
 fn pick(app: AppHandle, value: serde_json::Value, audio: bool) {
-    send(&app, Input::Pick { value, audio });
+    send(&app, Input::Pick { value, audio, sound_app: None });
+}
+
+/// While live on Linux: the person says which application is the game,
+/// because its sound was not found from the window.
+#[tauri::command]
+fn sound_app(app: AppHandle, name: String) {
+    send(&app, Input::SoundApp(name));
 }
 
 #[tauri::command]
@@ -123,7 +130,7 @@ fn main() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![status, open_link, confirm_site, refresh, pick, stop])
+        .invoke_handler(tauri::generate_handler![status, open_link, confirm_site, refresh, pick, sound_app, stop])
         .build(tauri::generate_context!())
         .expect("the companion could not start");
 

@@ -55,14 +55,29 @@ function show(status) {
       }),
     );
     $("none").hidden = status.targets.length > 0;
-    // Where OBS cannot capture one application's sound, say why instead of
-    // offering a box that does nothing.
+    // Where the game's sound cannot be sent, say why instead of offering a
+    // box that does nothing.
     $("audioRow").hidden = Boolean(status.audioNote);
     $("audioNote").hidden = !status.audioNote;
     $("audioNote").textContent = status.audioNote ?? "";
   } else if (status.phase === "live") {
     const health = status.health;
     $("liveTarget").textContent = `${status.target} · ${status.audio ? "with the game's sound" : "picture only"}`;
+    // On Linux the game's sound may not have been found from the window:
+    // say so, and offer the applications that are playing sound.
+    $("soundNote").hidden = !status.audioNote;
+    $("soundNote").textContent = status.audioNote ?? "";
+    $("soundApps").hidden = status.soundApps.length === 0;
+    $("soundApps").replaceChildren(
+      ...status.soundApps.map((name) => {
+        const button = document.createElement("button");
+        button.textContent = name;
+        button.addEventListener("click", () => invoke("sound_app", { name }));
+        const item = document.createElement("li");
+        item.append(button);
+        return item;
+      }),
+    );
     $("connection").textContent = health.reconnecting ? "Reconnecting…" : "Connected";
     $("connection").className = health.reconnecting ? "warn" : "good";
     $("bitrate").textContent = health.bitrateKbps ? `${(health.bitrateKbps / 1000).toFixed(1)} Mbit/s` : "…";

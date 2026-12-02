@@ -248,8 +248,31 @@ impl Director {
                 self.client.call("SetInputMute", json!({ "inputName": VIDEO_INPUT, "inputMuted": !want_audio }))?;
                 Ok(want_audio)
             }
+            // On Linux the sound is added by `sound_from_device` or
+            // `sound_from_app`, once it is known where the game's sound is.
+            Audio::GameSink { .. } | Audio::PipewireApp { .. } => {
+                Self::remove_input(&mut self.client, AUDIO_INPUT)?;
+                Ok(false)
+            }
             Audio::Unavailable { .. } => Ok(false),
         }
+    }
+
+    /// Records a sound device that holds the game's sound and nothing else
+    /// (`monitor` is the monitor of the sink `crate::sound` made).
+    pub fn sound_from_device(&mut self, monitor: &str) -> Result<(), ObsError> {
+        let Audio::GameSink { kind } = self.plan.audio.clone() else { return Ok(()) };
+        Self::remove_input(&mut self.client, AUDIO_INPUT)?;
+        Self::create_input(&mut self.client, AUDIO_INPUT, &kind, self.plan.sink_sound_settings(monitor))?;
+        Ok(())
+    }
+
+    /// Records one application through the PipeWire plugin, by its name.
+    pub fn sound_from_app(&mut self, app: &str) -> Result<(), ObsError> {
+        let Audio::PipewireApp { kind } = self.plan.audio.clone() else { return Ok(()) };
+        Self::remove_input(&mut self.client, AUDIO_INPUT)?;
+        Self::create_input(&mut self.client, AUDIO_INPUT, &kind, self.plan.app_sound_settings(app))?;
+        Ok(())
     }
 
     /// Starts the stream and waits until data is really leaving.
@@ -365,7 +388,7 @@ mod tests {
         let mut director = Director::prepare(connect(&obs), Os::Linux, None, &settings()).unwrap();
         let target = director.targets().unwrap().remove(0);
         let audio = director.capture(&target, true).unwrap();
-        assert!(!audio, "Linux has no per-application sound");
+        assert!(!audio, "on Linux the sound is added separately");
         director.start(Duration::from_secs(5)).unwrap();
 
         let state = obs.state();
@@ -406,6 +429,41 @@ mod tests {
 
         assert!(!director.capture(&target, false).unwrap());
         assert!(!obs.state().inputs.contains_key(AUDIO_INPUT));
+    }
+
+    #[test]
+    fn linux_records_the_games_own_sink_and_never_the_default_device() {
+        let obs = FakeObs::start(None);
+        let mut director = Director::prepare(connect(&obs), Os::Linux, None, &settings()).unwrap();
+        let target = director.targets().unwrap().remove(0);
+        director.capture(&target, true).unwrap();
+        director.sound_from_device("smashclips_game.monitor").unwrap();
+        let state = obs.state();
+        assert_eq!(state.inputs[AUDIO_INPUT].kind, "pulse_output_capture");
+        assert_eq!(state.inputs[AUDIO_INPUT].settings, json!({ "device_id": "smashclips_game.monitor" }));
+        // The plugin's way does nothing on an OBS without the plugin.
+        director.sound_from_app("factorio").unwrap();
+        assert_eq!(obs.state().inputs[AUDIO_INPUT].kind, "pulse_output_capture");
+        // Capturing again (another window) starts from no sound.
+        director.capture(&target, true).unwrap();
+        assert!(!obs.state().inputs.contains_key(AUDIO_INPUT));
+    }
+
+    #[test]
+    fn linux_with_the_plugin_records_the_application_by_name() {
+        let obs = FakeObs::start(None);
+        obs.change(|s| s.kinds.push("pipewire_audio_application_capture".into()));
+        let mut director = Director::prepare(connect(&obs), Os::Linux, None, &settings()).unwrap();
+        let target = director.targets().unwrap().remove(0);
+        director.capture(&target, true).unwrap();
+        director.sound_from_device("smashclips_game.monitor").unwrap();
+        assert!(!obs.state().inputs.contains_key(AUDIO_INPUT), "no device is recorded when the plugin is there");
+        director.sound_from_app("factorio").unwrap();
+        director.sound_from_app("Factorio.bin").unwrap();
+        let state = obs.state();
+        assert_eq!(state.inputs[AUDIO_INPUT].kind, "pipewire_audio_application_capture");
+        assert_eq!(state.inputs[AUDIO_INPUT].settings["TargetName"], "Factorio.bin");
+        assert_eq!(state.inputs[AUDIO_INPUT].settings["CaptureMode"], 0);
     }
 
     #[test]

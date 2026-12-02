@@ -12,8 +12,18 @@
 //! | Windows | `window_capture` (Windows Graphics Capture) | `wasapi_process_output_capture` |
 //! | macOS 13+ | `screen_capture`, window mode | the same input |
 //! | macOS 12 | `screen_capture`, window mode | none |
-//! | Linux, X11 | `xcomposite_input` | none |
-//! | Linux, Wayland only | `pipewire-window-capture-source` | none |
+//! | Linux, X11 | `xcomposite_input` | see below |
+//! | Linux, Wayland only | `pipewire-window-capture-source` | see below |
+//!
+//! OBS 33 on Linux has no input of its own for one application's sound, so
+//! there are two ways, picked from what OBS has:
+//!
+//! - `pipewire_audio_application_capture`, when the third-party plugin
+//!   obs-pipewire-audio-capture is installed: it records one application.
+//! - Otherwise `pulse_output_capture`, pointed at the monitor of a sink
+//!   that the companion makes and puts only the game on (`crate::sound`).
+//!   Its default device is the default sink's monitor, which is whole-system
+//!   sound, so the input is never created without a device.
 //!
 //! A warning for whoever changes this. `GetInputPropertiesListPropertyItems`
 //! crashes OBS when a list holds an item whose value is a null string
@@ -56,6 +66,12 @@ pub enum Audio {
     Separate { kind: String },
     /// The video input carries the application's sound itself (macOS 13+).
     WithVideo,
+    /// A second input that records a sound device which the companion fills
+    /// with the game's sound only (Linux; see `crate::sound`).
+    GameSink { kind: String },
+    /// A second input from the obs-pipewire-audio-capture plugin, which
+    /// records one application by name (Linux).
+    PipewireApp { kind: String },
     /// This OBS cannot capture one application's sound.
     Unavailable { why: String },
 }
@@ -115,9 +131,19 @@ pub fn plan(os: Os, kinds: &[String], macos_major: Option<u32>) -> Result<Captur
         Os::Linux => {
             // OBS 33 has no built-in way to capture one application's sound
             // on Linux: its only audio inputs are PulseAudio, ALSA, JACK and
-            // friends, which take devices. (The plugin that does it,
-            // obs-pipewire-audio-capture, is third-party.)
-            let audio = Audio::Unavailable { why: "OBS on Linux cannot capture one application's sound, so the feed has picture only.".into() };
+            // friends, which take devices. The plugin that does it is
+            // third-party (`src/pipewire-audio-capture-app.c` in
+            // github.com/dimtpap/obs-pipewire-audio-capture registers
+            // `pipewire_audio_application_capture`). Without it, OBS's own
+            // PulseAudio input (`plugins/linux-pulseaudio/pulse-input.c`)
+            // records a device the companion makes for the game.
+            let audio = if let Some(kind) = find_kind(kinds, "pipewire_audio_application_capture") {
+                Audio::PipewireApp { kind }
+            } else if let Some(kind) = find_kind(kinds, "pulse_output_capture") {
+                Audio::GameSink { kind }
+            } else {
+                Audio::Unavailable { why: "This OBS was built without PulseAudio, so it cannot record the game's sound and the feed has picture only.".into() }
+            };
             if let Some(video_kind) = find_kind(kinds, "xcomposite_input") {
                 // `plugins/linux-capture/xcomposite-input.c`.
                 return Ok(CapturePlan { os, video_kind, picker: Picker::List { property: "capture_window".into() }, audio });
@@ -166,6 +192,24 @@ impl CapturePlan {
     /// `window_capture` (`win-wasapi.cpp`: `window` and `priority`).
     pub fn audio_settings(&self, target: &Value) -> Value {
         json!({ "window": target, "priority": 2 })
+    }
+
+    /// Settings for `pulse_output_capture`: `device_id` is the name of a
+    /// PulseAudio source, here a sink's monitor (`pulse-input.c` lists
+    /// `monitor_source_name` for each sink). The default, `"default"`, is the
+    /// default sink's monitor and must never be used.
+    pub fn sink_sound_settings(&self, monitor: &str) -> Value {
+        json!({ "device_id": monitor })
+    }
+
+    /// Settings for the plugin's application capture, from
+    /// `pipewire-audio-capture-app.c` in obs-pipewire-audio-capture 1.2.2:
+    /// `CaptureMode` 0 is one application, `TargetName` is compared without
+    /// regard to case with the application's program name and its name,
+    /// `MatchPriorty` (spelled so) only orders the plugin's own list, and
+    /// `ExceptApp` would invert the choice into "everything but".
+    pub fn app_sound_settings(&self, app: &str) -> Value {
+        json!({ "CaptureMode": 0, "MatchPriorty": 0, "ExceptApp": false, "TargetName": app })
     }
 
     /// Whether one application's sound can be sent at all.
@@ -266,13 +310,29 @@ mod tests {
     }
 
     #[test]
-    fn linux_on_x11_lists_windows_and_has_no_sound() {
-        let plan = plan(Os::Linux, &kinds(&["xshm_input_v2", "xcomposite_input", "pulse_output_capture", "pipewire-screen-capture-source"]), None).unwrap();
+    fn linux_on_x11_lists_windows_and_records_a_sink_made_for_the_game() {
+        let plan = plan(Os::Linux, &kinds(&["xshm_input_v2", "xcomposite_input", "pulse_input_capture", "pulse_output_capture", "pipewire-screen-capture-source"]), None).unwrap();
         assert_eq!(plan.video_kind, "xcomposite_input");
         assert_eq!(plan.picker, Picker::List { property: "capture_window".into() });
-        assert!(plan.audio_note().unwrap().contains("picture only"));
+        assert_eq!(plan.audio, Audio::GameSink { kind: "pulse_output_capture".into() });
+        assert_eq!(plan.audio_note(), None);
+        // Always a named device: the default one is whole-system sound.
+        assert_eq!(plan.sink_sound_settings("smashclips_game.monitor"), json!({ "device_id": "smashclips_game.monitor" }));
         // Never empty: an empty window makes OBS list an item that crashes it.
         assert_eq!(plan.idle_settings(), json!({ "capture_window": NO_WINDOW_YET }));
+    }
+
+    #[test]
+    fn linux_with_the_pipewire_plugin_records_the_application_itself() {
+        let plan = plan(Os::Linux, &kinds(&["xcomposite_input", "pulse_output_capture", "pipewire_audio_input_capture", "pipewire_audio_output_capture", "pipewire_audio_application_capture"]), None).unwrap();
+        assert_eq!(plan.audio, Audio::PipewireApp { kind: "pipewire_audio_application_capture".into() });
+        assert_eq!(plan.app_sound_settings("factorio"), json!({ "CaptureMode": 0, "MatchPriorty": 0, "ExceptApp": false, "TargetName": "factorio" }));
+    }
+
+    #[test]
+    fn linux_without_pulseaudio_in_obs_has_picture_only() {
+        let plan = plan(Os::Linux, &kinds(&["xcomposite_input", "alsa_input_capture"]), None).unwrap();
+        assert!(plan.audio_note().unwrap().contains("picture only"));
     }
 
     #[test]

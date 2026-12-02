@@ -136,6 +136,7 @@ pub mod fake {
     use std::sync::{Arc, Mutex};
 
     type OnStart = Box<dyn Fn(&Launch) -> io::Result<u32> + Send>;
+    type OnRun = Box<dyn Fn(&str) -> Option<Ran> + Send>;
 
     pub struct FakeSystem {
         os: Os,
@@ -148,6 +149,7 @@ pub mod fake {
         /// Every program that was started.
         pub started: Arc<Mutex<Vec<Launch>>>,
         on_start: Option<OnStart>,
+        on_run: Option<OnRun>,
     }
 
     /// Paths are compared with forward slashes, so Windows paths can be
@@ -167,6 +169,7 @@ pub mod fake {
                 ran: Arc::default(),
                 started: Arc::default(),
                 on_start: None,
+                on_run: None,
             }
         }
 
@@ -188,6 +191,14 @@ pub mod fake {
         /// The answer to a helper command, given as the whole command line.
         pub fn with_run(mut self, line: &str, ok: bool, out: &str) -> Self {
             self.runs.insert(line.into(), Ran { ok, out: out.into() });
+            self
+        }
+
+        /// Answers helper commands with a function of the whole command
+        /// line, for helpers whose answers change (a pretend sound server).
+        /// Lines it answers `None` to fall through to [`Self::with_run`].
+        pub fn on_run(mut self, f: impl Fn(&str) -> Option<Ran> + Send + 'static) -> Self {
+            self.on_run = Some(Box::new(f));
             self
         }
 
@@ -218,7 +229,7 @@ pub mod fake {
         fn run(&self, program: &str, args: &[&str]) -> Option<Ran> {
             let line = std::iter::once(program).chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
             self.ran.lock().unwrap().push(line.clone());
-            self.runs.get(&line).cloned()
+            self.on_run.as_ref().and_then(|f| f(&line)).or_else(|| self.runs.get(&line).cloned())
         }
 
         fn start(&self, launch: &Launch) -> io::Result<u32> {

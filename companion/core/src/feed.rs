@@ -14,17 +14,19 @@
 //!
 //! The site is asked nothing until the person has approved it. Once the
 //! code has been traded in, every way out tells the site the feed is over
-//! (unless the site said so first) and puts OBS back as it was.
+//! (unless the site said so first), puts OBS back as it was, and on Linux
+//! puts the game's sound back where it was playing ([`crate::sound`]).
 
 use crate::approvals::{companion_dir, Approvals};
 use crate::link::{parse_link, FeedLink};
-use crate::obs::capture::Target;
+use crate::obs::capture::{Audio, Target};
 use crate::obs::director::{Director, Health, ObsError};
 use crate::obs::files::{self, Selection, StreamSettings};
 use crate::obs::install::{self, ObsInstall};
 use crate::obs::ws::{ObsClient, WsError};
 use crate::obs::{wsconfig, Version};
 use crate::site::{CompanionFeed, FeedState, SiteClient, SiteError};
+use crate::sound::{self, Game, Router};
 use crate::system::{Os, System};
 use serde::Serialize;
 use serde_json::Value;
@@ -67,8 +69,13 @@ pub enum Input {
     Confirm(bool),
     /// Look again for windows.
     Refresh,
-    /// Capture this (a `value` from the list) and go live.
-    Pick { value: Value, audio: bool },
+    /// Capture this (a `value` from the list) and go live. `sound_app`
+    /// names the application whose sound to send, for when it should not be
+    /// worked out from the window (Linux only; see [`Input::SoundApp`]).
+    Pick { value: Value, audio: bool, sound_app: Option<String> },
+    /// While live on Linux: send this application's sound, a name from the
+    /// status's `sound_apps`. For when the game's sound was not found.
+    SoundApp(String),
     /// Stop the feed, or cancel before it started.
     Stop,
     /// Time passed. Sent every couple of seconds.
@@ -116,7 +123,10 @@ pub enum Status {
     ConfirmSite { host: String, origin: String },
     Working { step: Step, feed: Option<FeedInfo> },
     Choose { feed: FeedInfo, targets: Vec<Target>, audio_note: Option<String> },
-    Live { feed: FeedInfo, target: String, audio: bool, health: Health },
+    /// `audio` is whether the game's sound is being sent right now. When it
+    /// was wanted and is not, `audio_note` says why, and `sound_apps` lists
+    /// the applications playing sound for the person to pick the game from.
+    Live { feed: FeedInfo, target: String, audio: bool, audio_note: Option<String>, sound_apps: Vec<String>, health: Health },
     Ended { reason: EndReason, message: String },
     Failed { message: String },
 }
@@ -129,6 +139,20 @@ struct ObsRun {
     started: Option<(u32, Selection)>,
 }
 
+/// How the game's sound gets into OBS during one feed.
+enum GameSound {
+    /// Nothing to look after: OBS records the application itself (Windows,
+    /// macOS), or no sound is sent, with the reason if it was wanted.
+    Settled { on: bool, note: Option<String> },
+    /// Linux: the game plays into a sink of ours, which OBS records.
+    Routed(Router),
+    /// Linux with the PipeWire plugin: OBS records the application by name,
+    /// once the game is playing and its name is known.
+    Plugin { game: Game, app: Option<String> },
+}
+
+const SOUND_NOT_FOUND: &str = "No sound from this window was found yet, so the feed has picture only for now. If the game is making sound, pick it here.";
+
 struct Session {
     site: SiteClient,
     feed: CompanionFeed,
@@ -136,13 +160,78 @@ struct Session {
     director: Director,
     obs: ObsRun,
     last_site_poll: Instant,
+    /// Why this machine cannot send the game's sound, if it cannot.
+    no_sound: Option<String>,
+    sound: GameSound,
+}
+
+impl Session {
+    /// One look at the game's sound: whether it is being sent, why not, and
+    /// which applications could be picked instead. On Linux this is also
+    /// what moves a stream the game has just opened.
+    fn tend_sound(&mut self, sys: &dyn System) -> (bool, Option<String>, Vec<String>) {
+        match &mut self.sound {
+            GameSound::Settled { on, note } => (*on, note.clone(), Vec::new()),
+            GameSound::Routed(router) => match router.refresh(sys) {
+                heard if heard.streams > 0 => (true, None, Vec::new()),
+                heard => (false, Some(SOUND_NOT_FOUND.into()), heard.apps),
+            },
+            GameSound::Plugin { app: Some(_), .. } => (true, None, Vec::new()),
+            GameSound::Plugin { game, app } => {
+                let (found, apps) = sound::find(sys, game);
+                match found {
+                    Some(name) if self.director.sound_from_app(&name).is_ok() => {
+                        *app = Some(name);
+                        (true, None, Vec::new())
+                    }
+                    _ => (false, Some(SOUND_NOT_FOUND.into()), apps),
+                }
+            }
+        }
+    }
+
+    /// Points the capture at the window, sets up the game's sound, and
+    /// starts the stream.
+    fn put_on_air(&mut self, sys: &dyn System, target: &Target, audio: bool, sound_app: Option<String>, patience: Duration) -> Result<(), ObsError> {
+        let own = self.director.capture(target, audio)?;
+        let linux = matches!(self.director.plan().audio, Audio::GameSink { .. } | Audio::PipewireApp { .. });
+        if !linux || !audio {
+            self.sound = GameSound::Settled { on: own, note: None };
+        } else if let Some(why) = self.no_sound.clone() {
+            self.sound = GameSound::Settled { on: false, note: Some(why) };
+        } else {
+            let game = sound_app.map(Game::App).unwrap_or_else(|| Game::of_window(sys, &target.value));
+            if matches!(self.director.plan().audio, Audio::PipewireApp { .. }) {
+                self.sound = GameSound::Plugin { game, app: None };
+                // If the game is already playing, its sound is there from the first frame.
+                self.tend_sound(sys);
+            } else {
+                match Router::start(sys, game) {
+                    Ok(router) => {
+                        // Kept before OBS is asked, so that every way out undoes it.
+                        self.sound = GameSound::Routed(router);
+                        self.director.sound_from_device(&sound::monitor())?;
+                    }
+                    Err(why) => self.sound = GameSound::Settled { on: false, note: Some(why) },
+                }
+            }
+        }
+        self.director.start(patience)
+    }
+
+    /// Puts the game's sound back where it was playing.
+    fn release_sound(&mut self, sys: &dyn System) {
+        if let GameSound::Routed(router) = std::mem::replace(&mut self.sound, GameSound::Settled { on: false, note: None }) {
+            router.stop(sys);
+        }
+    }
 }
 
 enum State {
     Idle,
     Confirming(FeedLink),
     Choosing(Box<Session>, Vec<Target>),
-    Live(Box<Session>, String, bool),
+    Live(Box<Session>, String),
 }
 
 pub struct Machine {
@@ -152,12 +241,22 @@ pub struct Machine {
     state: State,
     status: Status,
     listener: Box<dyn FnMut(&Status) + Send>,
+    recovered: Vec<String>,
 }
 
 impl Machine {
     pub fn new(sys: Box<dyn System>, options: Options, listener: impl FnMut(&Status) + Send + 'static) -> Machine {
         let approvals = Approvals::in_dir(&companion_dir(sys.as_ref()));
-        Machine { sys, approvals, options, state: State::Idle, status: Status::Idle, listener: Box::new(listener) }
+        // A run that crashed while live left the game on a sound device of
+        // ours. Put that right before anything else.
+        let recovered = if sys.os() == Os::Linux { sound::clean_up(sys.as_ref()) } else { Vec::new() };
+        Machine { sys, approvals, options, state: State::Idle, status: Status::Idle, listener: Box::new(listener), recovered }
+    }
+
+    /// What was put right at start-up after a run that crashed, in words.
+    /// Empty when there was nothing.
+    pub fn recovered(&self) -> &[String] {
+        &self.recovered
     }
 
     pub fn status(&self) -> &Status {
@@ -188,17 +287,25 @@ impl Machine {
                 Ok(targets) => self.choose(session, targets),
                 Err(error) => self.lost_obs(session, error, targets),
             },
-            (State::Choosing(session, targets), Input::Pick { value, audio }) => match targets.iter().find(|t| t.value == value).cloned() {
-                Some(target) => self.go_live(session, target, audio),
+            (State::Choosing(session, targets), Input::Pick { value, audio, sound_app }) => match targets.iter().find(|t| t.value == value).cloned() {
+                Some(target) => self.go_live(session, target, audio, sound_app),
                 // Not something OBS listed: ignore it.
                 None => State::Choosing(session, targets),
             },
-            (State::Choosing(session, _) | State::Live(session, _, _), Input::Stop) => self.stop(session),
+            (State::Choosing(session, _) | State::Live(session, _), Input::Stop) => self.stop(session),
             (State::Choosing(mut session, targets), Input::Tick) => match self.night_over(&mut session) {
                 true => self.end(session, EndReason::NightOver, false),
                 false => State::Choosing(session, targets),
             },
-            (State::Live(session, target, audio), Input::Tick) => self.watch(session, target, audio),
+            (State::Live(session, target), Input::Tick) => self.watch(session, target),
+            (State::Live(mut session, target), Input::SoundApp(name)) => {
+                match &mut session.sound {
+                    GameSound::Routed(router) => router.game = Game::App(name),
+                    GameSound::Plugin { game, app } => (*game, *app) = (Game::App(name), None),
+                    GameSound::Settled { .. } => {}
+                }
+                self.watch(session, target)
+            }
             (state, _) => state,
         };
         &self.status
@@ -239,7 +346,10 @@ impl Machine {
                 return self.fail(message);
             }
         };
-        let mut session = Box::new(Session { site, feed, info, director, obs, last_site_poll: Instant::now() });
+        // Whether this machine can get at the game's sound, asked once.
+        let no_sound = matches!(director.plan().audio, Audio::GameSink { .. }).then(|| sound::unavailable(self.sys.as_ref())).flatten();
+        let sound = GameSound::Settled { on: false, note: None };
+        let mut session = Box::new(Session { site, feed, info, director, obs, last_site_poll: Instant::now(), no_sound, sound });
         match session.director.targets() {
             Ok(targets) => self.choose(session, targets),
             Err(error) => self.lost_obs(session, error, Vec::new()),
@@ -247,7 +357,7 @@ impl Machine {
     }
 
     fn choose(&mut self, session: Box<Session>, targets: Vec<Target>) -> State {
-        let audio_note = session.director.plan().audio_note().map(str::to_string);
+        let audio_note = session.director.plan().audio_note().map(str::to_string).or_else(|| session.no_sound.clone());
         self.show(Status::Choose { feed: session.info.clone(), targets: targets.clone(), audio_note });
         State::Choosing(session, targets)
     }
@@ -311,13 +421,13 @@ impl Machine {
         }
     }
 
-    fn go_live(&mut self, mut session: Box<Session>, target: Target, audio: bool) -> State {
+    fn go_live(&mut self, mut session: Box<Session>, target: Target, audio: bool, sound_app: Option<String>) -> State {
         self.show(Status::Working { step: Step::GoingLive, feed: Some(session.info.clone()) });
-        let started = session.director.capture(&target, audio).and_then(|audio| session.director.start(self.options.live_patience).map(|()| audio));
-        match started {
-            Ok(audio) => {
-                self.show(Status::Live { feed: session.info.clone(), target: target.label.clone(), audio, health: Health { connected: true, ..Health::default() } });
-                State::Live(session, target.label, audio)
+        match session.put_on_air(self.sys.as_ref(), &target, audio, sound_app, self.options.live_patience) {
+            Ok(()) => {
+                let (audio, audio_note, sound_apps) = session.tend_sound(self.sys.as_ref());
+                self.show(Status::Live { feed: session.info.clone(), target: target.label.clone(), audio, audio_note, sound_apps, health: Health { connected: true, ..Health::default() } });
+                State::Live(session, target.label)
             }
             Err(error) => {
                 let message = error.to_string();
@@ -327,9 +437,9 @@ impl Machine {
         }
     }
 
-    /// One look at a live feed: is OBS still sending, and is the night
-    /// still on.
-    fn watch(&mut self, mut session: Box<Session>, target: String, audio: bool) -> State {
+    /// One look at a live feed: is OBS still sending, is the night still
+    /// on, and has the game opened a new sound stream.
+    fn watch(&mut self, mut session: Box<Session>, target: String) -> State {
         let health = match session.director.health() {
             Ok(Some(health)) => health,
             Ok(None) => return self.end(session, EndReason::StreamLost, true),
@@ -338,8 +448,9 @@ impl Machine {
         if self.night_over(&mut session) {
             return self.end(session, EndReason::NightOver, false);
         }
-        self.show(Status::Live { feed: session.info.clone(), target: target.clone(), audio, health });
-        State::Live(session, target, audio)
+        let (audio, audio_note, sound_apps) = session.tend_sound(self.sys.as_ref());
+        self.show(Status::Live { feed: session.info.clone(), target: target.clone(), audio, audio_note, sound_apps, health });
+        State::Live(session, target)
     }
 
     /// Asks the site, when it is time to, whether the night has ended. A
@@ -376,10 +487,12 @@ impl Machine {
         self.fail(message)
     }
 
-    /// Every way out of a session comes through here: stop the stream, tell
-    /// the site (unless it told us), and give OBS back.
+    /// Every way out of a session comes through here: stop the stream, put
+    /// the game's sound back, tell the site (unless it told us), and give
+    /// OBS back.
     fn leave(&mut self, mut session: Box<Session>, tell_site: bool) {
         let _ = session.director.stop_stream();
+        session.release_sound(self.sys.as_ref());
         if tell_site {
             let _ = session.site.end(&session.feed.feed_token);
         }
@@ -440,6 +553,8 @@ pub fn spawn(mut machine: Machine, tick: Duration) -> Handle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::obs::capture::AUDIO_INPUT;
+    use crate::sound::fake::FakePulse;
     use crate::system::fake::FakeSystem;
     use crate::testkit::{free_port, temp_dir, FakeObs, FakeSite};
     use serde_json::json;
@@ -516,7 +631,7 @@ mod tests {
 
         fn pick_first(&mut self) -> Status {
             let Status::Choose { targets, .. } = self.machine.status().clone() else { panic!("not choosing: {:?}", self.machine.status()) };
-            self.machine.handle(Input::Pick { value: targets[0].value.clone(), audio: true }).clone()
+            self.machine.handle(Input::Pick { value: targets[0].value.clone(), audio: true, sound_app: None }).clone()
         }
     }
 
@@ -550,7 +665,8 @@ mod tests {
         let Status::Choose { feed, targets, audio_note } = status else { panic!("{status:?}") };
         assert_eq!(feed, FeedInfo { label: "Factorio".into(), owner_name: "Sam".into(), site_host: format!("127.0.0.1:{}", world.site.port()) });
         assert_eq!(targets.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(), ["Factorio", "Terminal"]);
-        assert!(audio_note.is_some());
+        // This pretend machine has no `pactl`, which is said before choosing.
+        assert!(audio_note.unwrap().contains("pactl"));
         assert_eq!(world.steps(), [Step::Claiming, Step::FindingObs, Step::StartingObs, Step::Preparing]);
 
         // OBS was started on our profile, out of the way, and not streaming.
@@ -564,7 +680,7 @@ mod tests {
         assert_eq!(world.obs().starts, 0);
 
         let status = world.pick_first();
-        assert!(matches!(&status, Status::Live { target, audio: false, .. } if target == "Factorio"), "{status:?}");
+        assert!(matches!(&status, Status::Live { target, audio: false, audio_note: Some(note), .. } if target == "Factorio" && note.contains("pactl")), "{status:?}");
         assert_eq!(world.obs().starts, 1);
         assert!(world.obs().streaming);
 
@@ -654,7 +770,7 @@ mod tests {
         let mut world = world();
         world.approve_site();
         world.machine.handle(Input::Link(world.site.link()));
-        let status = world.machine.handle(Input::Pick { value: json!("1\r\nMy bank\r\nfirefox"), audio: true }).clone();
+        let status = world.machine.handle(Input::Pick { value: json!("1\r\nMy bank\r\nfirefox"), audio: true, sound_app: None }).clone();
         assert!(matches!(status, Status::Choose { .. }));
         assert_eq!(world.obs().starts, 0);
     }
@@ -721,7 +837,7 @@ mod tests {
 
         let status = machine.handle(Input::Link(site.link())).clone();
         let Status::Choose { targets, .. } = status else { panic!("{status:?}") };
-        machine.handle(Input::Pick { value: targets[0].value.clone(), audio: false });
+        machine.handle(Input::Pick { value: targets[0].value.clone(), audio: false, sound_app: None });
         assert!(obs.state().streaming);
         // The new key reached OBS over the WebSocket.
         assert_eq!(obs.state().service.unwrap()["streamServiceSettings"]["bearer_token"], site.state().stream_key);
@@ -749,16 +865,208 @@ mod tests {
         assert!(matches!(status, Status::Live { .. }));
     }
 
+    /// The world, with a sound server that has the game (the window
+    /// "Factorio", process 500) and a browser playing.
+    fn world_with_sound(obs_setup: impl Fn(&FakeObs) + Send + 'static) -> (World, FakePulse, u32, u32) {
+        let pulse = FakePulse::new();
+        let game = pulse.play("Factorio", "factorio", 500);
+        let browser = pulse.play("Firefox", "firefox", 600);
+        let on = pulse.clone();
+        let world = world_with(move |sys| on.on(sys).with_run("xprop -id 4194311 _NET_WM_PID", true, "_NET_WM_PID(CARDINAL) = 500\n"), obs_setup);
+        world.approve_site();
+        (world, pulse, game, browser)
+    }
+
+    #[test]
+    fn on_linux_the_games_sound_goes_out_through_a_sink_of_its_own_and_comes_back() {
+        let (mut world, pulse, game, browser) = world_with_sound(|_| {});
+        let status = world.machine.handle(Input::Link(world.site.link())).clone();
+        assert!(matches!(&status, Status::Choose { audio_note: None, .. }), "{status:?}");
+        // Nothing is touched before the person has picked a window.
+        assert!(pulse.modules().is_empty());
+
+        let status = world.pick_first();
+        assert!(matches!(&status, Status::Live { audio: true, audio_note: None, sound_apps, .. } if sound_apps.is_empty()), "{status:?}");
+        assert_eq!(pulse.sink_of(game), sound::SINK);
+        assert_eq!(pulse.sink_of(browser), "speakers");
+        // OBS records our sink's monitor and nothing else.
+        let obs = world.obs();
+        assert_eq!(obs.inputs[AUDIO_INPUT].kind, "pulse_output_capture");
+        assert_eq!(obs.inputs[AUDIO_INPUT].settings, json!({ "device_id": "smashclips_game.monitor" }));
+        assert!(obs.streaming);
+
+        // A new level: the game opens another stream, and the next tick moves it.
+        let second = pulse.play("Factorio", "factorio", 500);
+        world.machine.handle(Input::Tick);
+        assert_eq!(pulse.sink_of(second), sound::SINK);
+
+        world.machine.handle(Input::Stop);
+        assert_eq!((pulse.sink_of(game), pulse.sink_of(second), pulse.sink_of(browser)), ("speakers".into(), "speakers".into(), "speakers".into()));
+        assert!(pulse.modules().is_empty() && !pulse.has_sink());
+    }
+
+    #[test]
+    fn sound_can_be_left_out_and_then_nothing_is_routed() {
+        let (mut world, pulse, game, _) = world_with_sound(|_| {});
+        world.machine.handle(Input::Link(world.site.link()));
+        let Status::Choose { targets, .. } = world.machine.status().clone() else { panic!() };
+        let status = world.machine.handle(Input::Pick { value: targets[0].value.clone(), audio: false, sound_app: None }).clone();
+        assert!(matches!(&status, Status::Live { audio: false, audio_note: None, .. }), "{status:?}");
+        assert_eq!(pulse.sink_of(game), "speakers");
+        assert!(pulse.modules().is_empty());
+        assert!(!world.obs().inputs.contains_key(AUDIO_INPUT));
+    }
+
+    #[test]
+    fn a_game_that_is_not_found_goes_live_silent_until_the_person_picks_it() {
+        let (mut world, pulse, _, browser) = world_with_sound(|_| {});
+        // The game's sound comes from a program nothing ties to the window.
+        let odd = pulse.play("wine64-preloader", "wine64-preloader", 900);
+        pulse.change(|s| s.streams.retain(|stream| stream.index == odd || stream.index == browser));
+        world.machine.handle(Input::Link(world.site.link()));
+        let status = world.pick_first();
+        let Status::Live { audio, audio_note, sound_apps, .. } = status else { panic!("{status:?}") };
+        assert!(!audio);
+        assert!(audio_note.unwrap().contains("picture only for now"));
+        assert_eq!(sound_apps, ["Firefox", "wine64-preloader"]);
+        assert_eq!(pulse.sink_of(odd), "speakers");
+
+        let status = world.machine.handle(Input::SoundApp("wine64-preloader".into())).clone();
+        assert!(matches!(&status, Status::Live { audio: true, audio_note: None, .. }), "{status:?}");
+        assert_eq!(pulse.sink_of(odd), sound::SINK);
+        assert_eq!(pulse.sink_of(browser), "speakers");
+        world.machine.handle(Input::Stop);
+        assert_eq!(pulse.sink_of(odd), "speakers");
+    }
+
+    #[test]
+    fn the_sound_application_can_be_named_when_picking_the_window() {
+        let (mut world, pulse, game, browser) = world_with_sound(|_| {});
+        world.machine.handle(Input::Link(world.site.link()));
+        let Status::Choose { targets, .. } = world.machine.status().clone() else { panic!() };
+        // The second window is a terminal with no sound of its own.
+        let status = world.machine.handle(Input::Pick { value: targets[1].value.clone(), audio: true, sound_app: Some("factorio".into()) }).clone();
+        assert!(matches!(&status, Status::Live { audio: true, .. }), "{status:?}");
+        assert_eq!(pulse.sink_of(game), sound::SINK);
+        assert_eq!(pulse.sink_of(browser), "speakers");
+    }
+
+    #[test]
+    fn every_way_out_puts_the_sound_back() {
+        // The stream never starts.
+        let (mut world, pulse, game, _) = world_with_sound(|obs| obs.change(|s| s.stream_fails = true));
+        world.machine.handle(Input::Link(world.site.link()));
+        assert!(matches!(world.pick_first(), Status::Failed { .. }));
+        assert_eq!(pulse.sink_of(game), "speakers");
+        assert!(pulse.modules().is_empty());
+
+        // OBS is closed while live.
+        let (mut world, pulse, game, _) = world_with_sound(|_| {});
+        world.machine.handle(Input::Link(world.site.link()));
+        world.pick_first();
+        assert_eq!(pulse.sink_of(game), sound::SINK);
+        world.obs.lock().unwrap().as_ref().unwrap().quit();
+        assert!(matches!(world.machine.handle(Input::Tick), Status::Ended { reason: EndReason::ObsClosed, .. }));
+        assert_eq!(pulse.sink_of(game), "speakers");
+        assert!(pulse.modules().is_empty());
+
+        // The night ends.
+        let (mut world, pulse, game, _) = world_with_sound(|_| {});
+        world.machine.handle(Input::Link(world.site.link()));
+        world.pick_first();
+        world.site.end_the_night();
+        assert!(matches!(world.machine.handle(Input::Tick), Status::Ended { reason: EndReason::NightOver, .. }));
+        assert_eq!(pulse.sink_of(game), "speakers");
+        assert!(pulse.modules().is_empty());
+
+        // The companion's window is closed: the thread is dropped while live.
+        let (world, pulse, game, _) = world_with_sound(|_| {});
+        let (site, statuses) = (world.site.clone(), world.statuses.clone());
+        let handle = spawn(world.machine, Duration::from_millis(20));
+        handle.send(Input::Link(site.link()));
+        let wait_for = |what: &dyn Fn(&Status) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !statuses.lock().unwrap().iter().any(what) {
+                assert!(Instant::now() < deadline, "never happened: {:?}", statuses.lock().unwrap().last());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(&|s| matches!(s, Status::Choose { .. }));
+        handle.send(Input::Pick { value: json!("4194311\r\nFactorio\r\nfactorio"), audio: true, sound_app: None });
+        wait_for(&|s| matches!(s, Status::Live { audio: true, .. }));
+        assert_eq!(pulse.sink_of(game), sound::SINK);
+        drop(handle);
+        assert_eq!(pulse.sink_of(game), "speakers");
+        assert!(pulse.modules().is_empty());
+    }
+
+    #[test]
+    fn a_crashed_runs_sound_device_is_removed_when_the_companion_starts() {
+        let (world, pulse, game, browser) = world_with_sound(|_| {});
+        drop(world);
+        // What a crash while live leaves: the sink, the loopback, the game on the sink.
+        let home = temp_dir("feed-crash");
+        let sys = pulse.on(system(&home));
+        std::mem::forget(Router::start(&sys, Game::App("factorio".into())).unwrap());
+        assert_eq!(pulse.sink_of(game), sound::SINK);
+
+        let machine = Machine::new(Box::new(pulse.on(system(&home))), fast(), |_| {});
+        assert_eq!(machine.recovered().len(), 2, "{:?}", machine.recovered());
+        assert_eq!(pulse.sink_of(game), "speakers");
+        assert_eq!(pulse.sink_of(browser), "speakers");
+        assert!(pulse.modules().is_empty() && !pulse.has_sink());
+        // A start with nothing left over says nothing.
+        assert!(Machine::new(Box::new(pulse.on(system(&home))), fast(), |_| {}).recovered().is_empty());
+    }
+
+    #[test]
+    fn with_the_pipewire_plugin_obs_records_the_application_and_nothing_is_moved() {
+        let (mut world, pulse, game, _) = world_with_sound(|obs| obs.change(|s| s.kinds.push("pipewire_audio_application_capture".into())));
+        // The game is not playing yet when the feed starts.
+        pulse.close(game);
+        world.machine.handle(Input::Link(world.site.link()));
+        let status = world.pick_first();
+        assert!(matches!(&status, Status::Live { audio: false, sound_apps, .. } if sound_apps == &["Firefox"]), "{status:?}");
+        assert!(!world.obs().inputs.contains_key(AUDIO_INPUT));
+        assert!(world.obs().streaming);
+
+        let game = pulse.play_native("Factorio", "factorio.bin", 500);
+        let status = world.machine.handle(Input::Tick).clone();
+        assert!(matches!(&status, Status::Live { audio: true, audio_note: None, .. }), "{status:?}");
+        let obs = world.obs();
+        assert_eq!(obs.inputs[AUDIO_INPUT].kind, "pipewire_audio_application_capture");
+        assert_eq!(obs.inputs[AUDIO_INPUT].settings["TargetName"], "factorio.bin");
+        assert!(obs.inputs.values().all(|input| input.kind != "pulse_output_capture"));
+        assert_eq!(pulse.sink_of(game), "speakers");
+        assert!(pulse.modules().is_empty());
+        world.machine.handle(Input::Stop);
+        assert!(!world.ran.lock().unwrap().iter().any(|line| line.contains("load-module") || line.contains("move-sink-input")));
+    }
+
+    #[test]
+    fn windows_and_macos_never_ask_for_pactl() {
+        let home = temp_dir("feed-windows");
+        let sys = FakeSystem::new(Os::Windows).with_env("SMASHCLIPS_COMPANION_DIR", &home.to_string_lossy());
+        let ran = sys.ran.clone();
+        let machine = Machine::new(Box::new(sys), fast(), |_| {});
+        assert!(machine.recovered().is_empty());
+        assert!(ran.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn statuses_serialize_for_the_window() {
         let status = Status::Live {
             feed: FeedInfo { label: "Factorio".into(), owner_name: "Sam".into(), site_host: "clips.example.com".into() },
             target: "Factorio".into(),
-            audio: true,
+            audio: false,
+            audio_note: Some("why".into()),
+            sound_apps: vec!["Firefox".into()],
             health: Health { connected: true, reconnecting: false, bitrate_kbps: 7950, dropped_frames: 2, total_frames: 600, seconds: 10 },
         };
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["phase"], "live");
+        assert_eq!(value["audioNote"], "why");
+        assert_eq!(value["soundApps"], json!(["Firefox"]));
         assert_eq!(value["feed"]["ownerName"], "Sam");
         assert_eq!(value["health"]["bitrateKbps"], 7950);
         assert_eq!(serde_json::to_value(Status::Working { step: Step::StartingObs, feed: None }).unwrap(), json!({ "phase": "working", "step": "startingObs", "feed": null }));
@@ -781,7 +1089,7 @@ mod tests {
             }
         };
         wait_for(&|s| matches!(s, Status::Choose { .. }));
-        handle.send(Input::Pick { value: json!("4194311\r\nFactorio\r\nfactorio"), audio: false });
+        handle.send(Input::Pick { value: json!("4194311\r\nFactorio\r\nfactorio"), audio: false, sound_app: None });
         wait_for(&|s| matches!(s, Status::Live { health, .. } if health.bitrate_kbps > 0));
         handle.finish();
         assert!(!obs.lock().unwrap().as_ref().unwrap().state().streaming);

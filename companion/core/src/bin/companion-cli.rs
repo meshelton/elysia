@@ -3,7 +3,9 @@
 //!
 //! ```text
 //! companion-cli find-obs [--obs PATH]
-//! companion-cli go-live --link LINK [--window TEXT] [--yes] [--no-audio]
+//! companion-cli sound
+//! companion-cli go-live --link LINK [--window TEXT] [--yes]
+//!                       [--no-audio | --audio-app NAME]
 //!                       [--obs PATH] [--for SECONDS] [--live-timeout SECONDS]
 //! ```
 //!
@@ -11,19 +13,28 @@
 //! given, captures the first window whose name contains `--window` (or asks
 //! which), and stays live until Enter is pressed, `--for` runs out, the
 //! night ends or OBS closes.
+//!
+//! The game's sound is sent with the picture unless `--no-audio` is given.
+//! On Linux the companion works out which application that is from the
+//! window; `--audio-app` names it instead (a name from `companion-cli
+//! sound`), and while live a number and Enter picks one from the list shown.
+//!
+//! `sound` (Linux) lists the applications playing sound, after putting
+//! right whatever a run that crashed left behind, as every start does.
 
 use companion_core::feed::{spawn, Input, Machine, Options, Status};
 use companion_core::link::looks_like_link;
 use companion_core::obs::install::{find_obs, launch_command, obs_dirs, obs_is_running};
 use companion_core::obs::wsconfig;
-use companion_core::system::{RealSystem, System};
+use companion_core::sound;
+use companion_core::system::{Os, RealSystem, System};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage:\n  companion-cli find-obs [--obs PATH]\n  companion-cli go-live --link LINK [--window TEXT] [--yes] [--no-audio] [--obs PATH] [--for SECONDS] [--live-timeout SECONDS]";
+const USAGE: &str = "usage:\n  companion-cli find-obs [--obs PATH]\n  companion-cli sound\n  companion-cli go-live --link LINK [--window TEXT] [--yes] [--no-audio | --audio-app NAME] [--obs PATH] [--for SECONDS] [--live-timeout SECONDS]";
 
 struct Args {
     command: String,
@@ -31,6 +42,7 @@ struct Args {
     window: Option<String>,
     yes: bool,
     audio: bool,
+    audio_app: Option<String>,
     obs: Option<PathBuf>,
     run_for: Option<Duration>,
     live_timeout: Option<Duration>,
@@ -39,7 +51,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut words = std::env::args().skip(1);
     let command = words.next().ok_or("no command given")?;
-    let mut args = Args { command, link: None, window: None, yes: false, audio: true, obs: None, run_for: None, live_timeout: None };
+    let mut args = Args { command, link: None, window: None, yes: false, audio: true, audio_app: None, obs: None, run_for: None, live_timeout: None };
     while let Some(word) = words.next() {
         let mut value = |name: &str| words.next().ok_or(format!("{name} needs a value"));
         let seconds = |text: String| text.parse::<u64>().map(Duration::from_secs).map_err(|_| format!("{text} is not a number of seconds"));
@@ -51,6 +63,7 @@ fn parse_args() -> Result<Args, String> {
             "--live-timeout" => args.live_timeout = Some(seconds(value("--live-timeout")?)?),
             "--yes" => args.yes = true,
             "--no-audio" => args.audio = false,
+            "--audio-app" => args.audio_app = Some(value("--audio-app")?),
             link if looks_like_link(link) => args.link = Some(link.to_string()),
             other => return Err(format!("unknown argument {other}")),
         }
@@ -68,6 +81,7 @@ fn main() -> ExitCode {
     };
     match args.command.as_str() {
         "find-obs" => find(&args),
+        "sound" => sound_now(),
         "go-live" => go_live(args),
         _ => {
             eprintln!("{USAGE}");
@@ -102,6 +116,29 @@ fn find(args: &Args) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Says which applications are playing sound, after the clean-up that
+/// every start of the companion does.
+fn sound_now() -> ExitCode {
+    let sys = RealSystem;
+    if sys.os() != Os::Linux {
+        println!("On this system OBS captures the game's sound by itself; there is nothing to list.");
+        return ExitCode::SUCCESS;
+    }
+    if let Some(why) = sound::unavailable(&sys) {
+        eprintln!("{why}");
+        return ExitCode::FAILURE;
+    }
+    for line in sound::clean_up(&sys) {
+        println!("put right: {line}");
+    }
+    let apps = sound::apps(&sound::streams(&sys).unwrap_or_default());
+    println!("{} application(s) playing sound:", apps.len());
+    for app in &apps {
+        println!("  {app}");
+    }
+    ExitCode::SUCCESS
+}
+
 fn ask(question: &str) -> String {
     print!("{question} ");
     let _ = std::io::stdout().flush();
@@ -124,16 +161,26 @@ fn go_live(args: Args) -> ExitCode {
     let machine = Machine::new(Box::new(RealSystem), options, move |status| {
         let _ = statuses.send(status.clone());
     });
+    for line in machine.recovered() {
+        println!("put right after a run that did not end properly: {line}");
+    }
     let handle = spawn(machine, Duration::from_secs(2));
     handle.send(Input::Link(link));
 
-    // Enter stops the feed.
-    let (keys, pressed) = mpsc::channel::<()>();
+    // Enter stops the feed; a number and Enter picks whose sound to send.
+    let (keys, typed) = mpsc::channel::<String>();
     let mut live_since: Option<Instant> = None;
     let mut last_health = Instant::now() - Duration::from_secs(60);
+    // What was last said about the sound, to say it again only when it changes.
+    let mut sound_said: Option<(bool, Vec<String>)> = None;
 
     loop {
-        if live_since.is_some() && (pressed.try_recv().is_ok() || args.run_for.is_some_and(|d| live_since.unwrap().elapsed() >= d)) {
+        let line = if live_since.is_some() { typed.try_recv().ok() } else { None };
+        let picked = line.as_ref().and_then(|line| line.trim().parse::<usize>().ok()).and_then(|n| sound_said.as_ref()?.1.get(n.wrapping_sub(1)).cloned());
+        if let Some(app) = picked {
+            println!("sending the sound of \"{app}\"");
+            handle.send(Input::SoundApp(app));
+        } else if live_since.is_some() && (line.is_some() || args.run_for.is_some_and(|d| live_since.unwrap().elapsed() >= d)) {
             println!("stopping");
             handle.send(Input::Stop);
             live_since = None;
@@ -175,7 +222,7 @@ fn go_live(args: Args) -> ExitCode {
                 match chosen {
                     Some(target) => {
                         println!("capturing \"{}\"", target.label);
-                        handle.send(Input::Pick { value: target.value.clone(), audio: args.audio });
+                        handle.send(Input::Pick { value: target.value.clone(), audio: args.audio, sound_app: args.audio_app.clone() });
                     }
                     None => {
                         println!("no window chosen{}", args.window.as_ref().map(|w| format!(" (none contains \"{w}\")")).unwrap_or_default());
@@ -183,18 +230,35 @@ fn go_live(args: Args) -> ExitCode {
                     }
                 }
             }
-            Status::Live { feed, target, audio, health } => {
+            Status::Live { feed, target, audio, audio_note, sound_apps, health } => {
                 if live_since.is_none() {
                     println!("LIVE: \"{target}\" as \"{}\", {}", feed.label, if audio { "with the game's sound" } else { "picture only" });
                     println!("press Enter to stop");
                     live_since = Some(Instant::now());
+                    sound_said = Some((audio, Vec::new()));
                     let keys = keys.clone();
                     std::thread::spawn(move || {
                         let mut line = String::new();
-                        if std::io::stdin().lock().read_line(&mut line).is_ok_and(|n| n > 0) {
-                            let _ = keys.send(());
+                        while std::io::stdin().lock().read_line(&mut line).is_ok_and(|n| n > 0) {
+                            if keys.send(std::mem::take(&mut line)).is_err() {
+                                break;
+                            }
                         }
                     });
+                }
+                if sound_said.as_ref() != Some(&(audio, sound_apps.clone())) {
+                    if audio {
+                        println!("sound: the game's sound is being sent");
+                    } else if let Some(note) = &audio_note {
+                        println!("sound: {note}");
+                        for (index, app) in sound_apps.iter().enumerate() {
+                            println!("  {}. {app}", index + 1);
+                        }
+                        if !sound_apps.is_empty() {
+                            println!("type a number and Enter to send that application's sound (or start with --audio-app NAME)");
+                        }
+                    }
+                    sound_said = Some((audio, sound_apps));
                 }
                 if last_health.elapsed() >= Duration::from_secs(4) {
                     last_health = Instant::now();

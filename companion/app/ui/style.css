@@ -132,7 +132,8 @@ label.check {
   font-size: 13px;
 }
 
-#targets {
+#targets,
+#soundApps {
   margin: 0;
   padding: 0;
   list-style: none;
@@ -140,7 +141,8 @@ label.check {
   overflow-y: auto;
 }
 
-#targets button {
+#targets button,
+#soundApps button {
   width: 100%;
   margin-bottom: 6px;
   text-align: left;

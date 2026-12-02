@@ -13,6 +13,8 @@
 //! - [`system`]: the one interface to the operating system, so everything
 //!   else can be tested on any machine.
 //! - [`obs`]: finding OBS, its files, starting it, and talking to it.
+//! - [`sound`]: the game's sound on Linux, where OBS cannot pick out one
+//!   application by itself.
 //! - [`feed`]: the state machine from "link opened" to "live" to "stopped".
 //! - [`testkit`]: a fake site and a fake OBS, for tests and the Docker run.
 
@@ -22,6 +24,7 @@ pub mod link;
 pub mod obs;
 pub mod secret;
 pub mod site;
+pub mod sound;
 pub mod system;
 pub mod testkit;
 
