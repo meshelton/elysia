@@ -13,8 +13,9 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { livePiecesInRange, type RelayCallback, relayKeys, whipResourcePath } from "@smash-clips/core";
 import { withoutInit } from "../src/liveIndex.ts";
-import { isRtcp, readRecords } from "../src/pcap.ts";
+import { fileHeader, isRtcp, readRecords, RECORD_OVERHEAD, writeRecord } from "../src/pcap.ts";
 import {
+  beepAgainstFlash,
   bucket,
   bucketProxy,
   cleanUp,
@@ -32,6 +33,7 @@ import {
   pageToken,
   person,
   pictureOf,
+  playedBeeps,
   probe,
   removePeer,
   SAMPLE_OFFER,
@@ -41,6 +43,7 @@ import {
   sleep,
   StandInApi,
   stats,
+  syncEvents,
   whipPost,
   whipPublish,
   whipToken,
@@ -863,7 +866,96 @@ const obs = async (api: StandInApi) => {
   bob.kill();
 };
 
-const stories: Record<string, (api: StandInApi) => Promise<void>> = { night, reload, replace, feed, pause, "recorder-kill": recorderKill, "relay-restart": relayRestart, sigterm, "api-down": apiDown, seek, obs };
+
+// ---- packets that never came ------------------------------------------------------------------
+
+/**
+ * Sound and picture after lost packets that were never resent. The sync
+ * pattern goes out on one WHIP feed for 30 s; its room's packet log is then
+ * copied to a second room with packets taken out (sound: one at 5.5 s, two at
+ * 12.5 s, three at 20.5 s, all in the silence between beeps; picture: one
+ * from the middle of a frame at 8.5 s and one from the keyframe at 16 s), and
+ * that room is closed, which makes its files from the copy. Before D46 every
+ * beep in the two seconds after a loss came early by what was lost.
+ */
+const loss = async (api: StandInApi) => {
+  const room = randomUUID();
+  const dir = outDir("loss");
+  say(`story "loss": room ${room}`);
+  await openRoom(room);
+  const feedId = randomUUID();
+  const peerId = `feed:user-alice:${feedId}`;
+  const token = await whipToken(room, "user-alice", "alice", feedId, "Sync");
+  // syncSource sends the same pattern on two connections; the second is a feed of its own.
+  const source = syncSource(token, await whipToken(room, "user-alice", "alice", randomUUID(), "Sync 2"), 30);
+  await api.waitFor("track-started", (c) => c.track.peerId === peerId && c.track.source === "game", 30);
+  await exited(source);
+  await sleep(3000);
+  await closeRoom(room);
+  const closed = await api.waitFor("room-closed", (c) => c.room === room, 120);
+  const picture = closed.recorded.find((r) => r.track.peerId === peerId && r.track.source === "game")!;
+  const sound = closed.recorded.find((r) => r.track.peerId === peerId && r.track.source === "game-audio")!;
+
+  // The copy, with the losses.
+  const copy = randomUUID();
+  const manifests = new Map<number, { audio: boolean; ssrc?: number }>();
+  for (const { key } of await bucket.list(relayKeys.manifestPrefix(room))) {
+    const manifest = await bucket.json(key);
+    if (manifest.track.id === picture.track.id || manifest.track.id === sound.track.id) manifests.set(manifest.logPort, { audio: manifest.track.id === sound.track.id, ssrc: manifest.logged.ssrc });
+    await bucket.put(key.replace(room, copy), JSON.stringify(manifest).replaceAll(room, copy));
+  }
+  const pieces = (await bucket.list(relayKeys.packetLogPrefix(room))).map((o) => o.key).sort();
+  const records = new Map<string, ReturnType<typeof readRecords>>();
+  for (const key of pieces) records.set(key, readRecords(await bucket.get(key)));
+  const ours = (r: { port: number; payload: Buffer }) => {
+    const track = manifests.get(r.port);
+    return track && !isRtcp(r.payload) && (track.ssrc === undefined || r.payload.readUInt32BE(8) === track.ssrc) ? track : undefined;
+  };
+  const all = [...records.values()].flat();
+  const first = (audio: boolean) => all.find((r) => ours(r)?.audio === audio)!.payload.readUInt32BE(4);
+  const [soundZero, pictureZero] = [first(true), first(false)];
+  const seconds = (r: { payload: Buffer }, audio: boolean) => ((r.payload.readUInt32BE(4) - (audio ? soundZero : pictureZero) + 2 ** 32) % 2 ** 32) / (audio ? 48_000 : 90_000);
+  const dropped = new Set<Buffer>();
+  // Sound: whole 20 ms packets, away from the beeps.
+  for (const [at, count] of [[5.5, 1], [12.5, 2], [20.5, 3]] as const) {
+    for (const r of all.filter((r) => ours(r)?.audio === true && seconds(r, true) >= at && seconds(r, true) < at + count * 0.02 - 0.001)) dropped.add(r.payload);
+  }
+  // Picture: the middle packet of the frame nearest each time.
+  for (const at of [8.5, 16]) {
+    const frames = all.filter((r) => ours(r)?.audio === false);
+    const nearest = frames.reduce((best, r) => (Math.abs(seconds(r, false) - at) < Math.abs(seconds(best, false) - at) ? r : best));
+    const frame = frames.filter((r) => r.payload.readUInt32BE(4) === nearest.payload.readUInt32BE(4));
+    dropped.add(frame[Math.floor(frame.length / 2)]!.payload);
+    console.log(`    the picture's frame at ${seconds(nearest, false).toFixed(3)} s is ${frame.length} packets; one taken out`);
+  }
+  for (const [key, list] of records) {
+    const kept = list.filter((r) => !dropped.has(r.payload));
+    const body = Buffer.alloc(24 + kept.reduce((n, r) => n + RECORD_OVERHEAD + r.payload.length, 0));
+    fileHeader().copy(body, 0);
+    let at = 24;
+    for (const r of kept) at = writeRecord(body, at, r.timeMicros, r.port, r.payload);
+    await bucket.put(key.replace(room, copy), body);
+  }
+  console.log(`    copied to room ${copy} without ${dropped.size} packets`);
+  check("closing the copy makes its files from the bucket", (await closeRoom(copy)).status === 202);
+  const remade = await api.waitFor("room-closed", (c) => c.room === copy, 120);
+  const files = await fetchRecorded(remade, dir);
+  const video = files.find((f) => f.track.track.id === picture.track.id)!;
+  const audio = files.find((f) => f.track.track.id === sound.track.id)!;
+  check("both files decode without an error", video.info.decodeErrors === 0 && audio.info.decodeErrors === 0, `picture ${video.info.decodeErrors}, sound ${audio.info.decodeErrors}`);
+  const flashes = syncEvents(video.path, video.track.firstFrameAtMs / 1000);
+  // As a player hears it: samples end to end (ffmpeg's timestamps keep the gap a lost packet leaves, and a player does not).
+  const beeps = playedBeeps(audio.path, audio.track.firstFrameAtMs / 1000);
+  const pairs = beepAgainstFlash(flashes, beeps).slice(1, -1);
+  const t0 = Math.min(...flashes);
+  console.log(`    sound against picture, each second (ms): ${pairs.map((p) => `${(p.at - t0).toFixed(0)}:${p.ms.toFixed(0)}`).join(" ")}`);
+  const spread = Math.max(...pairs.map((p) => p.ms)) - Math.min(...pairs.map((p) => p.ms));
+  check("sound keeps its place against the picture from start to end, losses and all: within 10 ms at every flash", pairs.length >= 25 && spread <= 10, `${pairs.length} flashes, spread ${spread.toFixed(1)} ms`);
+  const length = (f: typeof video) => (f.track.lastFrameAtMs - f.track.firstFrameAtMs) / 1000;
+  check("each file is as long as the original's", Math.abs(length(video) - (picture.lastFrameAtMs - picture.firstFrameAtMs) / 1000) < 0.05 && Math.abs(length(audio) - (sound.lastFrameAtMs - sound.firstFrameAtMs) / 1000) < 0.05 && Math.abs(audio.info.duration - (sound.lastFrameAtMs - sound.firstFrameAtMs) / 1000) < 0.05, `picture ${length(video)} s, sound ${length(audio)} s, ffprobe ${audio.info.duration} s`);
+};
+
+const stories: Record<string, (api: StandInApi) => Promise<void>> = { loss, night, reload, replace, feed, pause, "recorder-kill": recorderKill, "relay-restart": relayRestart, sigterm, "api-down": apiDown, seek, obs };
 // `seek` takes minutes and `obs` needs the companion's image; both are asked for by name.
 const wanted = process.argv[2] === "all" ? Object.keys(stories).filter((name) => name !== "seek" && name !== "obs") : process.argv.slice(2);
 if (wanted.length === 0 || wanted.some((name) => !stories[name])) {

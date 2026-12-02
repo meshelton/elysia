@@ -118,7 +118,7 @@ export const finishRoom = async (deps: {
     deps.note(`room ${room}: run ${run}: ${made} of ${results.length} tracks made into files in ${((deps.now() - started) / 1000).toFixed(1)} s`);
     for (const { manifest, outcome } of results) {
       const c = outcome.counts;
-      const counts = c ? ` (${c.packets} packets, ${c.reordered} out of order, ${c.missing} never arrived, ${c.tooLate} too late, ${c.duplicates} twice, ${c.reanchored} re-anchored)` : "";
+      const counts = c ? ` (${c.packets} packets, ${c.reordered} out of order, ${c.missing} never arrived, ${c.tooLate} too late, ${c.duplicates} twice, ${c.reanchored} re-anchored, ${c.filled} lost sound frames filled)` : "";
       deps.note(`room ${room}: track ${manifest.track.id} ${manifest.track.source} "${manifest.track.label}": ${"recorded" in outcome ? `${outcome.recorded.bytes} bytes` : `no file: ${outcome.unrecorded}`}${counts}`);
     }
   }

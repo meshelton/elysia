@@ -3,7 +3,7 @@
 // headless Chromium on the test page, ffmpeg publishing over WHIP, and a look
 // into the bucket. Everything goes through the contract
 // (packages/core/src/relay.ts); nothing here reaches into the relay.
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import * as Schema from "effect/Schema";
@@ -24,7 +24,7 @@ import {
   verifyRelayRequest,
 } from "@smash-clips/core";
 import { type BrowserServer, chromium, type Page } from "playwright-core";
-import { getObject, getObjectResponse, listObjects, type S3Config } from "../src/s3.ts";
+import { getObject, getObjectResponse, listObjects, putObject, type S3Config } from "../src/s3.ts";
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const clock = () => new Date().toISOString().slice(11, 23);
@@ -288,6 +288,7 @@ export const SAMPLE_OFFER = [
 export const bucket = {
   list: (prefix: string) => listObjects(settings.s3, prefix),
   get: (key: string) => getObject(settings.s3, key),
+  put: (key: string, body: Uint8Array | string) => putObject(settings.s3, key, body),
   json: async (key: string) => JSON.parse((await getObject(settings.s3, key)).toString("utf8")),
   /** A track's whole index of live pieces: every file under its index prefix, as one list (and how many files that was). */
   liveIndex: async (room: string, trackId: string): Promise<{ pieces: RelayLiveIndex["pieces"]; files: number }> => {
@@ -371,6 +372,56 @@ export const pictureOf = (file: string): { samples: number; lit: number; changed
   });
   return { samples: frames.length, lit, changed, brightest };
 };
+
+/**
+ * The sync pattern's events in a file (`syncSource` in stories.ts), on the
+ * file's own timeline plus `offset` seconds: when each flash starts in a
+ * picture, when each beep starts in a sound. As scripts/sync-times.py finds
+ * them, one by one instead of their median.
+ */
+export const syncEvents = (file: string, offset = 0): number[] => {
+  const video = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", file]).toString().includes("video");
+  if (video) {
+    const out = execFileSync("ffmpeg", ["-v", "error", "-copyts", "-i", file, "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-", "-fps_mode", "passthrough", "-f", "null", "-"], { maxBuffer: 1 << 28 }).toString();
+    const times: number[] = [];
+    let bright = false;
+    for (const [, pts, value] of out.matchAll(/pts_time:([\d.]+)\s*\nlavfi\.signalstats\.YAVG=([\d.]+)/g)) {
+      const now = Number(value) > 100;
+      if (now && !bright) times.push(Number(pts) + offset);
+      bright = now;
+    }
+    return times;
+  }
+  const result = spawnSync("ffmpeg", ["-v", "info", "-copyts", "-i", file, "-af", "silencedetect=noise=-30dB:d=0.2", "-f", "null", "-"], { maxBuffer: 1 << 28 });
+  return [...result.stderr.toString().matchAll(/silence_end: ([\d.]+)/g)].map((m) => Number(m[1]) + offset);
+};
+
+/**
+ * When each beep of the sync pattern starts as a player hears it: the sound
+ * decoded and its samples laid end to end, as a player plays them, whatever
+ * the timestamps between them say (ffmpeg's own timestamps keep a gap that a
+ * player does not). Seconds from the file's first sample plus `offset`.
+ */
+export const playedBeeps = (file: string, offset = 0): number[] => {
+  const rate = 48_000;
+  const raw = execFileSync("ffmpeg", ["-v", "error", "-i", file, "-map", "0:a:0", "-ac", "1", "-ar", String(rate), "-f", "s16le", "-"], { maxBuffer: 1 << 30 });
+  const samples = new Int16Array(raw.buffer, raw.byteOffset, Math.floor(raw.length / 2));
+  const beeps: number[] = [];
+  let quietSince = 0;
+  for (let at = 0; at < samples.length; at++) {
+    if (Math.abs(samples[at]!) < 1000) continue;
+    if (at - quietSince > 0.2 * rate) beeps.push(at / rate + offset);
+    quietSince = at;
+  }
+  return beeps;
+};
+
+/** For each beep, how far it is from the flash nearest it, in milliseconds (positive: the sound is late). */
+export const beepAgainstFlash = (flashes: readonly number[], beeps: readonly number[]): { at: number; ms: number }[] =>
+  beeps.flatMap((beep) => {
+    const flash = flashes.reduce((best, f) => (Math.abs(f - beep) < Math.abs(best - beep) ? f : best), Infinity);
+    return Math.abs(flash - beep) < 0.5 ? [{ at: flash, ms: (beep - flash) * 1000 }] : [];
+  });
 
 /** The per-frame checksums of a file's first stream, to compare what was recorded with what was sent. */
 export const frameHashes = (file: string, kind: "video" | "audio"): string[] =>

@@ -43,6 +43,8 @@ const rtp = (sequence: number, timestamp: number, ssrc = 1): Buffer => {
   b.writeUInt16BE(sequence & 0xffff, 2);
   b.writeUInt32BE(timestamp >>> 0, 4);
   b.writeUInt32BE(ssrc, 8);
+  // As sound, one Opus frame of 20 ms (CELT, full band; RFC 6716, 3.1). A picture's depayloader is never run here.
+  b[12] = 31 << 3;
   return b;
 };
 const pcap = (records: { timeMicros: number; port: number; payload: Buffer }[]): Buffer => {
@@ -155,7 +157,9 @@ describe("one track's conversion", () => {
   // The first half-hour night (D45): two packets of a sound track never came, three minutes in. GStreamer's
   // jitter buffer waits for a missing sequence number by the wall clock, so in a conversion it held the rest of
   // the track, and 65536 packets later lost its place: half the track thrown away, the rest moved by 22 minutes.
-  it("writes sequence numbers without gaps, and leaves a lost packet's gap in the timestamps alone", async () => {
+  // And a file's sound is played sample after sample: a packet that is simply missing makes what follows it
+  // play early by its length (D45: up to 59 ms after three), so its place is filled with a lost frame (D46).
+  it("writes sequence numbers without gaps, and fills a lost sound packet's place with a lost frame of its length", async () => {
     const sink = collecting();
     const conversion = new TrackConversion(manifest(1, { audio: true }), sink.openSink);
     // Ten seconds of sound from sequence number 65400, so the numbers also wrap; packets 100, 101 and 300 never arrive.
@@ -163,15 +167,36 @@ describe("one track's conversion", () => {
     for (const record of steady(5002, 1_000_000_000, 10, 1, 65_400).filter((_, n) => !lost.has(n))) conversion.push(record);
     const outcome = await conversion.finish();
     const written = sink.records(id(1));
-    expect(written).toHaveLength(497);
+    expect(written).toHaveLength(500);
     // No gap for a jitter buffer to wait at: each number follows the one before, through the wrap.
-    expect(written.map((r) => r.payload.readUInt16BE(2))).toEqual(Array.from({ length: 497 }, (_, n) => (65_400 + n) & 0xffff));
-    // The loss is still there to hear: 60 ms and 40 ms between the packets on either side, in time and in the RTP timestamps.
-    const steps = written.slice(1).map((r, i) => r.timeMicros - written[i]!.timeMicros);
-    expect(steps.filter((step) => step !== 20_000)).toEqual([60_000, 40_000]);
-    const ticks = written.slice(1).map((r, i) => r.payload.readUInt32BE(4) - written[i]!.payload.readUInt32BE(4));
-    expect(ticks.filter((tick) => tick !== 960)).toEqual([2880, 1920]);
-    expect(outcome).toMatchObject({ counts: { packets: 497, missing: 3 }, recorded: { firstFrameAtMs: 1_000_000, lastFrameAtMs: 1_009_980 } });
+    expect(written.map((r) => r.payload.readUInt16BE(2))).toEqual(Array.from({ length: 500 }, (_, n) => (65_400 + n) & 0xffff));
+    // Every 20 ms has its packet again, in time and in the RTP timestamps.
+    expect(new Set(written.slice(1).map((r, i) => r.timeMicros - written[i]!.timeMicros))).toEqual(new Set([20_000]));
+    expect(new Set(written.slice(1).map((r, i) => r.payload.readUInt32BE(4) - written[i]!.payload.readUInt32BE(4)))).toEqual(new Set([960]));
+    // The three in the lost places are one byte of Opus each: a frame of length zero with the same configuration.
+    const fillers = written.filter((r) => r.payload.length === 13);
+    expect(fillers.map((r) => written.indexOf(r))).toEqual([100, 101, 300]);
+    expect(fillers.every((r) => r.payload[12] === 31 << 3 && r.payload.readUInt32BE(8) === 1 && (r.payload[1]! & 0x80) === 0)).toBe(true);
+    expect(outcome).toMatchObject({ counts: { packets: 497, missing: 3, filled: 3 }, recorded: { firstFrameAtMs: 1_000_000, lastFrameAtMs: 1_009_980 } });
+  });
+
+  it("leaves a picture's lost packets and a sound track that stopped sending alone", async () => {
+    const picture = collecting();
+    const video = new TrackConversion(manifest(1), picture.openSink);
+    for (const record of steady(5002, 1_000_000_000, 4).filter((_, n) => n !== 50)) video.push(record);
+    expect(await video.finish()).toMatchObject({ counts: { packets: 199, missing: 1, filled: 0 } });
+    expect(picture.records(id(1))).toHaveLength(199);
+
+    // A pause of a second with no sequence number missing (a sender that paused, or DTX): nothing was lost.
+    const sound = collecting();
+    const paused = new TrackConversion(manifest(2, { audio: true }), sound.openSink);
+    const packets = steady(5004, 1_000_000_000, 4);
+    for (const [n, record] of packets.entries()) {
+      if (n >= 100) record.payload.writeUInt32BE(n * 960 + 48_000, 4), (record.timeMicros += 1_000_000);
+      paused.push(record);
+    }
+    expect(await paused.finish()).toMatchObject({ counts: { packets: 200, missing: 0, filled: 0 } });
+    expect(sound.records(id(2))).toHaveLength(200);
   });
 
   it("says why there is no file: nothing arrived, or the conversion failed", async () => {
@@ -235,8 +260,11 @@ describe("a run's packet log", () => {
     const notes: string[] = [];
     const sink = collecting();
     const [result] = await convertRun(broken, ROOM, RUN1, [manifest(1, { audio: true, ssrc: 11 })], sink.openSink, (note) => notes.push(note));
-    expect(sink.records(id(1))).toHaveLength(1000);
-    expect(result!.outcome).toMatchObject({ recorded: { firstFrameAtMs: 1_000_000, lastFrameAtMs: 1_029_980 }, counts: { missing: 500 } });
+    // The sound of the piece that is gone is ten seconds of lost frames, so what follows it keeps its time.
+    const written = sink.records(id(1));
+    expect(written).toHaveLength(1500);
+    expect(written.filter((r) => r.payload.length === 13)).toHaveLength(500);
+    expect(result!.outcome).toMatchObject({ recorded: { firstFrameAtMs: 1_000_000, lastFrameAtMs: 1_029_980 }, counts: { packets: 1000, missing: 500, filled: 500 } });
     expect(notes.join(" ")).toContain("000002.pcap");
   }, 20_000);
 
@@ -363,7 +391,7 @@ describe("finishing a room from the bucket", () => {
   });
 
   it("lists tracks in the order they started", () => {
-    const outcome = { recorded: { file: "f", mimeType: "audio/mp4", firstFrameAtMs: 1, lastFrameAtMs: 2, bytes: 3 }, counts: { packets: 1, reordered: 0, duplicates: 0, tooLate: 0, missing: 0, reanchored: 0 } };
+    const outcome = { recorded: { file: "f", mimeType: "audio/mp4", firstFrameAtMs: 1, lastFrameAtMs: 2, bytes: 3 }, counts: { packets: 1, reordered: 0, duplicates: 0, tooLate: 0, missing: 0, reanchored: 0, filled: 0 } };
     const closed = roomClosedOf(ROOM, RUN1, 9, [
       { manifest: manifest(2, { startedAtMs: 50 }), outcome },
       { manifest: manifest(1, { startedAtMs: 10 }), outcome },

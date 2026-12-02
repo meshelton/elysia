@@ -28,6 +28,7 @@ import {
   type RelayTrackManifest,
   type RelayUnrecordedTrack,
 } from "@smash-clips/core";
+import { opusFillers } from "./opus.ts";
 import { PacketOrderer, Retimer, type RtpPacket } from "./packets.ts";
 import { fileHeader, isRtcp, readRecords, RECORD_OVERHEAD, withoutHeaderExtension, writeRecord } from "./pcap.ts";
 import type { MultipartUpload, Storage } from "./s3.ts";
@@ -101,7 +102,7 @@ export type TrackOutcome =
   | { readonly recorded: Omit<RelayRecordedTrack, "track">; readonly counts: ConversionCounts }
   | { readonly unrecorded: string; readonly counts?: ConversionCounts };
 
-export type ConversionCounts = { packets: number; reordered: number; duplicates: number; tooLate: number; missing: number; reanchored: number };
+export type ConversionCounts = { packets: number; reordered: number; duplicates: number; tooLate: number; missing: number; reanchored: number; filled: number };
 
 /** Where a conversion's file goes: the real one starts GStreamer and an upload; a test collects the pcap stream. */
 export type FileSink = {
@@ -128,6 +129,11 @@ export class TrackConversion {
   private lastArrivalMicros = 0;
   /** The sequence number the next packet is written with: the first packet's own, then one more each time. */
   private nextSequence: number | undefined;
+  /** The packet written last, as it came (sound only): a lost packet after it is filled in (src/opus.ts). */
+  private lastWritten: RtpPacket | undefined;
+  /** Lost sound packets whose place was filled with a lost frame. */
+  private filled = 0;
+  private readonly sound: boolean;
 
   readonly manifest: RelayTrackManifest;
   private readonly openSink: (manifest: RelayTrackManifest) => FileSink;
@@ -136,6 +142,7 @@ export class TrackConversion {
     this.manifest = manifest;
     this.openSink = openSink;
     this.retimer = new Retimer(manifest.track.codec.clockRate);
+    this.sound = mediaOfSource(manifest.track.source) === "audio";
   }
 
   /** Whether a record of the log on this track's port is this track's (a restarted relay hands the same ports out again). */
@@ -175,6 +182,18 @@ export class TrackConversion {
   }
 
   private emit(packet: RtpPacket) {
+    if (this.sound) {
+      // A sound packet that never came would make everything after it play early by its length.
+      const fillers = this.lastWritten ? opusFillers(this.lastWritten, packet) : [];
+      for (const filler of fillers) this.write(filler);
+      this.filled += fillers.length;
+      this.lastWritten = packet;
+    }
+    this.write(packet);
+    this.packets++;
+  }
+
+  private write(packet: RtpPacket) {
     const placed = this.retimer.place(packet);
     const bytes = withoutHeaderExtension(packet.bytes);
     const record = Buffer.allocUnsafe(RECORD_OVERHEAD + bytes.length);
@@ -186,14 +205,14 @@ export class TrackConversion {
     // wall clock, which in a conversion (a night in seconds) is never: it queued the rest of the track, and
     // once 65536 packets had piled up (22 minutes of sound) it lost its place, threw half of them away and
     // moved the rest by 22 minutes. Seen on the first night of half an hour (D45): one microphone-like track
-    // that had lost two packets three minutes in. A packet that never came still shows in the file, as the
-    // gap its absence leaves in the RTP timestamps; and what was lost is counted by the `PacketOrderer`.
+    // that had lost two packets three minutes in. What was lost is counted by the `PacketOrderer`; a lost
+    // sound packet's place is filled with a lost frame (`emit`, src/opus.ts), and a picture's stays a gap in the
+    // RTP timestamps, which is harmless there: each frame carries its own time.
     this.nextSequence ??= packet.sequence & 0xffff;
     record.writeUInt16BE(this.nextSequence, RECORD_OVERHEAD + 2);
     this.nextSequence = (this.nextSequence + 1) & 0xffff;
     this.out.push(record);
     this.outBytes += record.length;
-    this.packets++;
   }
 
   /** Hands what has been prepared to the sink, and waits until it has been taken. */
@@ -212,7 +231,7 @@ export class TrackConversion {
 
   private counts(): ConversionCounts {
     const { reordered, duplicates, tooLate, missing } = this.orderer;
-    return { packets: this.packets, reordered, duplicates, tooLate, missing, reanchored: this.retimer.reanchored };
+    return { packets: this.packets, reordered, duplicates, tooLate, missing, reanchored: this.retimer.reanchored, filled: this.filled };
   }
 
   async finish(): Promise<TrackOutcome> {
