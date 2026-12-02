@@ -418,6 +418,15 @@ describe("the settings", () => {
     expect(readConfig({ ...env, ...relay, RELAY_INTERNAL_URL: "http://relay:8787" }).relay?.internalUrl).toBe("http://relay:8787");
   });
 
+  it("takes a shorter wait for an empty room, for trying the rule out, and refuses one that is not a time", () => {
+    expect(readConfig({ ...env, ...relay }).relay?.emptyRoomSeconds).toBeUndefined();
+    expect(readConfig({ ...env, ...relay, RELAY_EMPTY_ROOM_SECONDS: "" }).relay?.emptyRoomSeconds).toBeUndefined();
+    expect(readConfig({ ...env, ...relay, RELAY_EMPTY_ROOM_SECONDS: "20" }).relay?.emptyRoomSeconds).toBe(20);
+    for (const bad of ["0", "-5", "soon"]) {
+      expect(() => readConfig({ ...env, ...relay, RELAY_EMPTY_ROOM_SECONDS: bad })).toThrow(/RELAY_EMPTY_ROOM_SECONDS must be a number of seconds above zero/);
+    }
+  });
+
   it("refuses to start on an unknown backend, a missing or short secret, or an address that is not an origin", () => {
     expect(() => readConfig({ ...env, LIVE_BACKEND: "mediasoup" })).toThrow(/LIVE_BACKEND must be livekit or relay/);
     expect(() => readConfig({ ...env, ...relay, RELAY_SECRET: undefined })).toThrow(/missing environment variable RELAY_SECRET/);

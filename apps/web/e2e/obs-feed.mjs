@@ -208,6 +208,57 @@ try {
     return `session ${sessionId}; streamed ${seconds}s; status live`;
   });
 
+  // The relay only (D45): a second feed, stopped from the companion while the
+  // night goes on. It leaves the room, and its stream key is then refused, so
+  // an OBS that was left running cannot put it back.
+  if (room.backend() === "relay") {
+    await step("07b-a-feed-stopped-from-the-companion", async () => {
+      const second = "Second screen";
+      const link = await page.evaluate(async (wanted) => {
+        const response = await fetch("/api/live/obs-feeds", {
+          method: "POST",
+          credentials: "include",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ label: wanted }),
+        });
+        return (await response.json()).link;
+      }, second);
+      const claimed = await companion("POST", "/api/companion/feeds", { body: { code: new URL(link).searchParams.get("code") } });
+      if (claimed.status !== 200) throw new Error(`the second claim answered ${claimed.status}`);
+      const other = claimed.body;
+      const stream = spawn(
+        option("ffmpeg", "ffmpeg"),
+        [
+          "-hide_banner", "-loglevel", "warning", "-re",
+          "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
+          "-c:v", "libx264", "-profile:v", "baseline", "-bf", "0", "-g", "30", "-pix_fmt", "yuv420p", "-b:v", "800k",
+          "-f", "whip", "-authorization", other.streamKey, other.whipUrl,
+        ],
+        { stdio: "ignore" },
+      );
+      try {
+        const mine = page.getByRole("list", { name: "Feeds you are sharing" }).getByRole("listitem").filter({ hasText: `${second} (yours)` });
+        await mine.waitFor({ timeout: 30000 });
+        const stopped = await companion("DELETE", "/api/companion/feed", { token: other.feedToken });
+        if (stopped.status !== 204) throw new Error(`stopping the second feed answered ${stopped.status}`);
+        await mine.waitFor({ state: "detached", timeout: 15000 });
+        // What OBS would send if it tried again with the key it still has.
+        const again = await fetch(other.whipUrl, {
+          method: "POST",
+          headers: { authorization: `Bearer ${other.streamKey}`, "content-type": "application/sdp" },
+          body: "v=0\r\n",
+        });
+        if (again.status !== 403) throw new Error(`the stopped feed's key answered ${again.status}, not 403`);
+        // The first feed is untouched.
+        const state = (await companion("GET", "/api/companion/feed", { token: feed.feedToken })).body?.state;
+        if (state !== "live" || obs.exited !== undefined) throw new Error(`the first feed after the second was stopped: ${state}, ffmpeg ${obs.exited}`);
+        return `"${second}" left the room; its key is refused with ${again.status}; "${label}" is still live`;
+      } finally {
+        stream.kill("SIGKILL");
+      }
+    });
+  }
+
   await step("08-stop-for-the-night", async () => {
     await page.getByRole("button", { name: "Stop for the night" }).click();
     await page.locator('[role=dialog], [role=alertdialog]').getByRole("button", { name: "Stop for the night" }).click();

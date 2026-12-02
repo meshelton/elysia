@@ -169,7 +169,7 @@ const relayRoom = (config: ServerConfig) => {
   if (config.relay === undefined) throw new Error("the relay's settings are missing: readConfig sets them when LIVE_BACKEND is relay");
   return lookAtRelayAtStart.pipe(
     Layer.provideMerge(LiveRoomOverRelay),
-    Layer.provideMerge(relayNights()),
+    Layer.provideMerge(relayNights(config.relay.emptyRoomSeconds === undefined ? {} : { emptyRoomSeconds: config.relay.emptyRoomSeconds })),
     Layer.provideMerge(RelayLive(config.relay)),
   );
 };

@@ -168,7 +168,9 @@ describe("one track's conversion", () => {
     expect(video).toContain("pcapparse dst-port=5010 caps=application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=101 !");
     expect(video).toContain("rtph264depay ! h264parse config-interval=-1 ! video/x-h264,stream-format=avc3 ! h264timestamper ! isofmp4mux");
     expect(video.startsWith("-q fdsrc fd=0 !") && video.endsWith("! fdsink fd=1")).toBe(true);
-    expect(converterArguments(manifest(1, { audio: true })).join(" ")).toContain("encoding-name=OPUS,payload=101 ! rtpjitterbuffer mode=none latency=0 ! rtpopusdepay ! opusparse ! isofmp4mux");
+    expect(converterArguments(manifest(1, { audio: true })).join(" ")).toContain("encoding-name=OPUS,payload=101 ! rtpjitterbuffer mode=synced latency=0 ! rtpopusdepay ! opusparse ! isofmp4mux");
+    // Never mode=none: it starts a track's time over after a long pause (D45; `stories.ts pause` shows it on real media).
+    expect(video).toContain("rtpjitterbuffer mode=synced latency=0");
   });
 });
 

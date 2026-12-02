@@ -42,6 +42,12 @@ export interface ServerConfig {
     readonly internalUrl: string;
     /** The secret shared with the relay: signs tokens and commands, checks callbacks. */
     readonly secret: string;
+    /**
+     * How long a room may stay empty before its night is ended, in seconds:
+     * `RELAY_EMPTY_ROOM_SECONDS`. For trying the rule out without waiting
+     * five minutes; unset, it is the contract's `RELAY_EMPTY_ROOM_SECONDS`.
+     */
+    readonly emptyRoomSeconds?: number;
   };
   /**
    * Optional: the clip renderer (apps/renderer; in production a MicroVM).
@@ -84,7 +90,17 @@ const readRelay = (env: Record<string, string | undefined>, need: (name: string)
   if (secret.length < RELAY_SECRET_MIN_LENGTH) {
     throw new ConfigError(`${RELAY_ENV.secret} must be at least ${RELAY_SECRET_MIN_LENGTH} characters`);
   }
-  return { publicUrl: publicUrl.replace(/\/$/, ""), internalUrl: internalUrl.replace(/\/$/, ""), secret };
+  const wait = env.RELAY_EMPTY_ROOM_SECONDS;
+  const emptyRoomSeconds = wait === undefined || wait === "" ? undefined : Number(wait);
+  if (emptyRoomSeconds !== undefined && !(Number.isFinite(emptyRoomSeconds) && emptyRoomSeconds > 0)) {
+    throw new ConfigError("RELAY_EMPTY_ROOM_SECONDS must be a number of seconds above zero");
+  }
+  return {
+    publicUrl: publicUrl.replace(/\/$/, ""),
+    internalUrl: internalUrl.replace(/\/$/, ""),
+    secret,
+    ...(emptyRoomSeconds === undefined ? {} : { emptyRoomSeconds }),
+  };
 };
 
 export const readConfig = (env: Record<string, string | undefined> = process.env): ServerConfig => {

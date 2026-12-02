@@ -669,11 +669,11 @@ describe("a night on the relay, story by story", () => {
     const marker = await call(api, "mel", "POST", "/api/live/markers", {});
     expect(marker.status).toBe(200);
     // Pressed a moment into the night, not ninety seconds in.
-    expect(marker.json.at).toBeGreaterThanOrEqual(0);
-    expect(marker.json.at).toBeLessThan(5);
+    expect((marker.json as { at: number }).at).toBeGreaterThanOrEqual(0);
+    expect((marker.json as { at: number }).at).toBeLessThan(5);
     const match = await call(api, "mel", "POST", "/api/live/matches", {});
     expect(match.status).toBe(200);
-    expect(match.json.startedAt).toBeLessThan(5);
+    expect((match.json as { startedAt: number }).startedAt).toBeLessThan(5);
     // And the night's end is on the same clock as its start.
     expect((await call(api, "admin", "POST", "/api/live/end")).status).toBe(204);
     const ended = (await eventsOf(world, mel.room)).find((event) => event.type === "SessionEnded")!;

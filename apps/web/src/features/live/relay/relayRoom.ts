@@ -420,6 +420,9 @@ export const createRelayRoom = (deps: RelayDeps, options: RelayRoomOptions = {})
     }
   };
 
+  /** The elements showing one of our own tracks, by track id, each with the way to take the picture off it again. */
+  const ownShown = new Map<string, Set<{ element: HTMLVideoElement; hide: () => void }>>();
+
   /** Make sure a published camera or microphone has a live device behind it, the one asked for. */
   const useDevice = async (mine: Published, deviceId: string | undefined, open: () => Promise<MediaStreamTrack>) => {
     const gone = mine.media === undefined || mine.media.readyState === "ended";
@@ -437,6 +440,11 @@ export const createRelayRoom = (deps: RelayDeps, options: RelayRoomOptions = {})
     mine.media = next;
     if (deviceId !== undefined) mine.deviceId = deviceId;
     watchForEnd(mine, next);
+    // Our own picture of it is shown from the device, not from the relay: move every element to the new one.
+    for (const shown of ownShown.get(mine.id) ?? []) {
+      shown.hide();
+      shown.hide = deps.playback.show(next, shown.element);
+    }
   };
 
   const videoOptions = (settings: VideoPublishSettings, layers: SendOptions["layers"]) => ({
@@ -707,7 +715,19 @@ export const createRelayRoom = (deps: RelayDeps, options: RelayRoomOptions = {})
 
     attach: (trackSid, element) => {
       const entry = watching.get(trackSid);
-      const media = published.get(trackSid)?.media ?? entry?.receiver.track;
+      const own = published.get(trackSid);
+      if (own?.media) {
+        // Remembered, so that a switch of device can carry the element over (`useDevice`).
+        const shown = { element, hide: deps.playback.show(own.media, element) };
+        const all = ownShown.get(trackSid) ?? new Set();
+        ownShown.set(trackSid, all.add(shown));
+        return () => {
+          shown.hide();
+          all.delete(shown);
+          if (all.size === 0 && ownShown.get(trackSid) === all) ownShown.delete(trackSid);
+        };
+      }
+      const media = entry?.receiver.track;
       if (!media) return () => {};
       const hide = deps.playback.show(media, element);
       if (entry === undefined) return hide;

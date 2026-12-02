@@ -275,6 +275,31 @@ describe("camera and microphone", () => {
     expect(opened.capture.opened).toHaveLength(2);
   });
 
+  // Seen with two real (fake) devices against the real relay (D45): the others got the new camera, and our own
+  // tile went on showing the old device's track, which had been stopped: a frozen picture of ourselves.
+  it("moves our own picture to the new camera when the camera is switched", async () => {
+    const opened = await enter();
+    await opened.room.setCamera(true, "cam-1", CAMERA_PUBLISH);
+    const trackId = cameraOf(me(opened.room))!.sid;
+    const tile = {} as HTMLVideoElement;
+    const stage = {} as HTMLVideoElement;
+    const offTile = opened.room.attach(trackId, tile);
+    const offStage = opened.room.attach(trackId, stage);
+    expect(opened.playback.shown.get(tile)?.from).toBe("camera:cam-1");
+
+    await opened.room.setCamera(true, "cam-2", CAMERA_PUBLISH);
+    expect(opened.playback.shown.get(tile)?.from).toBe("camera:cam-2");
+    expect(opened.playback.shown.get(stage)?.from).toBe("camera:cam-2");
+
+    // An element that was let go is not picked up again by a later switch.
+    offStage();
+    await opened.room.setCamera(true, "cam-1", CAMERA_PUBLISH);
+    expect(opened.playback.shown.get(tile)?.from).toBe("camera:cam-1");
+    expect(opened.playback.shown.has(stage)).toBe(false);
+    offTile();
+    expect(opened.playback.shown.size).toBe(0);
+  });
+
   it("mutes the microphone by pausing it and keeps the device, so unmuting is instant", async () => {
     const opened = await enter();
     await opened.room.setMicrophone(true, "mic-1");

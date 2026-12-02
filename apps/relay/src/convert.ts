@@ -47,10 +47,21 @@ export const converterArguments = (manifest: Pick<RelayTrackManifest, "logPort" 
   // avc3 keeps the H.264 parameter sets in the stream, so a camera that changes
   // resolution part-way (browsers do, and simulcast starts small) stays one file.
   const depay = video ? "rtph264depay ! h264parse config-interval=-1 ! video/x-h264,stream-format=avc3 ! h264timestamper" : "rtpopusdepay ! opusparse";
-  // The jitter buffer is here for one thing: it gives each buffer its time from
-  // the RTP timestamp (mode=none: from that alone). Without it the muxer
-  // refuses the stream. The packets already arrive in order, so it holds nothing.
-  const pipeline = `fdsrc fd=0 ! pcapparse dst-port=${manifest.logPort} caps=${caps} ! rtpjitterbuffer mode=none latency=0 ! ${depay} ! isofmp4mux fragment-duration=2000000000 ! fdsink fd=1`;
+  // The jitter buffer is here for one thing: it gives each buffer its time.
+  // Without it the muxer refuses the stream. The packets already arrive in
+  // order, so it holds nothing.
+  //
+  // mode=synced: a buffer's time is the RTP timestamp's distance from the
+  // track's first packet, and after a jump in the RTP timestamps it is taken
+  // afresh from the packet's time in the pcap stream, which is the time the
+  // `Retimer` placed it at. mode=none (what this was until D45) never looks at
+  // the pcap's time again after the first packet, and when the RTP timestamps
+  // jump (a microphone unmuted or a camera switched back on after more than a
+  // few seconds, or media that stalled) it starts the track's time over from
+  // near its beginning: everything after the first long pause was written on
+  // top of the start of the file. Seen in a joined run: a night of 39 s with a
+  // 25 s stall came out as files of 7 s.
+  const pipeline = `fdsrc fd=0 ! pcapparse dst-port=${manifest.logPort} caps=${caps} ! rtpjitterbuffer mode=synced latency=0 ! ${depay} ! isofmp4mux fragment-duration=2000000000 ! fdsink fd=1`;
   return ["-q", ...pipeline.split(" ")];
 };
 

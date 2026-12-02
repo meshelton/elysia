@@ -4,7 +4,7 @@
 // a line per check; the exit code is the number of checks that failed.
 //
 //   scripts/test-env.sh scripts/dev.sh up
-//   scripts/test-env.sh node scripts/stories.ts night | reload | replace | feed | recorder-kill | relay-restart | sigterm | api-down | seek | obs | all
+//   scripts/test-env.sh node scripts/stories.ts night | reload | replace | feed | pause | recorder-kill | relay-restart | sigterm | api-down | seek | obs | all
 //   scripts/test-env.sh scripts/dev.sh down
 //
 // Needs scripts/assets.sh (the media) and `pnpm --filter @smash-clips/relay bundle-page` (the test page) first.
@@ -416,6 +416,58 @@ const reload = async (api: StandInApi) => {
   bob.kill();
 };
 
+// ---- a long pause: the file keeps the gap ---------------------------------------------
+
+/** Where a file's media sits on its own timeline: every packet's time, in order. */
+const packetTimes = (path: string): number[] =>
+  execFileSync("ffprobe", ["-v", "error", "-show_entries", "packet=pts_time", "-of", "csv=p=0", path], { maxBuffer: 1 << 28 })
+    .toString()
+    .split("\n")
+    .filter((line) => line.trim())
+    .map(Number);
+
+/**
+ * A microphone muted and a camera switched off for half a minute, then on
+ * again. A browser carries its RTP clock on through the pause, so the
+ * timestamps jump by its length. The first joined runs (D45) showed the
+ * converter starting such a track's time over after the jump: the file was
+ * as long as its media, not as long as the track, and everything after the
+ * pause sat on top of the start.
+ */
+const pause = async (api: StandInApi) => {
+  const room = randomUUID();
+  const dir = outDir("pause");
+  say(`story "pause": room ${room}`);
+  await openRoom(room);
+  const alice = await person(api, "alice", { cameraFile: CAMERA, microphoneFile: VOICE });
+  await join(alice, room);
+  const tracks = await on(alice, "publishCameraAndMic");
+  await api.waitFor("track-started", (c) => c.track.id === tracks.mic);
+  await sleep(8000);
+  say("the microphone is muted and the camera switched off, for 30 s");
+  await on(alice, "pause", tracks.mic);
+  await on(alice, "pause", tracks.camera);
+  await sleep(30_000);
+  await on(alice, "unpause", tracks.mic);
+  await on(alice, "unpause", tracks.camera);
+  await sleep(8000);
+  await closeRoom(room);
+  const closed = await api.waitFor("room-closed", (c) => c.room === room, 60);
+  const files = await fetchRecorded(closed, dir);
+  check("both tracks became files", files.length === 2 && closed.unrecorded.length === 0);
+  for (const file of files) {
+    const what = file.track.track.source;
+    const span = (file.track.lastFrameAtMs - file.track.firstFrameAtMs) / 1000;
+    const times = packetTimes(file.path);
+    const backwards = times.filter((t, i) => i > 0 && t < times[i - 1]! - 0.001).length;
+    const gaps = times.map((t, i) => (i > 0 ? t - times[i - 1]! : 0)).filter((gap) => gap > 5);
+    check(`the ${what}'s file is as long as the track was, pause included`, Math.abs(file.info.duration - span) < 0.5 && span > 44, `the file is ${file.info.duration.toFixed(2)} s; first to last frame ${span.toFixed(2)} s`);
+    check(`the ${what}'s time never runs backwards, and has one gap, of the pause's length`, backwards === 0 && gaps.length === 1 && Math.abs(gaps[0]! - 30) < 3, `${backwards} packets before their predecessor; gaps over 5 s: ${gaps.map((gap) => gap.toFixed(2)).join(", ") || "none"}`);
+    check(`the ${what} decodes without error`, file.info.decodeErrors === 0);
+  }
+  alice.kill();
+};
+
 // ---- a second join takes the first one's place ---------------------------------------------------
 
 const replace = async (api: StandInApi) => {
@@ -804,7 +856,7 @@ const obs = async (api: StandInApi) => {
   bob.kill();
 };
 
-const stories: Record<string, (api: StandInApi) => Promise<void>> = { night, reload, replace, feed, "recorder-kill": recorderKill, "relay-restart": relayRestart, sigterm, "api-down": apiDown, seek, obs };
+const stories: Record<string, (api: StandInApi) => Promise<void>> = { night, reload, replace, feed, pause, "recorder-kill": recorderKill, "relay-restart": relayRestart, sigterm, "api-down": apiDown, seek, obs };
 // `seek` takes minutes and `obs` needs the companion's image; both are asked for by name.
 const wanted = process.argv[2] === "all" ? Object.keys(stories).filter((name) => name !== "seek" && name !== "obs") : process.argv.slice(2);
 if (wanted.length === 0 || wanted.some((name) => !stories[name])) {
