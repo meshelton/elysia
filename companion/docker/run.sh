@@ -3,7 +3,12 @@
 #
 #   companion/docker/run.sh          OBS sends its offer to a fake WHIP endpoint
 #   companion/docker/run.sh live     OBS goes properly live into a LiveKit
-#                                    Ingress started here, on a private network
+#                                    Ingress started here, on a private network,
+#                                    and a LiveKit Egress records the sound that
+#                                    arrives, to check it is the game's only
+#   companion/docker/run.sh live plugin
+#                                    the same with obs-pipewire-audio-capture
+#                                    installed in OBS
 #   companion/docker/run.sh site '<link>' [seconds]
 #                                    the companion and OBS against a real site:
 #                                    the link is what "Go live with OBS" on the
@@ -22,7 +27,7 @@ NET=sc-companion-net
 LK_CLI=livekit/livekit-cli:v2.20.1
 
 cleanup() {
-  $DOCKER rm -f sc-companion-obs-run sc-companion-livekit sc-companion-ingress sc-companion-redis >/dev/null 2>&1 || true
+  $DOCKER rm -f sc-companion-obs-run sc-companion-livekit sc-companion-ingress sc-companion-egress sc-companion-redis sc-companion-tone >/dev/null 2>&1 || true
   $DOCKER network rm "$NET" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -61,14 +66,27 @@ if [ "$MODE" = live ]; then
   $DOCKER run -d --name sc-companion-ingress --network "$NET" \
     -e INGRESS_CONFIG_BODY="$(printf 'api_key: %s\napi_secret: %s\nws_url: ws://sc-companion-livekit:7880\nredis:\n  address: sc-companion-redis:6379\nwhip_port: 8080\nrtc_config:\n  udp_port: 7885\n  use_external_ip: false\nlogging:\n  level: info\n' "$KEY" "$SECRET")" \
     livekit/ingress:v1.6.0 >/dev/null
+  # The Egress writes what it records to a folder of ours. It runs as its
+  # own user, so the folder is open to all.
+  OUT=$(mktemp -d)
+  chmod 777 "$OUT"
+  $DOCKER run -d --name sc-companion-egress --network "$NET" -v "$OUT:/out" \
+    -e EGRESS_CONFIG_BODY="$(printf 'api_key: %s\napi_secret: %s\nws_url: ws://sc-companion-livekit:7880\nredis:\n  address: sc-companion-redis:6379\nlogging:\n  level: info\n' "$KEY" "$SECRET")" \
+    livekit/egress:v1.15.0 >/dev/null
   sleep 5
-  # Ask LiveKit for a WHIP ingress, as the site's server will.
-  echo '{"input_type":"WHIP_INPUT","name":"companion-test","room_name":"companion-test","participant_identity":"feed:test:game","participant_name":"Test Game"}' >"$BIN/ingress.json"
-  CREATED=$($DOCKER run --rm --network "$NET" -v "$BIN:/request:ro" "$LK_CLI" ingress create \
-    --url http://sc-companion-livekit:7880 --api-key "$KEY" --api-secret "$SECRET" /request/ingress.json 2>&1) || { echo "$CREATED"; exit 1; }
-  STREAM_KEY=$(echo "$CREATED" | sed -n 's/.*[Ss]tream[ _]*[Kk]ey[": ]*\([A-Za-z0-9]*\).*/\1/p' | head -1)
-  [ -n "$STREAM_KEY" ] || { echo "could not read the stream key from: $CREATED"; exit 1; }
-  RUN_ARGS+=(--network "$NET" -e "WHIP_URL=http://sc-companion-ingress:8080/w" -e "WHIP_KEY=$STREAM_KEY")
+  # Ask LiveKit for a WHIP ingress, as the site's server will: one for the
+  # feed, and one for the feed whose companion gets killed.
+  ingress() { # identity
+    echo "{\"input_type\":\"WHIP_INPUT\",\"name\":\"companion-test\",\"room_name\":\"companion-test\",\"participant_identity\":\"$1\",\"participant_name\":\"Test Game\"}" >"$BIN/ingress.json"
+    local created
+    created=$($DOCKER run --rm --network "$NET" -v "$BIN:/request:ro" "$LK_CLI" ingress create \
+      --url http://sc-companion-livekit:7880 --api-key "$KEY" --api-secret "$SECRET" /request/ingress.json 2>&1) || { echo "$created" >&2; exit 1; }
+    echo "$created" | sed -n 's/.*[Ss]tream[ _]*[Kk]ey[": ]*\([A-Za-z0-9]*\).*/\1/p' | head -1
+  }
+  STREAM_KEY=$(ingress feed:test:game)
+  CRASH_KEY=$(ingress feed:test:crash)
+  [ -n "$STREAM_KEY" ] && [ -n "$CRASH_KEY" ] || { echo "could not read the stream keys"; exit 1; }
+  RUN_ARGS+=(--network "$NET" -e "WHIP_URL=http://sc-companion-ingress:8080/w" -e "WHIP_KEY=$STREAM_KEY" -e "WHIP_KEY_CRASH=$CRASH_KEY" -e "SOUND=${2:-sink}")
 fi
 
 LK() { $DOCKER run --rm --network "$NET" "$LK_CLI" "$@" --url http://sc-companion-livekit:7880 --api-key "$KEY" --api-secret "$SECRET" 2>&1; }
@@ -78,18 +96,43 @@ if [ "$MODE" = live ]; then
   $DOCKER run "${RUN_ARGS[@]}" "$IMAGE" &
   # While OBS is live, ask LiveKit who is in the room and what they publish.
   SEEN=""
-  for _ in $(seq 30); do
+  for _ in $(seq 90); do
     sleep 2
     SEEN=$(LK room participants list companion-test)
     echo "$SEEN" | grep -q 'feed:test:game' && break
   done
   sleep 4
   SEEN=$(LK room participants get --room companion-test feed:test:game)
+  # Record the feed's sound as it arrives in the room: its audio track as
+  # published, with nothing mixed or re-encoded, until the feed stops.
+  # (Audio track ids start with TR_A.)
+  AUDIO_TRACK=$(echo "$SEEN" | grep -o 'TR_A[A-Za-z0-9]*' | head -1)
+  echo "{\"room_name\":\"companion-test\",\"track_id\":\"$AUDIO_TRACK\",\"file\":{\"filepath\":\"/out/feed-sound.ogg\"}}" >"$BIN/egress.json"
+  EGRESS=$($DOCKER run --rm --network "$NET" -v "$BIN:/request:ro" "$LK_CLI" egress start --type track \
+    --url http://sc-companion-livekit:7880 --api-key "$KEY" --api-secret "$SECRET" /request/egress.json 2>&1)
   wait %1
   STATUS=$?
   echo
   echo "=== what LiveKit saw while OBS was live"
   echo "$SEEN" | cut -c1-200 | head -60
+  echo
+  echo "=== the sound that reached LiveKit (the feed's audio track $AUDIO_TRACK, recorded by a LiveKit Egress)"
+  echo "$EGRESS" | cut -c1-200 | head -5
+  # The recording is finished a moment after the track ends.
+  for _ in $(seq 30); do
+    LK egress list --room companion-test | grep -q 'EGRESS_COMPLETE\|EGRESS_FAILED\|EGRESS_ABORTED' && break
+    sleep 1
+  done
+  LK egress list --room companion-test | cut -c1-200 | head -8
+  ls -l "$OUT" | tail -n +2
+  if $DOCKER run --rm --name sc-companion-tone -v "$OUT:/out:ro" "$IMAGE" python3 /home/player/tone.py /out/feed-sound.ogg 440 1000 game-only; then
+    echo "ok    the sound in the room is the game's tone, and the room's own tone is not in it"
+  else
+    echo "FAIL  the sound in the room is the game's tone, and the room's own tone is not in it"
+    STATUS=1
+  fi
+  $DOCKER run --rm -v "$OUT:/out" "$IMAGE" sh -c 'rm -f /out/* 2>/dev/null' || true
+  rm -rf "$OUT" 2>/dev/null || true
   echo
   echo "=== the Ingress's log"
   $DOCKER logs sc-companion-ingress 2>&1 | grep -iE 'whip|track|publish|error|session' \
