@@ -21,7 +21,7 @@ import {
   verifyRelayRequest,
 } from "@smash-clips/core";
 import { type BrowserServer, chromium, type Page } from "playwright-core";
-import { getObject, listObjects, type S3Config } from "../src/s3.ts";
+import { getObject, getObjectResponse, listObjects, type S3Config } from "../src/s3.ts";
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export const clock = () => new Date().toISOString().slice(11, 23);
@@ -286,6 +286,37 @@ export const bucket = {
   list: (prefix: string) => listObjects(settings.s3, prefix),
   get: (key: string) => getObject(settings.s3, key),
   json: async (key: string) => JSON.parse((await getObject(settings.s3, key)).toString("utf8")),
+};
+
+/**
+ * The bucket over plain HTTP on a local port, as a presigned link would give
+ * it, counting the bytes it hands out: to see how much of a file a reader
+ * that seeks really fetches.
+ */
+export const bucketProxy = async (port: number) => {
+  const counted = { bytes: 0, requests: 0 };
+  const server = createServer((request, response) => {
+    void (async () => {
+      const upstream = await getObjectResponse(settings.s3, decodeURIComponent((request.url ?? "/").slice(1)), request.headers.range);
+      const headers: Record<string, string> = {};
+      for (const name of ["content-type", "content-length", "content-range", "accept-ranges", "etag"]) if (upstream.headers.get(name)) headers[name] = upstream.headers.get(name)!;
+      response.writeHead(upstream.status, headers);
+      counted.requests++;
+      if (request.method === "HEAD" || !upstream.body) return response.end();
+      const reader = upstream.body.getReader();
+      // The reader may hang up early (that is the point); stop fetching when it does.
+      request.socket.on("close", () => void reader.cancel().catch(() => {}));
+      for (;;) {
+        const { done, value } = await reader.read().catch(() => ({ done: true, value: undefined }));
+        if (done || !value) break;
+        counted.bytes += value.length;
+        if (!response.write(value)) await new Promise((resolve) => response.once("drain", resolve));
+      }
+      response.end();
+    })().catch(() => response.destroy());
+  });
+  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+  return { url: (key: string) => `http://127.0.0.1:${port}/${key}`, counted, close: () => (server.closeAllConnections(), server.close()) };
 };
 
 /** What ffprobe sees in a file, and how many errors ffmpeg reports decoding all of it. */

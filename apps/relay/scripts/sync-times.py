@@ -2,15 +2,15 @@
 """Finds the flashes in video files and the beeps in audio files, on each
 file's own timestamps plus an offset, to measure how well tracks line up.
 
-The test source (see docs/spikes/mediasoup-relay.md) is black with one white
+The test source (`syncSource` in stories.ts) is black with one white
 frame at the start of every second, and silent with a 30 ms beep at the same
 instant. Every flash and every beep should therefore land on the same times in
 every track recorded from it.
 
   sync-times.py <file>[@<offset seconds>] ...
 
-The live recorder's files carry Unix time, so they need no offset. A file from
-the packet-log converter starts at zero; give it its start time from tracks.json.
+The live recorder's pieces carry Unix time, so they need no offset. A track's
+file made at the close starts at zero; give it its `firstFrameAtMs` in seconds.
 Prints, per file, the events' times modulo one second (their phase), and the
 spread between files.
 """

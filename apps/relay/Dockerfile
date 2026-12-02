@@ -41,7 +41,9 @@ RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian
   && rm -rf /var/lib/apt/lists/*
 RUN mkdir /plugins && cd /usr/lib/x86_64-linux-gnu/gstreamer-1.0 \
   && cp libgstudp.so libgstrtp.so libgstrtpmanager.so libgstmultifile.so \
-        libgstpcapparse.so libgstvideoparsersbad.so libgstcodectimestamper.so libgstopusparse.so /plugins/
+        libgstpcapparse.so libgstvideoparsersbad.so libgstcodectimestamper.so libgstopusparse.so /plugins/ \
+  # The one library of the "bad" set those link to. Its package would bring Mesa and LLVM with it (200 MB).
+  && mkdir /libs && cp -a /usr/lib/x86_64-linux-gnu/libgstcodecparsers-1.0.so.0* /libs/
 
 # ---- npm packages ---------------------------------------------------------------
 FROM node:26.14.0-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS deps
@@ -60,16 +62,18 @@ RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian
   && rm -f /etc/apt/sources.list.d/* \
   && apt-get -o Acquire::Retries=5 update \
   && apt-get install -y --no-install-recommends \
-       libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 libgstreamer-plugins-bad1.0-0 gstreamer1.0-tools \
+       libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 gstreamer1.0-tools \
        libopus0 python3-gi gir1.2-gstreamer-1.0 \
   && rm -rf /var/lib/apt/lists/* /usr/share/doc /usr/share/man /usr/share/locale
 COPY --from=plugins /plugins/ /usr/lib/x86_64-linux-gnu/gstreamer-1.0/
+COPY --from=plugins /libs/ /usr/lib/x86_64-linux-gnu/
 COPY --from=fmp4 /src/target/release/libgstisobmff.so /usr/lib/x86_64-linux-gnu/gstreamer-1.0/
 # Fails the build if an element the recorder or the converter names is missing.
 RUN for element in udpsrc rtpjitterbuffer rtph264depay rtpopusdepay h264parse opusparse h264timestamper \
       isofmp4mux multifilesink pcapparse fdsrc fdsink; do \
       gst-inspect-1.0 --exists "$element" || { echo "missing GStreamer element: $element" >&2; exit 1; }; \
     done \
+  && ! ldd /usr/lib/x86_64-linux-gnu/gstreamer-1.0/*.so | grep "not found" \
   && python3 -c 'import gi; gi.require_version("Gst", "1.0"); from gi.repository import Gst; Gst.init(None)'
 WORKDIR /app
 COPY --from=deps /app /app

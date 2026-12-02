@@ -4,17 +4,18 @@
 // a line per check; the exit code is the number of checks that failed.
 //
 //   scripts/test-env.sh scripts/dev.sh up
-//   scripts/test-env.sh node scripts/stories.ts night | reload | replace | feed | recorder-kill | relay-restart | api-down | all
+//   scripts/test-env.sh node scripts/stories.ts night | reload | replace | feed | recorder-kill | relay-restart | api-down | seek | all
 //   scripts/test-env.sh scripts/dev.sh down
 //
 // Needs scripts/assets.sh (the media) and `pnpm --filter @smash-clips/relay bundle-page` (the test page) first.
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { livePiecesInRange, type RelayCallback, type RelayLiveIndex, relayKeys, whipResourcePath } from "@smash-clips/core";
 import { withoutInit } from "../src/liveIndex.ts";
 import {
   bucket,
+  bucketProxy,
   cleanUp,
   closeRoom,
   command,
@@ -649,8 +650,49 @@ const apiDown = async (api: StandInApi) => {
   page.kill();
 };
 
-const stories: Record<string, (api: StandInApi) => Promise<void>> = { night, reload, replace, feed, "recorder-kill": recorderKill, "relay-restart": relayRestart, "api-down": apiDown };
-const wanted = process.argv[2] === "all" ? Object.keys(stories) : process.argv.slice(2);
+// ---- a long file, read by seeking -----------------------------------------------------------------
+
+const run = (program: string, args: string[]): Promise<string> => new Promise((resolve, reject) => execFile(program, args, { maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => (error ? reject(error) : resolve(stdout))));
+
+const seek = async (api: StandInApi) => {
+  const room = randomUUID();
+  const dir = outDir("seek");
+  const minutes = Number(process.env["SEEK_MINUTES"] ?? 4);
+  say(`story "seek": room ${room}; a game feed for ${minutes} minutes`);
+  await openRoom(room);
+  const game = whipPublish(GAME, await whipToken(room, "user-alice", "alice", randomUUID(), "Switch"), { quiet: true });
+  await api.waitFor("track-started", (c) => c.room === room && c.track.source === "game");
+  await sleep(minutes * 60_000);
+  game.kill("SIGINT");
+  await sleep(1500);
+  const memoryBefore = (await stats()).pid;
+  await closeRoom(room);
+  const closed = await api.waitFor("room-closed", (c) => c.room === room, 300);
+  say(`room-closed arrived ${((Date.now() - closed.closedAtMs) / 1000).toFixed(1)} s after the close (relay pid ${memoryBefore})`);
+  const video = closed.recorded.find((r) => r.track.source === "game")!;
+  const seconds = (video.lastFrameAtMs - video.firstFrameAtMs) / 1000;
+  console.log(`    the game's file: ${(video.bytes / 1e6).toFixed(1)} MB, ${seconds.toFixed(1)} s`);
+  const proxy = await bucketProxy(Number(process.env["RELAY_TEST_PROXY_PORT"] ?? 18791));
+  const tail = (await bucket.get(video.file)).subarray(-64 * 1024);
+  check("the file ends with an index of its fragments (mfra)", tail.includes(Buffer.from("mfra")) && tail.includes(Buffer.from("tfra")) && tail.subarray(-12, -8).toString("latin1") === "mfro");
+  const from = Math.floor(seconds - 20);
+  // Not the Sync kind: the proxy runs in this process and must be able to answer.
+  await run("ffmpeg", ["-v", "error", "-y", "-ss", String(from), "-i", proxy.url(video.file), "-t", "5", "-c", "copy", `${dir}/cut.mp4`]);
+  const cut = probe(`${dir}/cut.mp4`);
+  check(
+    `ffmpeg -ss ${from} -t 5 -c copy over HTTP fetches a small part of the file, not all of it`,
+    proxy.counted.bytes < video.bytes / 8 && cut.frames >= 290 && cut.frames <= 420 && cut.decodeErrors === 0,
+    `${(proxy.counted.bytes / 1e6).toFixed(1)} MB fetched of ${(video.bytes / 1e6).toFixed(1)} MB in ${proxy.counted.requests} requests; the cut has ${cut.frames} frames`,
+  );
+  proxy.counted.bytes = 0;
+  const first = JSON.parse(await run("ffprobe", ["-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_entries", "frame=pts_time", "-of", "json", proxy.url(video.file)]));
+  check("its first frame is at timestamp 0", Number(first.frames[0].pts_time) === 0, `pts_time ${first.frames[0].pts_time}`);
+  proxy.close();
+};
+
+const stories: Record<string, (api: StandInApi) => Promise<void>> = { night, reload, replace, feed, "recorder-kill": recorderKill, "relay-restart": relayRestart, "api-down": apiDown, seek };
+// `seek` takes minutes and is asked for by name.
+const wanted = process.argv[2] === "all" ? Object.keys(stories).filter((name) => name !== "seek") : process.argv.slice(2);
 if (wanted.length === 0 || wanted.some((name) => !stories[name])) {
   console.error(`usage: node scripts/stories.ts ${Object.keys(stories).join(" | ")} | all`);
   process.exit(2);

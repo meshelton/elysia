@@ -13,7 +13,7 @@ const encode = (s: string) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => "
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
-const request = async (config: S3Config, method: string, key: string, query: Record<string, string>, body?: Uint8Array | string): Promise<Response> => {
+const request = async (config: S3Config, method: string, key: string, query: Record<string, string>, body?: Uint8Array | string, unsigned: Record<string, string> = {}): Promise<Response> => {
   const url = new URL(config.endpoint);
   const path = `/${config.bucket}${key ? "/" + key.split("/").map(encode).join("/") : ""}`;
   const queryString = Object.keys(query).sort().map((k) => `${encode(k)}=${encode(query[k]!)}`).join("&");
@@ -30,7 +30,7 @@ const request = async (config: S3Config, method: string, key: string, query: Rec
   const { host: _host, ...sent } = headers;
   const init: RequestInit = {
     method,
-    headers: { ...sent, authorization: `AWS4-HMAC-SHA256 Credential=${config.accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}` },
+    headers: { ...unsigned, ...sent, authorization: `AWS4-HMAC-SHA256 Credential=${config.accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}` },
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   };
   if (body !== undefined) init.body = body as unknown as BodyInit;
@@ -55,6 +55,9 @@ export const putObject = async (config: S3Config, key: string, body: Uint8Array 
 
 export const getObject = async (config: S3Config, key: string): Promise<Buffer> =>
   Buffer.from(await (await ok(await request(config, "GET", key, {}), `get ${key}`)).arrayBuffer());
+
+/** A GET as storage answers it, with a byte range when given: for readers that seek (the tests' proxy). */
+export const getObjectResponse = (config: S3Config, key: string, range?: string): Promise<Response> => request(config, "GET", key, {}, undefined, range ? { range } : {});
 
 /** The object, or undefined when there is none. Any other failure throws. */
 export const getObjectIfThere = async (config: S3Config, key: string): Promise<Buffer | undefined> => {

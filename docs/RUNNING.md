@@ -68,6 +68,19 @@ What to expect: `GET /api/live` says `available` once the relay's `/v1/health` a
 
 `pnpm check` runs the pin check, the typecheck and every test. It needs Docker for one throwaway Postgres.
 
+### The relay (D42)
+
+The mediasoup relay that is to replace LiveKit runs beside all of this, from its production image. LiveKit stays the default; the API uses the relay when `LIVE_BACKEND=relay`.
+
+```sh
+apps/relay/scripts/dev.sh up      # the relay (port 8787, media on 44444) and a MinIO of its own (9100); the first run builds the image
+apps/relay/scripts/dev.sh down
+```
+
+`up` prints the four settings the API needs (`LIVE_BACKEND`, `RELAY_PUBLIC_URL`, `RELAY_INTERNAL_URL`, `RELAY_SECRET`) and the bucket it writes to. To make it use the API's bucket, secret and address, give them in the environment (`RELAY_S3_ENDPOINT`, `RELAY_S3_BUCKET`, `RELAY_S3_ACCESS_KEY`, `RELAY_S3_SECRET_KEY`, `RELAY_SECRET`, `RELAY_API_URL`); `apps/relay/README.md` has the list. It refuses to start on a port that is taken.
+
+The relay's own real-run tests need no API: `cd apps/relay`, then `scripts/assets.sh`, `pnpm bundle-page`, `scripts/test-env.sh scripts/dev.sh up` and `scripts/test-env.sh node scripts/stories.ts all`. They use their own ports and container names (`sc-relay-test`), so they can run beside the stack above.
+
 ## Durable work: what is running, stuck or failed
 
 Clip rendering, session assembly and the match workflow are workflows the API runs itself and keeps in Postgres (D39). They go on by themselves after a restart; there is nothing to run at start-up. An admin can see and steer them (there is no page for it yet). Signed in as an admin, with the session cookie in a jar:
