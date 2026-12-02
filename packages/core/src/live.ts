@@ -105,7 +105,12 @@ export const feedOfTrack = (
   }
   const media = mediaOf(track);
   if (media === undefined) return undefined;
-  const label = obsFeedLabel(identity) ?? DEFAULT_FEED_LABEL;
+  // A label in the identity wins, as it always has (LiveKit, D29). On the
+  // relay the identity carries none (`feed:<user id>:<feed id>`) and the
+  // feed's tracks are named after the feed instead (`liveKitTrackOf` in
+  // `relay.ts`), so the label is read from the name.
+  const named = track.name?.startsWith(GAME_TRACK_PREFIX) ? track.name.slice(GAME_TRACK_PREFIX.length) : undefined;
+  const label = obsFeedLabel(identity) ?? (named || DEFAULT_FEED_LABEL);
   return { kind: "game", label: media === "video" ? label : `${label} audio` };
 };
 
@@ -118,12 +123,43 @@ export const LiveStatus = Schema.Struct({
 });
 export type LiveStatus = typeof LiveStatus.Type;
 
-/** What the room page needs to connect. */
-export const LiveJoin = Schema.Struct({
+/**
+ * What the room page needs to connect when LiveKit runs the room. `backend`
+ * is absent in answers from before there was a choice, and absent means LiveKit.
+ */
+export const LiveKitJoin = Schema.Struct({
+  backend: Schema.optionalKey(Schema.Literal("livekit")),
   /** LiveKit's WebSocket address. */
   url: Schema.String,
   /** A token for this user in this room. */
   token: Schema.String,
   room: Schema.String,
 });
+export type LiveKitJoin = typeof LiveKitJoin.Type;
+
+/**
+ * What the room page needs to connect when the relay runs the room
+ * (`relay.ts`). The same three fields mean the same things, so the page's
+ * `connect(url, token)` takes either.
+ */
+export const RelayJoin = Schema.Struct({
+  backend: Schema.Literal("relay"),
+  /** The relay protocol the API speaks (`RELAY_PROTOCOL_VERSION`). A page built for another reloads itself. */
+  version: Schema.Int,
+  /** The relay's signalling WebSocket, e.g. `wss://relay.example.com/v1/signal` (`relaySignalUrl`). */
+  url: Schema.String,
+  /** A page token (`RelayPageClaims`): good for opening the socket within `expiresInSeconds`. */
+  token: Schema.String,
+  /** The room, which is the session's id. */
+  room: Schema.String,
+  /** How long the token can be used for, in seconds from now. */
+  expiresInSeconds: Schema.Finite,
+});
+export type RelayJoin = typeof RelayJoin.Type;
+
+/** `POST /api/live/join`: the answer, for whichever backend runs the room (`liveBackendOf`). */
+export const LiveJoin = Schema.Union([RelayJoin, LiveKitJoin]);
 export type LiveJoin = typeof LiveJoin.Type;
+
+/** Which backend a join answer is for. */
+export const liveBackendOf = (join: LiveJoin): "livekit" | "relay" => join.backend ?? "livekit";

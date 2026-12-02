@@ -8,3 +8,4 @@ export * from "./live.ts";
 export * from "./matchRuns.ts";
 export * from "./model.ts";
 export * from "./module.ts";
+export * from "./relay.ts";

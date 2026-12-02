@@ -289,6 +289,13 @@ export const WorkflowsApi = HttpApiGroup.make("workflows")
  */
 export const LIVEKIT_WEBHOOK_PATH = "/api/webhooks/livekit";
 
+/**
+ * The relay posts its callbacks to `RELAY_CALLBACK_PATH` (`relay.ts`),
+ * `/api/webhooks/relay`, when it runs the room instead of LiveKit. Like
+ * LiveKit's webhooks it is not part of the typed API: the server checks the
+ * relay's signature over the raw body.
+ */
+
 export const Api = HttpApi.make("SmashClips")
   .add(AccountApi)
   .add(SessionsApi)
