@@ -1,24 +1,19 @@
-// The four S3 calls the relay and its converter need (put, get, list, delete),
-// signed with AWS Signature Version 4 by hand so the spike has no SDK. The real
-// site already has an S3 layer (@distilled.cloud/s3); a production relay would
-// use whichever the rest of the server uses.
+// The S3 calls the relay needs (put, get, head, list, and a multipart upload
+// for files of any size), signed with AWS Signature Version 4 by hand.
+// Path-style addresses, so it works against MinIO, DigitalOcean Spaces and R2
+// as well as AWS. Every call has a time limit: storage that accepts a
+// connection and never answers must not hold anything up for ever.
 import { createHash, createHmac } from "node:crypto";
 
 export type S3Config = { endpoint: string; region: string; bucket: string; accessKey: string; secretKey: string };
-
-export const s3ConfigFromEnv = (): S3Config => ({
-  endpoint: process.env["RELAY_S3_ENDPOINT"] ?? "http://127.0.0.1:9100",
-  region: process.env["RELAY_S3_REGION"] ?? "us-east-1",
-  bucket: process.env["RELAY_S3_BUCKET"] ?? "relay",
-  accessKey: process.env["RELAY_S3_ACCESS_KEY"] ?? "relaydev",
-  secretKey: process.env["RELAY_S3_SECRET_KEY"] ?? "relaydev-secret",
-});
 
 const sha256 = (data: string | Uint8Array) => createHash("sha256").update(data).digest("hex");
 const hmac = (key: string | Buffer, data: string) => createHmac("sha256", key).update(data).digest();
 const encode = (s: string) => encodeURIComponent(s).replace(/[!'()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
 
-const request = async (config: S3Config, method: string, key: string, query: Record<string, string>, body?: Uint8Array): Promise<Response> => {
+const REQUEST_TIMEOUT_MS = 30_000;
+
+const request = async (config: S3Config, method: string, key: string, query: Record<string, string>, body?: Uint8Array | string): Promise<Response> => {
   const url = new URL(config.endpoint);
   const path = `/${config.bucket}${key ? "/" + key.split("/").map(encode).join("/") : ""}`;
   const queryString = Object.keys(query).sort().map((k) => `${encode(k)}=${encode(query[k]!)}`).join("&");
@@ -36,8 +31,9 @@ const request = async (config: S3Config, method: string, key: string, query: Rec
   const init: RequestInit = {
     method,
     headers: { ...sent, authorization: `AWS4-HMAC-SHA256 Credential=${config.accessKey}/${scope}, SignedHeaders=${signedHeaders}, Signature=${signature}` },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   };
-  if (body) init.body = body as unknown as BodyInit;
+  if (body !== undefined) init.body = body as unknown as BodyInit;
   return fetch(`${url.origin}${path}${queryString ? "?" + queryString : ""}`, init);
 };
 
@@ -46,17 +42,31 @@ const ok = async (response: Response, what: string): Promise<Response> => {
   return response;
 };
 
+/** Makes the bucket if it is not there. For local runs; a real bucket is made by the stack. */
 export const createBucket = async (config: S3Config): Promise<void> => {
   const response = await request(config, "PUT", "", {});
   if (!response.ok && response.status !== 409) throw new Error(`create bucket: ${response.status} ${await response.text()}`);
+  await response.arrayBuffer().catch(() => {});
 };
 
-export const putObject = async (config: S3Config, key: string, body: Uint8Array): Promise<void> => {
-  await ok(await request(config, "PUT", key, {}, body), `put ${key}`);
+export const putObject = async (config: S3Config, key: string, body: Uint8Array | string): Promise<void> => {
+  await (await ok(await request(config, "PUT", key, {}, body), `put ${key}`)).arrayBuffer();
 };
 
 export const getObject = async (config: S3Config, key: string): Promise<Buffer> =>
   Buffer.from(await (await ok(await request(config, "GET", key, {}), `get ${key}`)).arrayBuffer());
+
+/** The object, or undefined when there is none. Any other failure throws. */
+export const getObjectIfThere = async (config: S3Config, key: string): Promise<Buffer | undefined> => {
+  const response = await request(config, "GET", key, {});
+  if (response.status === 404) {
+    await response.arrayBuffer().catch(() => {});
+    return undefined;
+  }
+  return Buffer.from(await (await ok(response, `get ${key}`)).arrayBuffer());
+};
+
+const unescapeXml = (text: string) => text.replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 
 /** Every key under a prefix with its size, in key order. */
 export const listObjects = async (config: S3Config, prefix: string): Promise<{ key: string; size: number }[]> => {
@@ -67,9 +77,67 @@ export const listObjects = async (config: S3Config, prefix: string): Promise<{ k
     if (token) query["continuation-token"] = token;
     const xml = await (await ok(await request(config, "GET", "", query), `list ${prefix}`)).text();
     for (const m of xml.matchAll(/<Contents>.*?<Key>(.*?)<\/Key>.*?<Size>(\d+)<\/Size>.*?<\/Contents>/gs)) {
-      found.push({ key: m[1]!.replace(/&amp;/g, "&"), size: Number(m[2]) });
+      found.push({ key: unescapeXml(m[1]!), size: Number(m[2]) });
     }
-    token = xml.match(/<NextContinuationToken>(.*?)<\/NextContinuationToken>/)?.[1];
+    const next = xml.match(/<NextContinuationToken>(.*?)<\/NextContinuationToken>/)?.[1];
+    token = next === undefined ? undefined : unescapeXml(next);
   } while (token);
-  return found.sort((a, b) => (a.key < b.key ? -1 : 1));
+  return found.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 };
+
+/**
+ * An upload in parts, for a file that is produced as a stream and may be
+ * gigabytes. Nothing appears at the key until `complete`; an upload that is
+ * abandoned leaves no object behind (its parts linger until the bucket's
+ * lifecycle rule, or `abort`, removes them).
+ */
+export type MultipartUpload = {
+  part: (body: Uint8Array) => Promise<void>;
+  complete: () => Promise<void>;
+  abort: () => Promise<void>;
+};
+
+export const startMultipartUpload = async (config: S3Config, key: string): Promise<MultipartUpload> => {
+  const created = await (await ok(await request(config, "POST", key, { uploads: "" }, ""), `start upload ${key}`)).text();
+  const uploadId = created.match(/<UploadId>(.*?)<\/UploadId>/)?.[1];
+  if (!uploadId) throw new Error(`start upload ${key}: no upload id in the answer`);
+  const id = unescapeXml(uploadId);
+  const etags: string[] = [];
+  return {
+    part: async (body) => {
+      const number = etags.length + 1;
+      etags.push(""); // keeps the number even if two parts were ever sent at once
+      const response = await ok(await request(config, "PUT", key, { partNumber: String(number), uploadId: id }, body), `upload part ${number} of ${key}`);
+      await response.arrayBuffer();
+      const etag = response.headers.get("etag");
+      if (!etag) throw new Error(`upload part ${number} of ${key}: no ETag in the answer`);
+      etags[number - 1] = etag;
+    },
+    complete: async () => {
+      const xml = `<CompleteMultipartUpload>${etags.map((etag, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${etag}</ETag></Part>`).join("")}</CompleteMultipartUpload>`;
+      const answer = await (await ok(await request(config, "POST", key, { uploadId: id }, xml), `complete upload ${key}`)).text();
+      // S3 can answer 200 with an error inside.
+      if (/<Error>/.test(answer)) throw new Error(`complete upload ${key}: ${answer.slice(0, 300)}`);
+    },
+    abort: async () => {
+      await (await request(config, "DELETE", key, { uploadId: id })).arrayBuffer().catch(() => {});
+    },
+  };
+};
+
+/** What the relay does with storage, so that tests can stand in for it. */
+export type Storage = {
+  put: (key: string, body: Uint8Array | string) => Promise<void>;
+  get: (key: string) => Promise<Buffer>;
+  getIfThere: (key: string) => Promise<Buffer | undefined>;
+  list: (prefix: string) => Promise<{ key: string; size: number }[]>;
+  multipart: (key: string) => Promise<MultipartUpload>;
+};
+
+export const s3Storage = (config: S3Config): Storage => ({
+  put: (key, body) => putObject(config, key, body),
+  get: (key) => getObject(config, key),
+  getIfThere: (key) => getObjectIfThere(config, key),
+  list: (prefix) => listObjects(config, prefix),
+  multipart: (key) => startMultipartUpload(config, key),
+});

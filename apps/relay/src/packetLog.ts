@@ -1,10 +1,14 @@
-// The safety net: every RTP packet of every track of a room, appended to a pcap
-// file exactly as it came out of mediasoup, and uploaded as a new object every
-// couple of seconds. Nothing is parsed at record time beyond the 12-byte RTP
-// header (sequence number, to notice a gap and ask for a keyframe).
+// The record of a night: every RTP packet of every track of a room, appended to
+// a pcap file exactly as it came out of mediasoup, and uploaded as a new object
+// every couple of seconds. Nothing is parsed at record time beyond the 12-byte
+// RTP header (sequence number, to notice a gap and ask for a keyframe).
 //
-// Objects: <prefix>/pcap/000001.pcap, 000002.pcap, ... Each is a complete pcap
-// file. Killing the relay loses what was appended since the last upload began.
+// Objects: raw/<room>/pcap/<run>/000001.pcap, 000002.pcap, ... Each is a
+// complete pcap file. Killing the relay loses what was appended since the last
+// upload began. Storage that is down does not lose pieces at once: they wait
+// in memory and are tried again, oldest first, until `backlogLimitBytes` of
+// them are waiting; then the oldest is given up.
+import { relayKeys } from "@smash-clips/core";
 import { fileHeader, RECORD_OVERHEAD, senderReport, writeRecord } from "./pcap.ts";
 
 export type Upload = (key: string, body: Uint8Array) => Promise<void>;
@@ -12,25 +16,37 @@ export type Upload = (key: string, body: Uint8Array) => Promise<void>;
 /** Server time in microseconds since 1970, finer than Date.now(). */
 export const nowMicros = (): number => Math.round((performance.timeOrigin + performance.now()) * 1000);
 
+export const PACKET_LOG_INTERVAL_MS = 2000;
+
 export class PacketLog {
   private buffer = Buffer.allocUnsafe(4 * 1024 * 1024);
   private used = 0;
   private piece = 0;
-  private uploading: Promise<void> = Promise.resolve();
+  private waiting: { key: string; body: Buffer }[] = [];
+  private waitingBytes = 0;
+  private draining: Promise<void> | undefined;
+  private closed = false;
   private timer: NodeJS.Timeout;
   /** Totals, for the measurements. */
   packets = 0;
   bytes = 0;
+  uploadedPieces = 0;
   failedUploads = 0;
 
-  private readonly prefix: string;
+  private readonly room: string;
+  private readonly run: string;
   private readonly upload: Upload;
+  private readonly backlogLimitBytes: number;
+  private readonly retryMs: number;
 
-  constructor(prefix: string, upload: Upload, intervalMs: number) {
-    this.prefix = prefix;
+  constructor(room: string, run: string, upload: Upload, options: { intervalMs?: number; backlogLimitBytes?: number; retryMs?: number } = {}) {
+    this.room = room;
+    this.run = run;
     this.upload = upload;
+    this.backlogLimitBytes = options.backlogLimitBytes ?? 256 * 1024 * 1024;
+    this.retryMs = options.retryMs ?? 1000;
     this.startPiece();
-    this.timer = setInterval(() => this.flush(), intervalMs);
+    this.timer = setInterval(() => void this.flush(), options.intervalMs ?? PACKET_LOG_INTERVAL_MS);
   }
 
   private startPiece() {
@@ -40,6 +56,7 @@ export class PacketLog {
 
   /** Appends one RTP or RTCP packet of the track that owns `port`. */
   append(port: number, packet: Uint8Array, timeMicros = nowMicros()) {
+    if (this.closed) return;
     const needed = RECORD_OVERHEAD + packet.length;
     if (this.used + needed > this.buffer.length) {
       const bigger = Buffer.allocUnsafe(this.buffer.length * 2);
@@ -55,32 +72,64 @@ export class PacketLog {
     this.append(port, senderReport(sr));
   }
 
-  /** Hands what has been appended to storage as the next piece. Pieces go up one at a time, in order. */
-  flush(): Promise<void> {
-    if (this.used <= 24) return this.uploading;
-    const body = Buffer.from(this.buffer.subarray(0, this.used));
-    const key = `${this.prefix}/pcap/${String(++this.piece).padStart(6, "0")}.pcap`;
-    this.startPiece();
-    this.uploading = this.uploading.then(async () => {
-      // A spike's retry: three tries, then the piece is dropped and counted.
-      // A real relay would spool pieces to disk and keep trying.
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          return await this.upload(key, body);
-        } catch (error) {
-          if (attempt === 3) {
-            this.failedUploads++;
-            console.error(`packet log: gave up on ${key}:`, error);
-          } else await new Promise((r) => setTimeout(r, 500 * attempt));
-        }
-      }
-    });
-    return this.uploading;
+  /** How many pieces are waiting to be uploaded. */
+  get backlog(): number {
+    return this.waiting.length;
   }
 
+  /** Hands what has been appended to storage as the next piece. Pieces go up one at a time, in order. */
+  flush(): Promise<void> {
+    if (this.used > 24) {
+      const body = Buffer.from(this.buffer.subarray(0, this.used));
+      this.waiting.push({ key: relayKeys.packetLogPiece(this.room, this.run, ++this.piece), body });
+      this.waitingBytes += body.length;
+      this.startPiece();
+      while (this.waitingBytes > this.backlogLimitBytes && this.waiting.length > 1) {
+        const dropped = this.waiting.shift()!;
+        this.waitingBytes -= dropped.body.length;
+        this.failedUploads++;
+        console.error(`packet log: storage has been failing too long; gave up on ${dropped.key}`);
+      }
+    }
+    this.draining ??= this.drain().finally(() => (this.draining = undefined));
+    return this.draining;
+  }
+
+  private async drain() {
+    let failures = 0;
+    while (this.waiting.length > 0) {
+      const next = this.waiting[0]!;
+      try {
+        await this.upload(next.key, next.body);
+        failures = 0;
+        this.uploadedPieces++;
+      } catch (error) {
+        failures++;
+        if (failures === 1) console.error(`packet log: upload of ${next.key} failed, trying again: ${error instanceof Error ? error.message : String(error)}`);
+        // When closing, a few tries and then the piece is given up; otherwise keep trying.
+        if (this.closed && failures >= 3) {
+          this.failedUploads++;
+        } else {
+          await new Promise((r) => setTimeout(r, Math.min(10_000, this.retryMs * 2 ** Math.min(failures - 1, 4))));
+          continue;
+        }
+      }
+      // Remove it only now, and only if it is still the oldest (the limit may have dropped it meanwhile).
+      if (this.waiting[0] === next) {
+        this.waiting.shift();
+        this.waitingBytes -= next.body.length;
+      }
+    }
+  }
+
+  /** The last piece is handed over and everything waiting is uploaded (or, storage being down, given up after three tries each). */
   async close() {
-    clearInterval(this.timer);
-    await this.flush();
+    if (!this.closed) {
+      clearInterval(this.timer);
+      void this.flush();
+      this.closed = true;
+    }
+    while (this.waiting.length > 0 || this.draining) await (this.draining ?? this.flush());
   }
 }
 

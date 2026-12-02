@@ -87,3 +87,21 @@ export const readRecords = (file: Buffer): PcapRecord[] => {
 
 /** RTCP packet types sit where RTP has marker + payload type; 192..223 cannot be RTP here. */
 export const isRtcp = (packet: Uint8Array): boolean => packet.length >= 2 && packet[1]! >= 192 && packet[1]! <= 223;
+
+/**
+ * An RTP packet without its header extension (RFC 3550, 5.3.1): the X bit
+ * cleared and the extension block cut out; everything else as it was. A packet
+ * that has none, or is too short to be read, is returned as it is. The
+ * converter feeds GStreamer packets without extensions, because its
+ * depayloaders (1.26) can abort on them and nothing downstream reads them.
+ */
+export const withoutHeaderExtension = (packet: Buffer): Buffer => {
+  if (packet.length < 12 || (packet[0]! & 0x10) === 0) return packet;
+  const extensionAt = 12 + 4 * (packet[0]! & 0x0f);
+  if (extensionAt + 4 > packet.length) return packet;
+  const payloadAt = extensionAt + 4 + 4 * packet.readUInt16BE(extensionAt + 2);
+  if (payloadAt > packet.length) return packet;
+  const out = Buffer.concat([packet.subarray(0, extensionAt), packet.subarray(payloadAt)]);
+  out[0] = out[0]! & ~0x10;
+  return out;
+};

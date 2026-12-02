@@ -1,77 +1,101 @@
 // Drives the live recorder (recorder/recorder.py): one GStreamer process for the
 // whole relay, a pipeline per track. This side starts the process, restarts it
-// when it dies, tells it which tracks to record, and keeps each track's index
-// of pieces in the bucket. Media never passes through here: mediasoup sends each
-// track's RTP straight to the recorder over a local UDP port.
+// when it dies, tells it which tracks to record, uploads each file it closes
+// and keeps each track's index of pieces in the bucket. Media never passes
+// through here on its way in: mediasoup sends each track's RTP straight to the
+// recorder over a local UDP port. On its way out, each finished piece is read
+// from the spool directory once and put in the bucket.
 import { type ChildProcess, spawn } from "node:child_process";
+import { mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { createInterface } from "node:readline";
+import { type Id, relayKeys } from "@smash-clips/core";
+import { initOf, LiveIndexBook } from "./liveIndex.ts";
+import type { Storage } from "./s3.ts";
 
 export type RecorderTrack = {
-  id: string;
+  id: Id;
+  room: string;
   kind: "audio" | "video";
+  /** The local UDP port mediasoup sends this track's RTP to (RTCP on the next). */
   port: number;
   payloadType: number;
-  /** Where pieces go, without the part: <prefix>/<part>/00000.m4s */
-  prefix: string;
-  /** Test hook: an S3 endpoint for this track alone. */
-  endpoint?: string;
-  /** Called after the recorder (re)started listening, to ask the publisher for a keyframe. */
+  /** Called after the recorder (re)started listening, to resume the copy and ask for a keyframe. */
   onListening: () => void;
 };
 
-/** One piece of a track in storage, as listed in the track's index. Times are Unix nanoseconds. */
-export type Piece = { key: string; init: boolean; pts: number | null; duration: number; bytes: number };
+type Live = {
+  track: RecorderTrack;
+  part: number;
+  book: LiveIndexBook;
+  /** Uploads of this track, one after the other. */
+  uploads: Promise<void>;
+  removing: boolean;
+  /** Resolves when the recorder says the pipeline has finished. */
+  ended?: () => void;
+};
 
-/**
- * The muxer's buffers are stamped 1000 hours ahead of the pipeline's time (the
- * H.264 timestamper adds that so decode times can never be negative); the MP4
- * pieces themselves carry the true time. Take it off for the index.
- */
-const MUXER_OFFSET_NS = 1000 * 3600 * 1e9;
+export type RecorderState = "running" | "restarting" | "off";
 
-type Live = { track: RecorderTrack; part: number; pieces: Piece[]; dirty: boolean };
+const UPLOAD_TRIES = 5;
+const INDEX_EVERY_MS = 2000;
 
 export class LiveRecorder {
   private child: ChildProcess | undefined;
   private live = new Map<string, Live>();
   private stopped = false;
-  /** For the measurements and tests. */
+  private ready = false;
+  private indexTimer: NodeJS.Timeout;
+  /** For health, the measurements and the tests. */
   pid: number | undefined;
   restarts = 0;
+  failedUploads = 0;
+  uploadedPieces = 0;
   lastStats: { threads: number; rssKb: number; tracks: number } | undefined;
-  log: { at: number; text: string }[] = [];
 
   private readonly command: string[];
-  private readonly putIndex: (key: string, body: Uint8Array) => Promise<void>;
+  private readonly spoolDir: string;
+  private readonly storage: Storage;
 
-  constructor(command: string[], putIndex: (key: string, body: Uint8Array) => Promise<void>) {
+  constructor(command: string[], spoolDir: string, storage: Storage) {
     this.command = command;
-    this.putIndex = putIndex;
-    this.start();
-    setInterval(() => void this.writeIndexes(), 2000).unref();
+    this.spoolDir = spoolDir;
+    this.storage = storage;
+    this.indexTimer = setInterval(() => void this.writeIndexes(), INDEX_EVERY_MS);
+    this.indexTimer.unref();
   }
 
-  private note(text: string) {
-    this.log.push({ at: Date.now(), text });
-    console.log(`recorder: ${text}`);
+  get state(): RecorderState {
+    return this.ready ? "running" : "restarting";
   }
 
-  private start() {
+  /** Empties the spool (a relay that died left files behind) and starts the process. */
+  async start() {
+    await mkdir(this.spoolDir, { recursive: true });
+    for (const name of await readdir(this.spoolDir)) await rm(`${this.spoolDir}/${name}`, { recursive: true, force: true });
+    this.launch();
+  }
+
+  private launch() {
     const [program, ...args] = this.command;
     const child = spawn(program!, args, { stdio: ["pipe", "pipe", "inherit"] });
     this.child = child;
     this.pid = child.pid;
     createInterface({ input: child.stdout! }).on("line", (line) => this.onEvent(line));
-    child.on("exit", (code, signal) => {
+    child.stdin!.on("error", () => {}); // a dead recorder's pipe; its exit is handled below
+    child.on("error", (error) => console.error(`recorder: could not start: ${error.message}`));
+    child.on("close", (code, signal) => {
+      if (this.child !== child) return;
+      this.ready = false;
+      this.pid = undefined;
       if (this.stopped) return;
-      this.note(`exited (${signal ?? code}); restarting`);
+      console.error(`recorder: exited (${signal ?? code}); restarting`);
       this.restarts++;
-      setTimeout(() => this.start(), 200);
+      setTimeout(() => !this.stopped && this.launch(), 200);
     });
   }
 
   private send(command: object) {
-    this.child?.stdin?.write(JSON.stringify(command) + "\n");
+    if (this.child?.stdin?.writable) this.child.stdin.write(JSON.stringify(command) + "\n");
   }
 
   private onEvent(line: string) {
@@ -81,69 +105,114 @@ export class LiveRecorder {
     } catch {
       return;
     }
+    const id = typeof event["id"] === "string" ? event["id"] : "";
     if (event["event"] === "ready") {
-      this.note(`ready (pid ${this.pid})`);
+      this.ready = true;
+      console.log(`recorder: ready (pid ${this.pid})`);
       // After a restart every live track starts a new part.
-      for (const entry of this.live.values()) this.listen(entry);
+      for (const entry of this.live.values()) if (!entry.removing) this.listen(entry);
+      // A track that was being finished when the recorder died has nothing more to say.
+      for (const entry of this.live.values()) if (entry.removing) entry.ended?.();
     } else if (event["event"] === "piece") {
-      const entry = this.live.get(event["id"] as string);
-      if (!entry) return;
-      const n = event["n"] as number;
-      entry.pieces.push({
-        // Object 00000 is the init piece alone. Piece n of the muxer is object
-        // n + 1, which the S3 sink writes with the init piece in front, so every
-        // object plays by itself.
-        key: `${entry.track.prefix}/${entry.part}/${String(n + 1).padStart(5, "0")}.m4s`,
-        init: event["init"] as boolean,
-        pts: event["pts"] === null ? null : (event["pts"] as number) - MUXER_OFFSET_NS,
-        duration: event["duration"] as number,
-        bytes: event["bytes"] as number,
-      });
-      entry.dirty = true;
-    } else if (event["event"] === "ended") {
-      const id = event["id"] as string;
-      this.note(`track ${id} ended: ${event["reason"]}`);
       const entry = this.live.get(id);
+      const path = event["path"];
+      if (!entry || typeof path !== "string") return;
+      // The part is in the path (<spool>/<room>/<track>/<part>/<n>.m4s): a file of an earlier part can be reported late.
+      const part = Number(path.split("/").at(-2));
+      const file = { part, n: event["n"] as number, pts: event["pts"] as number | null, duration: event["duration"] as number };
+      entry.uploads = entry.uploads.then(() => this.upload(entry, path, file));
+    } else if (event["event"] === "ended") {
+      const entry = this.live.get(id);
+      const reason = String(event["reason"]);
+      if (!entry) return;
+      if (entry.removing) entry.ended?.();
       // A pipeline that failed while its track is still live is started again as a new part.
-      if (entry && String(event["reason"]).startsWith("error")) setTimeout(() => this.live.get(id) === entry && this.listen(entry), 500);
+      else if (reason.startsWith("error")) {
+        console.error(`recorder: track ${id} part ${entry.part} stopped: ${reason}`);
+        setTimeout(() => this.live.get(id) === entry && !entry.removing && this.ready && this.listen(entry), 500);
+      }
     } else if (event["event"] === "stats") {
-      this.lastStats = event as never;
+      this.lastStats = { threads: event["threads"] as number, rssKb: event["rssKb"] as number, tracks: event["tracks"] as number };
     } else if (event["event"] === "error") {
-      this.note(`error: ${event["message"]}`);
+      console.error(`recorder: ${String(event["message"])}`);
     }
+  }
+
+  private directory(entry: Live): string {
+    return `${this.spoolDir}/${entry.track.room}/${entry.track.id}/${entry.part}`;
   }
 
   private listen(entry: Live) {
     entry.part++;
-    const { id, kind, port, payloadType, prefix, endpoint } = entry.track;
-    this.send({ cmd: "add", id, kind, port, payloadType, prefix: `${prefix}/${entry.part}`, ...(endpoint ? { endpoint } : {}) });
+    const { id, kind, port, payloadType } = entry.track;
+    this.send({ cmd: "add", id, kind, port, payloadType, dir: this.directory(entry) });
     // The pipeline needs a moment to open its socket; then start on a keyframe.
-    setTimeout(() => entry.track.onListening(), 300);
+    setTimeout(() => this.live.get(id) === entry && !entry.removing && entry.track.onListening(), 300);
+  }
+
+  /** Puts one closed file in the bucket (and, for a part's first file, its init boxes), then deletes it. */
+  private async upload(entry: Live, path: string, file: { part: number; n: number; pts: number | null; duration: number }) {
+    try {
+      const body = await readFile(path);
+      if (file.n === 0) {
+        const init = initOf(body);
+        await this.put(entry.book.initKey(file.part), init);
+        entry.book.addInit(file.part, init.length);
+      }
+      await this.put(entry.book.pieceKey(file.part, file.n), body);
+      entry.book.add({ ...file, bytes: body.length });
+      this.uploadedPieces++;
+    } catch (error) {
+      // The piece is lost to the live reader; the packet log still has its packets.
+      this.failedUploads++;
+      console.error(`recorder: gave up on a piece of track ${entry.track.id}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    await rm(path, { force: true });
+  }
+
+  private async put(key: string, body: Uint8Array) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.storage.put(key, body);
+      } catch (error) {
+        if (attempt >= UPLOAD_TRIES) throw error;
+        await new Promise((r) => setTimeout(r, 500 * 2 ** (attempt - 1)));
+      }
+    }
   }
 
   add(track: RecorderTrack) {
-    const entry: Live = { track, part: 0, pieces: [], dirty: false };
+    const entry: Live = { track, part: 0, book: new LiveIndexBook(track.room, track.id, track.kind), uploads: Promise.resolve(), removing: false };
     this.live.set(track.id, entry);
-    this.listen(entry);
+    if (this.ready) this.listen(entry);
   }
 
-  remove(id: string) {
+  /**
+   * Finishes a track: the pipeline writes its last piece, the uploads run out,
+   * the index is written a last time. Resolves when all of that is in the
+   * bucket, or after `waitMs` if the recorder does not answer.
+   */
+  async remove(id: string, waitMs = 5000): Promise<void> {
     const entry = this.live.get(id);
-    if (!entry) return;
-    this.send({ cmd: "remove", id });
-    // Keep the entry a little longer so the last piece reaches the index.
-    setTimeout(() => {
-      void this.writeIndex(entry).then(() => this.live.get(id) === entry && this.live.delete(id));
-    }, 3000);
+    if (!entry || entry.removing) return;
+    entry.removing = true;
+    if (this.ready) {
+      const ended = new Promise<void>((resolve) => (entry.ended = resolve));
+      this.send({ cmd: "remove", id });
+      await Promise.race([ended, new Promise((r) => setTimeout(r, waitMs))]);
+    }
+    await entry.uploads;
+    await this.writeIndex(entry);
+    this.live.delete(id);
+    await rm(`${this.spoolDir}/${entry.track.room}/${entry.track.id}`, { recursive: true, force: true });
   }
 
   private async writeIndex(entry: Live) {
-    if (!entry.dirty) return;
-    entry.dirty = false;
-    const body = JSON.stringify({ track: entry.track.id, kind: entry.track.kind, pieces: entry.pieces });
-    await this.putIndex(`${entry.track.prefix}/index.json`, Buffer.from(body)).catch((error) => {
-      entry.dirty = true;
-      console.error("recorder: index upload failed:", error);
+    if (!entry.book.dirty) return;
+    entry.book.dirty = false;
+    await this.storage.put(relayKeys.liveIndex(entry.track.room, entry.track.id), JSON.stringify(entry.book.index())).catch((error) => {
+      entry.book.dirty = true;
+      console.error(`recorder: index upload failed: ${error instanceof Error ? error.message : String(error)}`);
     });
   }
 
@@ -151,8 +220,11 @@ export class LiveRecorder {
     await Promise.all([...this.live.values()].map((entry) => this.writeIndex(entry)));
   }
 
-  stop() {
+  /** Finishes every track (bounded by `waitMs`) and stops the process. */
+  async stop(waitMs = 4000) {
     this.stopped = true;
+    clearInterval(this.indexTimer);
+    await Promise.all([...this.live.keys()].map((id) => this.remove(id, waitMs)));
     this.child?.kill("SIGKILL");
   }
 }

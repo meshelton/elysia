@@ -1,127 +1,365 @@
-// Turns a room's packet log into one playable MP4 per track, after the fact.
+// Turns a room's packet log into one fragmented-MP4 file per track when the
+// night is closed, from what is in the bucket alone, so that it also works for
+// a room whose relay has restarted since.
 //
-//   node src/convert.ts <room> <output directory> [--keep-order]
+// It streams. The pieces of a run are read one at a time, in order; each
+// track's packets are put back in sending order within a two-second window
+// and placed on the relay's clock (src/packets.ts), written as a pcap stream
+// into a `gst-launch-1.0` of the track's own, whose output goes to the bucket
+// as a multipart upload while it is produced. Nothing is held but the piece
+// being read, each track's window and one part of each upload. GStreamer does
+// the media work: `pcapparse` reads our stream, `rtph264depay`/`rtpopusdepay`
+// take the media out of RTP, `isofmp4mux` writes the file.
 //
-// Our part is small: fetch the pcap pieces, split them by track, put each
-// track's packets in sending order and stamp them with times derived from
-// their RTP timestamps (src/packets.ts). GStreamer does the rest: `pcapparse`
-// reads the result, `rtph264depay`/`rtpopusdepay` take the media out of RTP,
-// and `isofmp4mux` writes the file. With --keep-order the packets are handed over
-// exactly as logged and GStreamer's `rtpjitterbuffer` is asked to sort them;
-// docs/spikes/mediasoup-relay.md says why that is not the default.
-//
-// Also writes tracks.json: when each file's first frame happened on the relay's
-// clock, and on the publisher's clock when its sender reports were logged.
-import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { inOrder, senderReports, timestampZeroOnPublisherClock, timestampZeroOnRelayClock } from "./packets.ts";
-import { fileHeader, type PcapRecord, readRecords, RECORD_OVERHEAD, writeRecord } from "./pcap.ts";
-import { getObject, listObjects, s3ConfigFromEnv } from "./s3.ts";
+// It is safe to run again. Every file appears whole or not at all (the
+// multipart upload completes or does not), and a second run writes the same
+// keys again.
+import { type ChildProcess, spawn } from "node:child_process";
+import { once } from "node:events";
+import {
+  parsePacketLogKey,
+  RELAY_AUDIO_MIME,
+  RELAY_VIDEO_MIME,
+  mediaOfSource,
+  relayKeys,
+  type RelayRecordedTrack,
+  type RelayTrackManifest,
+  type RelayUnrecordedTrack,
+} from "@smash-clips/core";
+import { PacketOrderer, Retimer, type RtpPacket } from "./packets.ts";
+import { fileHeader, isRtcp, readRecords, RECORD_OVERHEAD, withoutHeaderExtension, writeRecord } from "./pcap.ts";
+import type { MultipartUpload, Storage } from "./s3.ts";
 
-const [room, outArg] = process.argv.slice(2);
-const keepOrder = process.argv.includes("--keep-order");
-if (!room || !outArg) {
-  console.error("usage: node src/convert.ts <room> <output directory> [--keep-order]");
-  process.exit(1);
-}
-const out = resolve(outArg);
-mkdirSync(out, { recursive: true });
-const s3 = s3ConfigFromEnv();
-const GST_IMAGE = process.env["RELAY_TOOLS_IMAGE"] ?? "sc-relay-tools";
+/** How much of a track is looked at before its clock is placed on the relay's. */
+const ANCHOR_SPAN_MICROS = 5_000_000;
+/** The size of one part of an upload. S3 wants at least 5 MiB for every part but the last. */
+const PART_BYTES = 8 * 1024 * 1024;
 
-type Manifest = {
-  id: string;
-  peer: string;
-  kind: "audio" | "video";
-  source: string;
-  label: string;
-  logPort: number;
-  codec: { clockRate: number };
-  logged?: { payloadType: number; ssrc?: number };
-  endedAtMicros?: number;
-  startedAtMicros?: number;
-  simulcastLayers: number;
-};
-
-const pcapOf = (records: { timeMicros: number; port: number; payload: Uint8Array }[]): Buffer => {
-  const size = 24 + records.reduce((n, r) => n + RECORD_OVERHEAD + r.payload.length, 0);
-  const file = Buffer.alloc(size);
-  fileHeader().copy(file, 0);
-  let at = 24;
-  for (const r of records) at = writeRecord(file, at, r.timeMicros, r.port, r.payload);
-  return file;
-};
-
-const started = Date.now();
-const pieces = (await listObjects(s3, `raw/${room}/pcap/`)).filter((o) => o.key.endsWith(".pcap"));
-const records: PcapRecord[] = [];
-for (const piece of pieces) records.push(...readRecords(await getObject(s3, piece.key)));
-const manifests: Manifest[] = [];
-for (const object of await listObjects(s3, `raw/${room}/tracks/`)) manifests.push(JSON.parse((await getObject(s3, object.key)).toString()));
-manifests.sort((a, b) => a.logPort - b.logPort);
-const only = process.argv.find((a) => a.startsWith("--track="))?.slice(8);
-console.log(`${pieces.length} pieces, ${records.length} packets, ${manifests.length} tracks`);
-// The whole log as one file, for Wireshark.
-writeFileSync(`${out}/room.pcap`, pcapOf(records));
-
-const results: object[] = [];
-for (const manifest of manifests) {
-  // A relay that restarted mid-night hands out the same ports again, so a
-  // track's packets are those on its port with its SSRC; its sender reports
-  // (which carry the publisher's SSRC) are those on its port while it ran.
-  const mine = records.filter((r) => {
-    if (r.port !== manifest.logPort || r.payload.length < 12) return false;
-    if (r.payload[1] === 200) return r.timeMicros >= manifest.startedAtMicros! - 1e6 && r.timeMicros <= (manifest.endedAtMicros ?? Infinity) + 1e6;
-    return manifest.logged?.ssrc === undefined || r.payload.readUInt32BE(8) === manifest.logged.ssrc;
-  });
-  if (manifest.startedAtMicros === undefined || (only && manifest.id !== only)) continue;
-  const { packets, reordered, duplicates, missing } = inOrder(mine);
-  if (packets.length === 0) continue;
-  const clockRate = manifest.codec.clockRate;
-  const name = `${manifest.peer}-${manifest.source}-${manifest.id.slice(0, 4)}`.replace(/[^\w-]/g, "_");
-  const zeroOnRelay = timestampZeroOnRelayClock(packets, clockRate);
-  // A simulcast camera's sender reports are per layer, in each layer's own
-  // timestamps, while mediasoup hands us one stitched stream: not comparable.
-  const zeroOnPublisher = manifest.simulcastLayers === 1 ? timestampZeroOnPublisherClock(senderReports(mine), packets, clockRate) : undefined;
-  const firstTimestamp = packets[0]!.timestamp;
-
-  // Ordered, and timed by the sender's RTP clock placed on the relay's clock.
-  const retimed = packets.map((p) => ({ timeMicros: Math.round(zeroOnRelay + (p.timestamp / clockRate) * 1e6), port: manifest.logPort, payload: p.bytes }));
-  const input = keepOrder ? `${name}.logged.pcap` : `${name}.pcap`;
-  writeFileSync(`${out}/${input}`, keepOrder ? pcapOf(mine.filter((r) => r.payload[1] !== 200)) : pcapOf(retimed));
-
-  const caps =
-    manifest.kind === "video"
-      ? `application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=${manifest.logged?.payloadType}`
-      : `application/x-rtp,media=audio,clock-rate=48000,encoding-name=OPUS,payload=${manifest.logged?.payloadType}`;
+/** The arguments of the `gst-launch-1.0` that turns one track's pcap stream (stdin) into its file (stdout). */
+export const converterArguments = (manifest: Pick<RelayTrackManifest, "logPort" | "logged" | "track">): string[] => {
+  const video = mediaOfSource(manifest.track.source) === "video";
+  const caps = video
+    ? `application/x-rtp,media=video,clock-rate=${manifest.track.codec.clockRate},encoding-name=H264,payload=${manifest.logged.payloadType}`
+    : `application/x-rtp,media=audio,clock-rate=${manifest.track.codec.clockRate},encoding-name=OPUS,payload=${manifest.logged.payloadType}`;
   // avc3 keeps the H.264 parameter sets in the stream, so a camera that changes
   // resolution part-way (browsers do, and simulcast starts small) stays one file.
-  const depay =
-    manifest.kind === "video" ? "rtph264depay ! h264parse config-interval=-1 ! video/x-h264,stream-format=avc3 ! h264timestamper" : "rtpopusdepay ! opusparse";
-  // The jitter buffer is needed even for packets already in order: it is what
-  // gives each buffer its timestamp from the RTP timestamp (mode=none: from that
-  // alone, not from arrival times). Without it the muxer refuses the stream.
-  const pipeline = `filesrc location=/work/${input} ! pcapparse dst-port=${manifest.logPort} caps="${caps}" ! rtpjitterbuffer mode=none latency=1000 ! ${depay} ! isofmp4mux fragment-duration=2000000000 ! filesink location=/work/${name}.mp4`;
-  execFileSync("docker", ["--context", "default", "run", "--rm", "-u", `${process.getuid!()}:${process.getgid!()}`, "-v", `${out}:/work`, GST_IMAGE, "bash", "-c", `gst-launch-1.0 -q ${pipeline}`], { stdio: ["ignore", "inherit", "inherit"] });
+  const depay = video ? "rtph264depay ! h264parse config-interval=-1 ! video/x-h264,stream-format=avc3 ! h264timestamper" : "rtpopusdepay ! opusparse";
+  // write-mfra: the file ends with an index of its fragments, so a reader can seek in it over HTTP range requests
+  // without reading it all (ffmpeg looks for it at the end of a fragmented file).
+  // The jitter buffer is here for one thing: it gives each buffer its time from
+  // the RTP timestamp (mode=none: from that alone). Without it the muxer
+  // refuses the stream. The packets already arrive in order, so it holds nothing.
+  const pipeline = `fdsrc fd=0 ! pcapparse dst-port=${manifest.logPort} caps=${caps} ! rtpjitterbuffer mode=none latency=0 ! ${depay} ! isofmp4mux fragment-duration=2000000000 write-mfra=true ! fdsink fd=1`;
+  return ["-q", ...pipeline.split(" ")];
+};
 
-  const result = {
-    file: `${name}.mp4`,
-    peer: manifest.peer,
-    source: manifest.source,
-    kind: manifest.kind,
-    label: manifest.label,
-    packets: packets.length,
-    arrivedOutOfOrder: reordered,
-    duplicates,
-    neverArrived: missing,
-    // When the file's first frame happened, microseconds since 1970.
-    startOnRelayClockMicros: Math.round(zeroOnRelay + (firstTimestamp / clockRate) * 1e6),
-    startOnPublisherClockMicros: zeroOnPublisher === undefined ? null : Math.round(zeroOnPublisher + (firstTimestamp / clockRate) * 1e6),
-    lastPacketMicros: packets.at(-1)!.arrivalMicros,
+/**
+ * When the first fragment of a fragmented MP4 starts, in seconds on the file's
+ * own timeline, read from the start of the file (the init boxes and the first
+ * `moof`). Undefined when there is no fragment in these bytes. A file whose
+ * first frames were lost does not start at zero.
+ */
+export const firstFragmentSeconds = (start: Buffer): number | undefined => {
+  let timescale: number | undefined;
+  let decodeTime: number | undefined;
+  const walk = (from: number, to: number) => {
+    let at = from;
+    while (at + 8 <= to && decodeTime === undefined) {
+      const size = start.readUInt32BE(at);
+      const type = start.toString("latin1", at + 4, at + 8);
+      if (size < 8) return;
+      const end = Math.min(at + size, to);
+      if (["moov", "trak", "mdia", "moof", "traf"].includes(type)) walk(at + 8, end);
+      // mdhd: version and flags, then two times (4 or 8 bytes each), then the timescale.
+      else if (type === "mdhd" && timescale === undefined) {
+        const offset = at + (start[at + 8] === 1 ? 28 : 20);
+        if (offset + 4 <= end) timescale = start.readUInt32BE(offset);
+      } else if (type === "tfdt") {
+        if (start[at + 8] === 1 && at + 20 <= end) decodeTime = Number(start.readBigUInt64BE(at + 12));
+        else if (at + 16 <= end) decodeTime = start.readUInt32BE(at + 12);
+      }
+      at += size;
+    }
   };
-  results.push(result);
-  console.log(JSON.stringify(result));
+  walk(0, start.length);
+  return timescale && decodeTime !== undefined ? decodeTime / timescale : undefined;
+};
+
+export type TrackOutcome =
+  | { readonly recorded: Omit<RelayRecordedTrack, "track">; readonly counts: ConversionCounts }
+  | { readonly unrecorded: string; readonly counts?: ConversionCounts };
+
+export type ConversionCounts = { packets: number; reordered: number; duplicates: number; tooLate: number; missing: number; reanchored: number };
+
+/** Where a conversion's file goes: the real one starts GStreamer and an upload; a test collects the pcap stream. */
+export type FileSink = {
+  /** Takes more of the pcap stream. Resolves when it has been taken (so the caller is held back). */
+  write: (pcap: Buffer) => Promise<void>;
+  /** The stream is over. Resolves with the finished file's size and its start, or why there is none. */
+  end: () => Promise<{ bytes: number; firstFragmentSeconds: number | undefined } | { failed: string }>;
+};
+
+/**
+ * One track's conversion: packets of the log in, ordered and placed pcap
+ * records out. Plain apart from the sink it writes to.
+ */
+export class TrackConversion {
+  private readonly orderer = new PacketOrderer();
+  private readonly retimer: Retimer;
+  /** Packets waiting for the clock to be placed. */
+  private early: RtpPacket[] | undefined = [];
+  private out: Buffer[] = [];
+  private outBytes = 0;
+  private sink: FileSink | undefined;
+  private packets = 0;
+  private failed: string | undefined;
+  private lastArrivalMicros = 0;
+
+  readonly manifest: RelayTrackManifest;
+  private readonly openSink: (manifest: RelayTrackManifest) => FileSink;
+
+  constructor(manifest: RelayTrackManifest, openSink: (manifest: RelayTrackManifest) => FileSink) {
+    this.manifest = manifest;
+    this.openSink = openSink;
+    this.retimer = new Retimer(manifest.track.codec.clockRate);
+  }
+
+  /** Whether a record of the log on this track's port is this track's (a restarted relay hands the same ports out again). */
+  owns(payload: Buffer): boolean {
+    return this.manifest.logged.ssrc === undefined || (payload.length >= 12 && payload.readUInt32BE(8) === this.manifest.logged.ssrc);
+  }
+
+  /** The arrival time of the newest packet taken. */
+  get seenUntilMicros(): number {
+    return this.lastArrivalMicros;
+  }
+
+  push(record: { timeMicros: number; payload: Buffer }) {
+    this.lastArrivalMicros = Math.max(this.lastArrivalMicros, record.timeMicros);
+    this.take(this.orderer.push(record));
+  }
+
+  private take(packets: RtpPacket[]) {
+    if (packets.length === 0) return;
+    if (this.early) {
+      this.early.push(...packets);
+      if (this.early.at(-1)!.arrivalMicros - this.early[0]!.arrivalMicros < ANCHOR_SPAN_MICROS) return;
+      this.startWriting();
+      return;
+    }
+    for (const packet of packets) this.emit(packet);
+  }
+
+  private startWriting() {
+    const early = this.early!;
+    this.early = undefined;
+    if (early.length === 0) return;
+    this.retimer.anchor(early);
+    this.out.push(fileHeader());
+    this.outBytes += 24;
+    for (const packet of early) this.emit(packet);
+  }
+
+  private emit(packet: RtpPacket) {
+    const placed = this.retimer.place(packet);
+    const bytes = withoutHeaderExtension(packet.bytes);
+    const record = Buffer.allocUnsafe(RECORD_OVERHEAD + bytes.length);
+    writeRecord(record, 0, Math.round(placed.timeMicros), this.manifest.logPort, bytes);
+    // The RTP timestamp sits four bytes into the packet, which follows the record's own headers.
+    record.writeUInt32BE(placed.rtpTimestamp, RECORD_OVERHEAD + 4);
+    this.out.push(record);
+    this.outBytes += record.length;
+    this.packets++;
+  }
+
+  /** Hands what has been prepared to the sink, and waits until it has been taken. */
+  async pump(): Promise<void> {
+    if (this.outBytes === 0 || this.failed) return;
+    const chunk = Buffer.concat(this.out, this.outBytes);
+    this.out = [];
+    this.outBytes = 0;
+    try {
+      this.sink ??= this.openSink(this.manifest);
+      await this.sink.write(chunk);
+    } catch (error) {
+      this.failed = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  private counts(): ConversionCounts {
+    const { reordered, duplicates, tooLate, missing } = this.orderer;
+    return { packets: this.packets, reordered, duplicates, tooLate, missing, reanchored: this.retimer.reanchored };
+  }
+
+  async finish(): Promise<TrackOutcome> {
+    this.take(this.orderer.flush());
+    if (this.early) this.startWriting();
+    await this.pump();
+    if (this.packets === 0) return { unrecorded: "no media arrived" };
+    const ended = this.sink ? await this.sink.end().catch((error) => ({ failed: error instanceof Error ? error.message : String(error) })) : { failed: "nothing was written" };
+    if (this.failed) return { unrecorded: `conversion failed: ${this.failed}`, counts: this.counts() };
+    if ("failed" in ended) return { unrecorded: `conversion failed: ${ended.failed}`, counts: this.counts() };
+    if (ended.firstFragmentSeconds === undefined) return { unrecorded: "conversion failed: no playable media in what arrived (no complete frame)", counts: this.counts() };
+    const video = mediaOfSource(this.manifest.track.source) === "video";
+    const firstMicros = this.retimer.firstTimeMicros! + ended.firstFragmentSeconds * 1e6;
+    return {
+      recorded: {
+        file: relayKeys.file(this.manifest.track.room, this.manifest.track.id),
+        mimeType: video ? RELAY_VIDEO_MIME : RELAY_AUDIO_MIME,
+        firstFrameAtMs: Math.round(firstMicros / 1000),
+        lastFrameAtMs: Math.round(Math.max(firstMicros, this.retimer.lastMicros!) / 1000),
+        bytes: ended.bytes,
+      },
+      counts: this.counts(),
+    };
+  }
 }
-writeFileSync(`${out}/tracks.json`, JSON.stringify(results, null, 2));
-console.log(`converted in ${((Date.now() - started) / 1000).toFixed(1)} s`);
+
+/** The real sink: a GStreamer process whose output is uploaded in parts as it comes. */
+export const gstFileSink =
+  (storage: Storage, program = "gst-launch-1.0") =>
+  (manifest: RelayTrackManifest): FileSink => {
+    const key = relayKeys.file(manifest.track.room, manifest.track.id);
+    const child: ChildProcess = spawn(program, converterArguments(manifest), { stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr!.on("data", (chunk: Buffer) => (stderr = (stderr + chunk.toString()).slice(-2000)));
+    let spawnError: string | undefined;
+    child.on("error", (error) => (spawnError = error.message));
+    child.stdin!.on("error", () => {}); // the process died; its exit says why
+    const exited = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
+
+    let upload: MultipartUpload | undefined;
+    let uploadError: string | undefined;
+    let pending: Buffer[] = [];
+    let pendingBytes = 0;
+    let bytes = 0;
+    let head = Buffer.alloc(0);
+    let work: Promise<void> = Promise.resolve();
+    const sendPart = (body: Buffer) => {
+      work = work.then(async () => {
+        if (uploadError) return;
+        try {
+          upload ??= await storage.multipart(key);
+          await upload.part(body);
+        } catch (error) {
+          uploadError = error instanceof Error ? error.message : String(error);
+        }
+      });
+      return work;
+    };
+    child.stdout!.on("data", (chunk: Buffer) => {
+      bytes += chunk.length;
+      // The start of the file, for its first fragment's time.
+      if (head.length < 256 * 1024) head = Buffer.concat([head, chunk]);
+      pending.push(chunk);
+      pendingBytes += chunk.length;
+      if (pendingBytes >= PART_BYTES) {
+        const body = Buffer.concat(pending, pendingBytes);
+        pending = [];
+        pendingBytes = 0;
+        // Hold GStreamer back while the part goes up, so parts do not pile up in memory.
+        child.stdout!.pause();
+        void sendPart(body).then(() => child.stdout!.resume());
+      }
+    });
+
+    return {
+      write: async (pcap) => {
+        if (spawnError) throw new Error(`could not start ${program}: ${spawnError}`);
+        if (child.exitCode !== null) throw new Error(`${program} stopped early (${child.exitCode}): ${stderr.trim().split("\n").at(-1) ?? ""}`);
+        if (!child.stdin!.write(pcap)) await Promise.race([once(child.stdin!, "drain"), exited]);
+      },
+      end: async () => {
+        child.stdin!.end();
+        const code = await exited;
+        await work;
+        const fail = async (failed: string) => {
+          await upload?.abort().catch(() => {});
+          return { failed };
+        };
+        if (spawnError) return fail(`could not start ${program}: ${spawnError}`);
+        if (code !== 0) return fail(`${program} exited with ${code}: ${stderr.trim().split("\n").at(-1) ?? ""}`);
+        // Nothing is put at the key for a track that produced no frame.
+        const start = firstFragmentSeconds(head);
+        if (start === undefined) return fail("no playable media in what arrived (no complete frame)");
+        if (pendingBytes > 0) await sendPart(Buffer.concat(pending, pendingBytes));
+        if (uploadError || !upload) return fail(`upload failed: ${uploadError ?? "nothing was uploaded"}`);
+        try {
+          await upload!.complete();
+        } catch (error) {
+          return fail(`upload failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        return { bytes, firstFragmentSeconds: start };
+      },
+    };
+  };
+
+export type ConvertedTrack = { readonly manifest: RelayTrackManifest; readonly outcome: TrackOutcome };
+
+const withRetries = async <T>(what: () => Promise<T>, tries = 4): Promise<T> => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await what();
+    } catch (error) {
+      if (attempt >= tries) throw error;
+      await new Promise((r) => setTimeout(r, 500 * 2 ** (attempt - 1)));
+    }
+  }
+};
+
+/**
+ * Converts every track of one relay run of a room. One pass over the run's
+ * pieces; a track's GStreamer process lives from its first packet until a
+ * while after its last, so no more run at once than tracks were live at once.
+ */
+export const convertRun = async (
+  storage: Pick<Storage, "list" | "get">,
+  room: string,
+  run: string,
+  manifests: readonly RelayTrackManifest[],
+  openSink: (manifest: RelayTrackManifest) => FileSink,
+  note: (message: string) => void = () => {},
+): Promise<ConvertedTrack[]> => {
+  const pieces = (await withRetries(() => storage.list(relayKeys.packetLogRunPrefix(room, run))))
+    .filter((object) => parsePacketLogKey(object.key) !== undefined)
+    .sort((a, b) => (a.key < b.key ? -1 : 1));
+  const byPort = new Map<number, TrackConversion[]>();
+  const open = new Set<TrackConversion>();
+  const done = new Map<TrackConversion, Promise<TrackOutcome>>();
+  for (const manifest of manifests) {
+    const conversion = new TrackConversion(manifest, openSink);
+    byPort.set(manifest.logPort, [...(byPort.get(manifest.logPort) ?? []), conversion]);
+    open.add(conversion);
+  }
+
+  for (const piece of pieces) {
+    let body: Buffer;
+    try {
+      body = await withRetries(() => storage.get(piece.key));
+    } catch (error) {
+      // A piece that cannot be read is a gap in every track, not the end of the night.
+      note(`packet log piece ${piece.key} could not be read and is skipped: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    let newest = 0;
+    for (const record of readRecords(body)) {
+      if (isRtcp(record.payload)) continue;
+      newest = Math.max(newest, record.timeMicros);
+      const conversion = byPort.get(record.port)?.find((c) => open.has(c) && c.owns(record.payload));
+      conversion?.push(record);
+    }
+    await Promise.all([...open].map((conversion) => conversion.pump()));
+    // A track that ended a good while before this piece is finished now, to free its process.
+    for (const conversion of open) {
+      const { ended, endedAtMicros } = conversion.manifest;
+      if (ended && endedAtMicros !== undefined && newest > endedAtMicros + 10_000_000 && conversion.seenUntilMicros > 0) {
+        open.delete(conversion);
+        done.set(conversion, conversion.finish());
+      }
+    }
+  }
+  for (const conversion of open) done.set(conversion, conversion.finish());
+  const results: ConvertedTrack[] = [];
+  for (const [conversion, outcome] of done) results.push({ manifest: conversion.manifest, outcome: await outcome });
+  return results;
+};

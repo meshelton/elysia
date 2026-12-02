@@ -3,33 +3,35 @@
 
 The relay tells mediasoup to send each track's RTP to a local UDP port and tells
 this program to listen there. Each pipeline reorders packets, takes the H.264 or
-Opus out of RTP, and writes fragmented MP4: one init piece, then a piece every
-couple of seconds, each put in the bucket as its own object by GStreamer's own
-S3 sink. No media passes through this Python code; it only builds pipelines,
-tears them down, and reports what happened.
+Opus out of RTP, and writes fragmented MP4 into a directory: a file every couple
+of seconds, each one the init boxes followed by one fragment, so each plays by
+itself. The relay uploads every file as it is closed and deletes it. No media
+passes through this Python code; it only builds pipelines, tears them down, and
+reports what happened.
 
 Commands, one JSON object per line on stdin:
-  {"cmd":"add","id":"...","kind":"video"|"audio","port":47000,"payloadType":101,"prefix":"live/room/track/1"}
-      listens for RTP on `port` and RTCP on `port + 1`; objects are <prefix>/00000.mp4 (init), 00001.m4s, ...
-      optional "endpoint" overrides the S3 endpoint for this one track (used to test a stalled upload)
+  {"cmd":"add","id":"...","kind":"video"|"audio","port":47000,"payloadType":101,"dir":"/spool/room/track/1"}
+      listens for RTP on `port` and RTCP on `port + 1`; files are <dir>/00000.m4s, 00001.m4s, ...
   {"cmd":"remove","id":"..."}
-      finishes the track: the last piece is written and uploaded, then the pipeline goes away
+      finishes the track: the last file is written and closed, then the pipeline goes away
 
 Events, one JSON object per line on stdout:
   {"event":"ready"}
-  {"event":"piece","id","n","init":bool,"pts":ns,"duration":ns,"bytes"}   a piece left the muxer
-  {"event":"ended","id","reason"}                                          a pipeline finished or failed
-  {"event":"stats","threads","rssKb","tracks"}                             every five seconds
+  {"event":"piece","id","n","path","pts":ns,"duration":ns}    file n of the track's directory is closed and complete
+  {"event":"ended","id","reason"}                              a pipeline finished or failed
+  {"event":"stats","threads","rssKb","tracks"}                 every five seconds
+  {"event":"error","message"}                                  a command could not be carried out
 
 Time: every pipeline runs on the machine's wall clock with base time zero, so a
 buffer's timestamp is the Unix time (in nanoseconds) at which its packet reached
-this process, smoothed by the jitter buffer. The MP4 pieces carry those times
+this process, smoothed by the jitter buffer. The MP4 files carry those times
 (tfdt), and the "piece" events repeat them, so "this track from 21:30:00 to
 21:33:15" can be answered from names and a small index alone.
 """
 import json
 import os
 import sys
+import threading
 
 import gi
 
@@ -41,18 +43,15 @@ Gst.init(None)
 FRAGMENT_NS = int(float(os.environ.get("RECORDER_FRAGMENT_SECONDS", "2")) * 1e9)
 # A whole second: a packet resent after a loss must still be in time. Nothing here is watched live.
 JITTER_MS = int(os.environ.get("RECORDER_JITTER_MS", "1000"))
-S3 = {
-    "endpoint": os.environ.get("RELAY_S3_ENDPOINT", "http://127.0.0.1:9100"),
-    "region": os.environ.get("RELAY_S3_REGION", "us-east-1"),
-    "bucket": os.environ.get("RELAY_S3_BUCKET", "relay"),
-    "access": os.environ.get("RELAY_S3_ACCESS_KEY", "relaydev"),
-    "secret": os.environ.get("RELAY_S3_SECRET_KEY", "relaydev-secret"),
-}
+# The muxer stamps its output 1000 hours ahead of the pipeline's time (so that
+# decode times can never be negative); the MP4 files themselves carry the true
+# time. Taken off before a time is reported.
+MUXER_OFFSET_NS = 1000 * 3600 * 10**9
 
 # One wall clock for every pipeline, so timestamps of different tracks compare.
 CLOCK = Gst.SystemClock(clock_type=Gst.ClockType.REALTIME)
 
-tracks = {}  # id -> {"pipeline": Gst.Pipeline, "pieces": int}
+tracks = {}  # id -> {"pipeline": Gst.Pipeline, "fragments": [(pts, duration)], ...}
 
 
 def say(**event):
@@ -60,7 +59,7 @@ def say(**event):
     sys.stdout.flush()
 
 
-def describe(kind, port, payload_type, prefix, endpoint):
+def describe(kind, port, payload_type, directory):
     """The gst-launch description of one track's pipeline."""
     if kind == "video":
         caps = f"application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload={payload_type}"
@@ -74,70 +73,62 @@ def describe(kind, port, payload_type, prefix, endpoint):
         f"! rtpjitterbuffer name=jitter latency={JITTER_MS} "
         f"! {depay} "
         f"! isofmp4mux name=mux fragment-duration={FRAGMENT_NS} "
-        f"! awss3putobjectsink name=sink next-file=next-key-frame min-keyframe-distance=0 sync=false async=false "
-        f'endpoint-uri="{endpoint}" force-path-style=true region={S3["region"]} bucket={S3["bucket"]} '
-        f'access-key={S3["access"]} secret-access-key={S3["secret"]} key="{prefix}/%05d.m4s" '
-        f"request-timeout=10000 retry-attempts=3 "
+        # A new file at every fragment (each starts on a keyframe); the init
+        # boxes are written at the start of each, from the stream's headers.
+        f"! multifilesink name=sink next-file=key-frame min-keyframe-distance=0 post-messages=true sync=false async=false "
+        f'location="{directory}/%05d.m4s" '
         f"udpsrc address=127.0.0.1 port={port + 1} ! jitter.sink_rtcp"
     )
-
-
-def stamp_decode_time(_pad, info):
-    buffer = info.get_buffer()
-    buffer.dts = buffer.pts
-    return Gst.PadProbeReturn.OK
 
 
 def add(command):
     track_id = command["id"]
     if track_id in tracks:
-        remove(track_id, "replaced")
-    pipeline = Gst.parse_launch(
-        describe(command["kind"], command["port"], command["payloadType"], command["prefix"], command.get("endpoint", S3["endpoint"]))
-    )
+        finish(track_id, "replaced")
+    os.makedirs(command["dir"], exist_ok=True)
+    pipeline = Gst.parse_launch(describe(command["kind"], command["port"], command["payloadType"], command["dir"]))
     pipeline.use_clock(CLOCK)
     pipeline.set_start_time(Gst.CLOCK_TIME_NONE)
     pipeline.set_base_time(0)
-    state = {"pipeline": pipeline, "pieces": 0}
+    state = {"pipeline": pipeline, "fragments": [], "removing": False}
     tracks[track_id] = state
 
-    def on_piece(_pad, info):
-        buffers = []
+    def on_fragment(_pad, info):
+        """Notes when each fragment starts and how long it is. Runs on the muxer's thread."""
         if info.type & Gst.PadProbeType.BUFFER_LIST:
             buffer_list = info.get_buffer_list()
             buffers = [buffer_list.get(i) for i in range(buffer_list.length())]
         else:
             buffers = [info.get_buffer()]
-        first = buffers[0]
-        say(
-            event="piece",
-            id=track_id,
-            n=state["pieces"],
-            init=bool(first.get_flags() & Gst.BufferFlags.DISCONT) and bool(first.get_flags() & Gst.BufferFlags.HEADER),
-            pts=first.pts if first.pts != Gst.CLOCK_TIME_NONE else None,
-            duration=sum(b.duration for b in buffers if b.duration != Gst.CLOCK_TIME_NONE),
-            bytes=sum(b.get_size() for b in buffers),
-            buffers=len(buffers),
-        )
-        state["pieces"] += 1
+        # The init boxes come first, flagged as a header after a discontinuity; they are not a fragment.
+        init_flags = Gst.BufferFlags.DISCONT | Gst.BufferFlags.HEADER
+        media = [b for b in buffers if (int(b.get_flags()) & int(init_flags)) != int(init_flags)]
+        if not media:
+            return Gst.PadProbeReturn.OK
+        first = media[0]
+        pts = first.pts - MUXER_OFFSET_NS if first.pts != Gst.CLOCK_TIME_NONE else None
+        # The fragment's header buffer carries the whole fragment's duration (and so do the buffers after it).
+        duration = first.duration if first.duration != Gst.CLOCK_TIME_NONE else 0
+        state["fragments"].append((pts, duration))
         return Gst.PadProbeReturn.OK
 
-    # The muxer needs a decode time on every frame and the parser gives none.
-    # WebRTC video has no B-frames, so decode time is presentation time.
-    # (GStreamer's h264timestamper does this too, but in 1.28.9 it jumps 1000
-    # hours ahead when the resolution changes, and the muxer then stops.)
-
-    pipeline.get_by_name("mux").get_static_pad("src").add_probe(
-        Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST, on_piece
-    )
+    pipeline.get_by_name("mux").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST, on_fragment)
 
     def on_message(_bus, message):
         if tracks.get(track_id) is not state:
             return
-        if message.type == Gst.MessageType.EOS:
+        if message.type == Gst.MessageType.ELEMENT:
+            structure = message.get_structure()
+            if structure is not None and structure.get_name() == "GstMultiFileSink":
+                # The sink has closed a file: it is whole and will not be touched again.
+                path = structure.get_string("filename")
+                n = int(os.path.basename(path).split(".")[0])
+                pts, duration = state["fragments"][n] if n < len(state["fragments"]) else (None, 0)
+                say(event="piece", id=track_id, n=n, path=path, pts=pts, duration=duration)
+        elif message.type == Gst.MessageType.EOS:
             # End-of-stream that nobody asked for means an element gave up (the
-            # muxer does on a change of resolution); the relay starts a new part.
-            finish(track_id, "finished" if state.get("removing") else "error: the pipeline stopped by itself")
+            # muxer does on some changes of resolution); the relay starts a new part.
+            finish(track_id, "finished" if state["removing"] else "error: the pipeline stopped by itself")
         elif message.type == Gst.MessageType.ERROR:
             error, debug = message.parse_error()
             finish(track_id, f"error: {error.message} ({(debug or '').splitlines()[0] if debug else ''})")
@@ -148,10 +139,10 @@ def add(command):
     pipeline.set_state(Gst.State.PLAYING)
 
 
-def remove(track_id, _reason="removed"):
-    """Ends a track cleanly: end-of-stream makes the muxer write its last piece."""
+def remove(track_id):
+    """Ends a track cleanly: end-of-stream makes the muxer write its last fragment and the sink close its file."""
     state = tracks.get(track_id)
-    if state:
+    if state and not state["removing"]:
         state["removing"] = True
         state["pipeline"].send_event(Gst.Event.new_eos())
 
@@ -160,15 +151,13 @@ def finish(track_id, reason):
     state = tracks.pop(track_id, None)
     if state:
         state["pipeline"].get_bus().remove_signal_watch()
-        # Stopping a pipeline whose upload hangs can block; do it off the main loop.
-        import threading
-
+        # Stopping a pipeline can block; do it off the main loop.
         threading.Thread(target=lambda: state["pipeline"].set_state(Gst.State.NULL), daemon=True).start()
-        say(event="ended", id=track_id, reason=reason, pieces=state["pieces"])
+        say(event="ended", id=track_id, reason=reason)
 
 
 def on_stdin(channel, condition):
-    if condition & GLib.IO_HUP:
+    if condition & GLib.IO_HUP and not condition & GLib.IO_IN:
         os._exit(0)  # the relay went away
     line = channel.readline()
     if not line:
@@ -180,7 +169,7 @@ def on_stdin(channel, condition):
         elif command["cmd"] == "remove":
             remove(command["id"])
     except Exception as error:  # a bad command must not stop the other tracks
-        say(event="error", message=str(error), line=line.strip())
+        say(event="error", message=str(error))
     return True
 
 

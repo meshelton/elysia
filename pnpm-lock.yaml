@@ -143,13 +143,25 @@ importers:
 
   apps/relay:
     dependencies:
+      '@smash-clips/core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      effect:
+        specifier: 'catalog:'
+        version: 4.1.7
       mediasoup:
         specifier: 'catalog:'
         version: 3.32.2
+      ws:
+        specifier: 'catalog:'
+        version: 8.23.1
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.11
+      '@types/ws':
+        specifier: 'catalog:'
+        version: 8.18.2
       esbuild:
         specifier: 'catalog:'
         version: 0.28.2

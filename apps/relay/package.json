@@ -6,13 +6,17 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "start": "node src/main.ts",
-    "bundle-page": "esbuild page/client.ts --bundle --format=iife --outfile=page/client.bundle.js"
+    "bundle-page": "esbuild test-page/client.ts --bundle --format=iife --outfile=test-page/client.bundle.js"
   },
   "dependencies": {
-    "mediasoup": "catalog:"
+    "@smash-clips/core": "workspace:*",
+    "effect": "catalog:",
+    "mediasoup": "catalog:",
+    "ws": "catalog:"
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "@types/ws": "catalog:",
     "esbuild": "catalog:",
     "mediasoup-client": "catalog:",
     "playwright-core": "catalog:",

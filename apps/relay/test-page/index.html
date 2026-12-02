@@ -11,9 +11,8 @@
   <body>
     <h1>Relay test page</h1>
     <p>
-      Driven by <code>scripts/night.mjs</code> through <code>window.relay</code>. By hand:
-      <code>await relay.join("room", "me"); await relay.publishCameraAndMic(); await relay.watchAll()</code>
-      in the console (add <code>?token=…</code> to the address if the relay's token is not the default).
+      A test client for the relay, not the room page. Driven by the scripts in <code>apps/relay/scripts</code>
+      through <code>window.relay</code>; served by their stand-in API.
     </p>
     <div id="videos"></div>
     <script src="/client.bundle.js"></script>
