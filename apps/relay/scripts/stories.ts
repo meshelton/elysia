@@ -275,6 +275,15 @@ const night = async (api: StandInApi) => {
   const headerWidth = probe(cameraFile.path).width ?? 0;
   check("a simulcast camera's file opens at its full size, not the small layer's", headerWidth > smallSent, `the file's header says ${headerWidth} wide; the small layer is ${smallSent}`);
   check("the packet log holds a simulcast camera's full-size layer (after the first moment, when only the small one has arrived)", (logSizes.get(String(smallSent)) ?? 0) <= 45 && [...logSizes.keys()].some((width) => Number(width) > smallSent), `frames by width: ${show(logSizes)}; ${Math.round((cameraFile.track.bytes * 8) / ((cameraFile.track.lastFrameAtMs - cameraFile.track.firstFrameAtMs) / 1000) / 1000)} kbit/s over the file`);
+  // Its first moment is not recorded, so the file starts later than the track, and `firstFrameAtMs` (from which the
+  // site places the file) says so: the file's own length is last frame minus first (D46).
+  const unrecordedMs = cameraFile.track.firstFrameAtMs - cameraFile.track.track.startedAtMs;
+  const spanSeconds = (cameraFile.track.lastFrameAtMs - cameraFile.track.firstFrameAtMs) / 1000;
+  check(
+    "a simulcast camera's file starts at its first recorded frame, and firstFrameAtMs says when that was",
+    unrecordedMs > 200 && unrecordedMs < 5000 && Math.abs(cameraFile.info.duration - spanSeconds) < 0.1,
+    `first frame ${(unrecordedMs / 1000).toFixed(2)} s after the camera was published; file ${cameraFile.info.duration.toFixed(2)} s, last minus first frame ${spanSeconds.toFixed(2)} s`,
+  );
   const liveCamera = await joinLive(room, aliceTracks.camera, `${dir}/live-camera.mp4`);
   const liveSizes = sizes(`${dir}/live-camera.mp4`);
   check("and so do the live pieces", (liveSizes.get(String(smallSent)) ?? 0) <= 45 && [...liveSizes.keys()].some((width) => Number(width) > smallSent), `frames by width: ${show(liveSizes)}; ${liveCamera.frames} frames, decode errors ${liveCamera.decodeErrors}`);

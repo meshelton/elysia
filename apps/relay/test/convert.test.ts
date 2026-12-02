@@ -133,6 +133,16 @@ describe("one track's conversion", () => {
     expect(outcome).toMatchObject({ recorded: { mimeType: "video/mp4", firstFrameAtMs: 2_001_500 } });
   });
 
+  // D45 fix 2, D46: the packet log waits for a simulcast camera's full size, so its first second or two is not logged.
+  it("puts a simulcast camera's first frame at its first logged packet, not at the moment it was published", async () => {
+    const camera = { ...manifest(1, { startedAtMs: 2_000_000 }), track: { ...manifest(1).track, startedAtMs: 2_000_000, simulcastLayers: 2 } };
+    const conversion = new TrackConversion(camera, collecting({ firstFragmentSeconds: 0 }).openSink);
+    // Published at 2 000 000 ms; the full size reached the log 1.5 s later.
+    for (const record of steady(5002, 2_001_500_000, 6)) conversion.push({ ...record, payload: rtp(record.payload.readUInt16BE(2), record.payload.readUInt16BE(2) * 1800) });
+    const outcome = await conversion.finish();
+    expect(outcome).toMatchObject({ recorded: { firstFrameAtMs: 2_001_500, lastFrameAtMs: 2_007_480 } });
+  });
+
   it("keeps a gap in the file where the sender's clock stood still", async () => {
     const sink = collecting();
     const conversion = new TrackConversion(manifest(1, { audio: true }), sink.openSink);

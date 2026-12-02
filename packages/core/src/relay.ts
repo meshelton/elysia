@@ -78,14 +78,28 @@ import { DEFAULT_FEED_LABEL, gameTrackName } from "./live.ts";
  * the socket's `join` request, in tokens, in callbacks and in the relay's
  * health answer.
  *
- * The rule: adding an optional field, a notification or a callback event
- * does not change the version, and every reader ignores fields and events
- * it does not know (a notification or callback that does not decode is
- * dropped, not an error). Anything else (a field removed or given a new
- * meaning, a new required field, a changed key in storage) adds one. The
- * API, the relay and the page are released together; a side that is asked
- * for a version it does not speak refuses (`version` on the socket, 400 on
- * HTTP) and says so loudly.
+ * The rule, from the first time a relay runs anywhere but on a developer's
+ * machine (none has yet):
+ *
+ * - The version stays the same for what an older reader can safely ignore
+ *   or will never be sent: an optional field, a notification, a callback
+ *   event, or a command that only a newer API sends (an older relay answers
+ *   it 405). Every reader ignores fields and events it does not know (a
+ *   notification or callback that does not decode is dropped, not an error).
+ * - Anything else adds one: a field removed or given a new meaning, a new
+ *   required field, and any change to a key or the layout of what is in
+ *   storage, since files outlive the programs that wrote them.
+ *
+ * The API, the relay and the page are released together; a side that is
+ * asked for a version it does not speak refuses (`version` on the socket,
+ * 400 on HTTP) and says so loudly.
+ *
+ * Version 1 is the protocol as it stands at that first deploy. Before it,
+ * while nothing but tests had run, it was changed without a new version,
+ * against the rule above: the live index went from one `index.json` per
+ * track to files of at most 150 pieces under `index/<ms>.json` (D45), and
+ * `POST /v1/rooms/<room>/files` was added (D46). No bucket anywhere holds
+ * the old layout.
  */
 export const RELAY_PROTOCOL_VERSION = 1;
 
