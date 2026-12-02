@@ -3,12 +3,23 @@
 // calls relay.ts.
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import * as Schema from "effect/Schema";
-import { Id, RELAY_COMMAND_PATHS, RELAY_SIGNAL_PATH, RELAY_SIGNATURE_HEADER, RELAY_WHIP_PATH, verifyRelayRequest } from "@smash-clips/core";
+import { Id, RELAY_COMMAND_PATHS, RELAY_SIGNAL_PATH, RELAY_SIGNATURE_HEADER, RELAY_WHIP_PATH, RelayReaderRequest, verifyRelayRequest } from "@smash-clips/core";
 import type { Config } from "./config.ts";
 import type { Relay } from "./relay.ts";
 import { signalling } from "./signal.ts";
 
 const isId = Schema.is(Id);
+const readerRequest = Schema.decodeUnknownOption(RelayReaderRequest);
+
+/** A reader request's body, or undefined when it is not one. */
+export const decodeReaderRequest = (body: string): RelayReaderRequest | undefined => {
+  try {
+    const found = readerRequest(JSON.parse(body));
+    return found._tag === "Some" ? found.value : undefined;
+  } catch {
+    return undefined;
+  }
+};
 const MAX_BODY_BYTES = 256 * 1024;
 
 const readBody = async (request: IncomingMessage): Promise<string | undefined> => {
@@ -28,18 +39,21 @@ const sendJson = (response: ServerResponse, status: number, body: unknown) => {
 };
 const sendError = (response: ServerResponse, status: number, message: string) => sendJson(response, status, { error: message });
 
-/** The pieces of a command's path: `/v1/rooms/<room>[/close | /peers/<peer>]`. Undefined for anything else. */
-export const parseRoomPath = (pathname: string): { room: string; rest: "" | "close" | "files" | "peer"; peer?: string } | undefined => {
+/** The pieces of a command's path: `/v1/rooms/<room>[/close | /files | /peers/<peer> | /tracks/<track>/reader]`. Undefined for anything else. */
+export const parseRoomPath = (pathname: string): { room: string; rest: "" | "close" | "files" | "peer" | "reader"; peer?: string; track?: string } | undefined => {
   const parts = pathname.split("/");
   if (parts.length < 4 || parts[0] !== "" || parts[1] !== "v1" || parts[2] !== "rooms") return undefined;
   let room: string;
   let peer: string | undefined;
+  let track: string | undefined;
   try {
     room = decodeURIComponent(parts[3]!);
     if (parts.length === 6 && parts[4] === "peers") peer = decodeURIComponent(parts[5]!);
+    if (parts.length === 7 && parts[4] === "tracks" && parts[6] === "reader") track = decodeURIComponent(parts[5]!);
   } catch {
     return undefined;
   }
+  if (track !== undefined && track !== "") return { room, rest: "reader", track };
   if (parts.length === 4) return { room, rest: "" };
   if (parts.length === 5 && parts[4] === "close") return { room, rest: "close" };
   if (parts.length === 5 && parts[4] === "files") return { room, rest: "files" };
@@ -121,6 +135,20 @@ export const startHttp = (config: Config, relay: Relay): Promise<{ server: Serve
       relay.removePeer(target.room, target.peer!);
       response.writeHead(204);
       return response.end();
+    }
+    if (target.rest === "reader") {
+      if (!isId(target.track!)) return sendError(response, 400, "the track is not a UUID");
+      if (method === "DELETE") {
+        relay.removeReader(target.room, target.track!);
+        response.writeHead(204);
+        return response.end();
+      }
+      if (method === "PUT") {
+        const asked = decodeReaderRequest(body);
+        if (asked === undefined) return sendError(response, 400, "the body must be {port, keyframeEveryMs?} with a port from 1024 to 65534");
+        const set = await relay.setReader(target.room, target.track!, asked);
+        return set.status === 200 ? sendJson(response, 200, set.reader) : sendError(response, set.status, set.message);
+      }
     }
     return sendError(response, 405, "that method is not allowed here");
   };

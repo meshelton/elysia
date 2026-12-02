@@ -6,7 +6,7 @@
  * The relay is one small server that is always on, but everything here can
  * still find it away: it restarts, and it forgets its rooms when it does.
  */
-import type { RelayHealth, RelayRoomList, RelayRoomState, RelaySource } from "@smash-clips/core";
+import type { RelayHealth, RelayReader, RelayReaderRequest, RelayRoomList, RelayRoomState, RelaySource } from "@smash-clips/core";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -39,6 +39,13 @@ export interface RelayShape {
   readonly remakeFiles: (room: string) => Effect.Effect<"started" | "open", RelayUnavailable>;
   /** Remove one peer: a feed from OBS, or a person. A peer that is not there is fine. */
   readonly removePeer: (room: string, peerId: string) => Effect.Effect<void, RelayUnavailable>;
+  /**
+   * A copy of a live track sent to a local port for a reader on the relay's
+   * machine (the live detector, D47). Undefined when the track is not live.
+   */
+  readonly setReader: (room: string, trackId: string, request: RelayReaderRequest) => Effect.Effect<RelayReader | undefined, RelayUnavailable>;
+  /** Stops that copy. One that is not there is fine. */
+  readonly removeReader: (room: string, trackId: string) => Effect.Effect<void, RelayUnavailable>;
   /** A page token: lets this person open the relay's socket for this room. Works without the relay. */
   readonly pageToken: (input: {
     readonly room: string;

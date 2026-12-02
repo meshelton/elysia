@@ -5,8 +5,12 @@
 import * as PgClient from "@effect/sql-pg/PgClient";
 import { Id } from "@smash-clips/core";
 import { createHash, randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import { SessionAssemblyInProcess } from "../assembly/index.ts";
 import { LiveKitLive } from "../livekit/LiveKitLive.ts";
+import { liveDetection } from "../detection/LiveDetection.ts";
+import { NightModule } from "../detection/nightModule.ts";
+import { sessionDetection } from "../detection/SessionDetectionWorkflow.ts";
 import { matchWatchable } from "../matches/MatchWatchableWorkflow.ts";
 import { makeSessionAssemblyInProcess } from "../assembly/SessionAssemblyWorkflow.ts";
 import { RelayLive } from "../relay/client.ts";
@@ -18,6 +22,7 @@ import {
   everyWorkflow,
   matchEndedTrigger,
   relayRoomCloseTrigger,
+  sessionAssembledTrigger,
   sessionEndedTrigger,
 } from "../workflows/installed.ts";
 import { workflowRuns } from "../workflows/runs.ts";
@@ -124,11 +129,14 @@ const durableWork = (config: ServerConfig) => {
     onRelay ? makeSessionAssemblyInProcess({ recorder: "relay" }) : SessionAssemblyInProcess,
     // And a match can be cut from the live pieces while the night is still going.
     config.matchWorkflow ? matchWatchable({ livePieces: onRelay }) : Layer.empty,
+    // The offline pass of a game's detector over an assembled night (D47).
+    config.detection.offline ? sessionDetection({ programs: config.detection.programs }) : Layer.empty,
   );
   const triggers = workflowTriggers([
     clipRequestedTrigger,
     sessionEndedTrigger,
     ...(config.matchWorkflow ? [matchEndedTrigger] : []),
+    ...(config.detection.offline ? [sessionAssembledTrigger] : []),
     // An ended night's room is seen through to closed, however it ended.
     ...(onRelay ? [relayRoomCloseTrigger] : []),
   ]);
@@ -167,7 +175,14 @@ export const services = (config: ServerConfig) => site(config).pipe(Layer.provid
  */
 const relayRoom = (config: ServerConfig) => {
   if (config.relay === undefined) throw new Error("the relay's settings are missing: readConfig sets them when LIVE_BACKEND is relay");
-  return lookAtRelayAtStart.pipe(
+  // While a night is on, its game feed is watched by its game's detector (D47).
+  const live = config.detection.live
+    ? liveDetection({
+        programs: config.detection.programs,
+        decoder: config.detection.decoder ?? ["python3", fileURLToPath(new URL("../../../../packages/vision/live/decode.py", import.meta.url))],
+      })
+    : Layer.empty;
+  return Layer.mergeAll(lookAtRelayAtStart, live, Layer.succeed(NightModule, config.detection.nightModule)).pipe(
     Layer.provideMerge(LiveRoomOverRelay),
     Layer.provideMerge(relayNights(config.relay.emptyRoomSeconds === undefined ? {} : { emptyRoomSeconds: config.relay.emptyRoomSeconds })),
     Layer.provideMerge(RelayLive(config.relay)),

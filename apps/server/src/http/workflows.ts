@@ -5,7 +5,9 @@
  */
 import { Api } from "@smash-clips/core";
 import * as Effect from "effect/Effect";
+import type * as Workflow from "effect/workflow/Workflow";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import { SessionDetectionWorkflow } from "../detection/SessionDetectionWorkflow.ts";
 import { WorkflowRuns, type RunActionRefused, type RunSummary } from "../workflows/runs.ts";
 import { WorkflowTriggers } from "../workflows/triggers.ts";
 import { answering } from "./errors.ts";
@@ -35,6 +37,11 @@ export const WorkflowsLive = HttpApiBuilder.group(Api, "workflows", (handlers) =
       )
       .handle("restart", ({ params }) =>
         acted(runs.restart(params.workflow, params.executionId)).pipe(answering("workflows.restart", "none")),
+      )
+      .handle("detect", ({ params, payload }) =>
+        acted(runs.start(SessionDetectionWorkflow as unknown as Workflow.AnyWithProps, { sessionId: params.sessionId, ...(payload.moduleId === undefined ? {} : { moduleId: payload.moduleId }) })).pipe(
+          answering("workflows.detect", "none"),
+        ),
       );
   }),
 );

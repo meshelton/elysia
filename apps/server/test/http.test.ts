@@ -390,6 +390,7 @@ const workflowsFake = Layer.mergeAll(
     resume: actOn("resume"),
     abandon: actOn("abandon"),
     restart: actOn("restart"),
+    start: (_definition, payload) => actOn("start")("SessionDetection", JSON.stringify(payload)),
   }),
   Layer.succeed(WorkflowTriggers, {
     status: Effect.succeed([{ name: "clip-render", eventType: "ClipRequested", position: 41, head: 42 }]),

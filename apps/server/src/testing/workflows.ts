@@ -63,6 +63,7 @@ export const noWorkflows = Layer.mergeAll(
     resume: noSuchRun,
     abandon: noSuchRun,
     restart: noSuchRun,
+    start: noSuchRun,
   }),
   Layer.succeed(WorkflowTriggers, { status: Effect.succeed([]), catchUp: Effect.void }),
 );

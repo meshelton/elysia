@@ -29,6 +29,7 @@ import { ClipRenderWorkflow, makeClipRenderingInProcess, makeClipRenderingRemote
 import type { RendererConfig } from "../src/clipper/ClipRenderingRemote.ts";
 import { ClipCommandsDirect, MatchCommandsDirect, SessionCommandsDirect } from "../src/domain/index.ts";
 import { EventStoreMigrations, EventStorePostgres } from "../src/eventstore/index.ts";
+import { SessionDetectionWorkflow } from "../src/detection/SessionDetectionWorkflow.ts";
 import { matchWatchable, MatchWatchableWorkflow } from "../src/matches/MatchWatchableWorkflow.ts";
 import { clipIdFor } from "../src/matches/watchable.ts";
 import { readModelsPostgres } from "../src/projections/index.ts";
@@ -703,9 +704,9 @@ describe("making an ended match watchable, with the server stopped in the middle
   });
 });
 
-// The three workflows are the ones the admin's list knows by name.
+// The workflows are the ones the admin's list knows by name (the offline detection pass, D47, is tested in detectionPasses.test.ts).
 it("names every workflow the server runs", () => {
   expect(workflows.map((workflow) => workflow._tag).sort()).toEqual(
-    [ClipRenderWorkflow._tag, MatchWatchableWorkflow._tag, SessionAssemblyWorkflow._tag, SessionReassemblyWorkflow._tag].sort(),
+    [ClipRenderWorkflow._tag, MatchWatchableWorkflow._tag, SessionAssemblyWorkflow._tag, SessionReassemblyWorkflow._tag, SessionDetectionWorkflow._tag].sort(),
   );
 });

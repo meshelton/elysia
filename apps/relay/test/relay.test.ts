@@ -341,3 +341,36 @@ describe("WHIP's answers before any media", () => {
     relay.closeRoom(room);
   });
 });
+
+describe("a local reader of a track (D47)", () => {
+  const h264 = {
+    codecs: [{ mimeType: "video/H264", payloadType: 102, clockRate: 90000, parameters: { "packetization-mode": 1, "profile-level-id": "42e01f", "level-asymmetry-allowed": 1 }, rtcpFeedback: [] }],
+    encodings: [{ ssrc: 11111111 }],
+    headerExtensions: [],
+    rtcp: { cname: "reader-test" },
+  };
+
+  it("gets a copy of a live track at a local port, the same answer twice, until the track ends", async () => {
+    const room = newRoom();
+    await relay.openRoom(room);
+    const alice = await joined(room, "alice", { publish: ["game"] });
+    const sending = await alice.ask("createTransport", { direction: "send" });
+    const { track: { id: trackId } } = await alice.ask("produce", { transportId: sending.transportId, kind: "video", rtpParameters: h264, source: "game", origin: "device", label: "Switch" });
+    const port = await freePort();
+
+    expect(await relay.setReader(room, FEED, { port })).toMatchObject({ status: 404 });
+    expect(await relay.setReader(newRoom(), trackId, { port })).toMatchObject({ status: 404 });
+    const first = await relay.setReader(room, trackId, { port, keyframeEveryMs: 1000 });
+    expect(first).toMatchObject({ status: 200, reader: { trackId, port, kind: "video", mimeType: "video/H264", clockRate: 90000 } });
+    expect(await relay.setReader(room, trackId, { port })).toEqual(first);
+    // Another port moves the copy; the old one is closed.
+    const other = await freePort();
+    expect(await relay.setReader(room, trackId, { port: other })).toMatchObject({ status: 200, reader: { port: other } });
+
+    await alice.ask("closeTrack", { trackId });
+    await settled();
+    expect(await relay.setReader(room, trackId, { port })).toMatchObject({ status: 404 });
+    // Removing what is not there is fine.
+    relay.removeReader(room, trackId);
+  });
+});

@@ -26,6 +26,7 @@
  * and the looked-up session to a list of commands, like `commandsFor` for
  * LiveKit's webhooks. `handleRelayCallback` is the thin part around it.
  */
+import { NightModule } from "../detection/nightModule.ts";
 import {
   RELAY_PROTOCOL_VERSION,
   RelayCallback,
@@ -291,11 +292,14 @@ const send = (
   Effect.gen(function* () {
     const sessions = yield* SessionCommands;
     switch (command._tag) {
-      case "StartSession":
+      case "StartSession": {
+        // A deployment that plays one game says which (`NIGHT_MODULE`): its nights are that game's from the start.
+        const moduleId = yield* NightModule;
         return yield* sessions.start(
-          { sessionId: command.sessionId, title: command.title, startedAt: command.startedAt },
+          { sessionId: command.sessionId, title: command.title, startedAt: command.startedAt, ...(moduleId === undefined ? {} : { moduleId }) },
           command.context,
         );
+      }
       case "PublishFeed":
         return yield* sessions.publishFeed(command.sessionId, command.feed, command.context);
       case "RecordTrack":

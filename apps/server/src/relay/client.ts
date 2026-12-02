@@ -16,6 +16,8 @@ import {
   RelayHealth,
   RelayRoomList,
   RelayRoomState,
+  RelayReader,
+  relayReaderPath,
   signRelayRequest,
   signRelayToken,
   verifyRelayRequest,
@@ -47,7 +49,7 @@ export const makeRelay = (config: RelayConfig): RelayShape => {
   const timeoutMs = config.timeoutMs ?? 5000;
 
   /** One command. Answers the status and the body's JSON (undefined when there is none). */
-  const send = (method: string, path: string, options: { readonly signed?: boolean } = {}) =>
+  const send = (method: string, path: string, options: { readonly signed?: boolean; readonly body?: string } = {}) =>
     Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
       const headers: Record<string, string> =
@@ -55,14 +57,15 @@ export const makeRelay = (config: RelayConfig): RelayShape => {
           ? {}
           : {
               [RELAY_SIGNATURE_HEADER]: yield* Effect.promise(() =>
-                signRelayRequest(config.secret, { direction: "command", method, path, body: "" }, now),
+                signRelayRequest(config.secret, { direction: "command", method, path, body: options.body ?? "" }, now),
               ),
             };
       return yield* Effect.tryPromise({
         try: async (signal) => {
           const response = await fetch(`${base}${path}`, {
             method,
-            headers,
+            headers: options.body === undefined ? headers : { ...headers, "content-type": "application/json" },
+            ...(options.body === undefined ? {} : { body: options.body }),
             signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
           });
           const text = await response.text();
@@ -147,6 +150,21 @@ export const makeRelay = (config: RelayConfig): RelayShape => {
         const path = RELAY_COMMAND_PATHS.peer(room, peerId);
         const answer = yield* send("DELETE", path);
         // A room the relay no longer has holds no such peer either.
+        if (answer.status === 404) return;
+        if (answer.status < 200 || answer.status >= 300) return yield* unexpected("DELETE", path, answer.status);
+      }),
+    setReader: (room, trackId, request) =>
+      Effect.gen(function* () {
+        const path = relayReaderPath(room, trackId);
+        const answer = yield* send("PUT", path, { body: JSON.stringify(request) });
+        if (answer.status === 404) return undefined;
+        if (answer.status !== 200) return yield* unexpected("PUT", path, answer.status);
+        return yield* decoded(RelayReader, "PUT", path, answer.json);
+      }),
+    removeReader: (room, trackId) =>
+      Effect.gen(function* () {
+        const path = relayReaderPath(room, trackId);
+        const answer = yield* send("DELETE", path);
         if (answer.status === 404) return;
         if (answer.status < 200 || answer.status >= 300) return yield* unexpected("DELETE", path, answer.status);
       }),

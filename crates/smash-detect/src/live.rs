@@ -230,14 +230,16 @@ pub struct Counts {
 }
 
 /// The settings for a live feed at about `rate` pictures a second: those of
-/// `Settings::for_rate`, waiting a little longer for the sound's half of a
-/// start or an end, because a live hit arrives late: a sound is only known
-/// once all of its reference has gone by (the "GAME!" reference runs 4.5 s
-/// past the call) and a second more has confirmed the peak. So a start is
-/// told about four seconds after "GO!" and an end about seven after "GAME!".
+/// `Settings::for_rate`, waiting longer for the sound's half of a start or
+/// an end, because a live hit arrives late: a sound is only known once all
+/// of its reference has gone by (the "GAME!" reference runs 4.5 s past the
+/// call) and a second more has confirmed the peak. Waiting 7.5 s lets the
+/// heard time, which is finer than a picture a second, date the end. So a
+/// start is told about eight seconds after "GO!" and an end about eight
+/// after "GAME!".
 pub fn settings(rate: f64) -> Settings {
     let s = Settings::for_rate(rate);
-    Settings { merge_window: s.merge_window.max(4.0), ..s }
+    Settings { merge_window: s.merge_window.max(7.5), ..s }
 }
 
 /// Read a stream to its end, handing each observation to `emit` as it

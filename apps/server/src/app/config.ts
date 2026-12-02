@@ -65,6 +65,25 @@ export interface ServerConfig {
    * (`matches/MatchWatchableWorkflow.ts`). Off unless `MATCH_WORKFLOW=on`.
    */
   readonly matchWorkflow: boolean;
+  /**
+   * Game detectors (DECISIONS.md D47). Every part is off unless switched on.
+   */
+  readonly detection: {
+    /** `DETECTORS`: each module's detector program, as `<module id>=<path>` separated by commas. */
+    readonly programs: Readonly<Record<string, string>>;
+    /** `DETECTION_OFFLINE=on`: an assembled night's game feed is watched by its module's detector, and that run replaces the live one. */
+    readonly offline: boolean;
+    /** `DETECTION_LIVE=on` (relay only): a night's game feed is watched while the night is on. */
+    readonly live: boolean;
+    /**
+     * `DETECTION_DECODER`: the command, split on spaces, that turns a track's
+     * RTP into the stream a live detector reads (`packages/vision/live/decode.py`
+     * and its arguments are added after it). Default `python3 <that file>`.
+     */
+    readonly decoder?: ReadonlyArray<string>;
+    /** `NIGHT_MODULE`: the game a night started by the live room is a night of. Unset: none until a detector says so. */
+    readonly nightModule?: string;
+  };
   /** Optional: creates the first admin when there are no users at all. */
   readonly bootstrapAdmin?: { readonly email: string; readonly password: string; readonly name: string };
 }
@@ -144,9 +163,31 @@ export const readConfig = (env: Record<string, string | undefined> = process.env
   if (matchWorkflow !== "on" && matchWorkflow !== "off" && matchWorkflow !== "") {
     throw new ConfigError("MATCH_WORKFLOW must be on or off");
   }
+  const onOff = (name: string): boolean => {
+    const value = env[name] ?? "off";
+    if (value !== "on" && value !== "off" && value !== "") throw new ConfigError(`${name} must be on or off`);
+    return value === "on";
+  };
+  const programs: Record<string, string> = {};
+  for (const entry of (env.DETECTORS ?? "").split(",").map((each) => each.trim()).filter((each) => each !== "")) {
+    const at = entry.indexOf("=");
+    if (at <= 0 || at === entry.length - 1) throw new ConfigError("DETECTORS must be <module id>=<path>, separated by commas");
+    programs[entry.slice(0, at).trim()] = entry.slice(at + 1).trim();
+  }
+  const live = onOff("DETECTION_LIVE");
+  if (live && liveBackend !== "relay") throw new ConfigError("DETECTION_LIVE needs LIVE_BACKEND=relay");
+  const decoder = (env.DETECTION_DECODER ?? "").split(" ").filter((each) => each !== "");
+  const nightModule = env.NIGHT_MODULE || undefined;
   return {
     port,
     liveBackend,
+    detection: {
+      programs,
+      offline: onOff("DETECTION_OFFLINE"),
+      live,
+      ...(decoder.length === 0 ? {} : { decoder }),
+      ...(nightModule === undefined ? {} : { nightModule }),
+    },
     ...(relay === undefined ? {} : { relay }),
     matchWorkflow: matchWorkflow === "on",
     databaseUrl: need("DATABASE_URL"),

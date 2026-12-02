@@ -1445,3 +1445,51 @@ export type RelayRoomState = typeof RelayRoomState.Type;
 
 export const RelayRoomList = Schema.Struct({ run: RelayRun, rooms: Schema.Array(RelayRoomState) });
 export type RelayRoomList = typeof RelayRoomList.Type;
+
+// ---- A local reader of a track (added for the live detector, D47) -------------------------
+
+/**
+ * One more command, signed like the others, for a program on the relay's
+ * own machine that wants a copy of a live track (the game detector):
+ *
+ *   PUT    /v1/rooms/<room>/tracks/<track>/reader   200 RelayReader. Body RelayReaderRequest.
+ *          The relay sends the track's RTP, as it arrives, to `127.0.0.1:<port>`
+ *          and its RTCP to `<port> + 1`, until the track ends or the reader is
+ *          removed. The same request again changes nothing; another port
+ *          moves the copy there. One reader per track. 404 when the room or
+ *          the track is not live, 400 for a port outside 1024 to 65534.
+ *   DELETE /v1/rooms/<room>/tracks/<track>/reader   204, also when there is none.
+ *
+ * The copy carries no RTP header extensions and is never thinned for
+ * bandwidth. For a picture, the relay asks the publisher for a keyframe
+ * every `keyframeEveryMs` (default 1000), so a reader that decodes only
+ * keyframes sees about one picture a second whatever the publisher's own
+ * keyframe interval is. A reader that wants a track's sound asks for the
+ * sound track separately (a feed's picture and sound are two tracks).
+ *
+ * Only loopback: the relay never sends a copy to another machine. A new
+ * optional command: older relays answer 404, and nothing else changes, so
+ * the protocol version stays 1.
+ */
+export const relayReaderPath = (room: string, track: string): string =>
+  `/v1/rooms/${encodeURIComponent(room)}/tracks/${encodeURIComponent(track)}/reader`;
+
+export const RelayReaderRequest = Schema.Struct({
+  port: Schema.Int.check(Schema.isBetween({ minimum: 1024, maximum: 65534 })),
+  keyframeEveryMs: Schema.optionalKey(Schema.Int.check(Schema.isBetween({ minimum: 250, maximum: 60_000 }))),
+});
+export type RelayReaderRequest = typeof RelayReaderRequest.Type;
+
+/** What the reader will receive: enough to describe the RTP to a depayloader. */
+export const RelayReader = Schema.Struct({
+  trackId: Id,
+  port: Schema.Int,
+  kind: Schema.Literals(["video", "audio"]),
+  /** As in SDP: `video/H264`, `audio/opus`. */
+  mimeType: Schema.String,
+  payloadType: Schema.Int,
+  clockRate: Schema.Int,
+  channels: Schema.optionalKey(Schema.Int),
+  ssrc: Schema.optionalKey(Schema.Int),
+});
+export type RelayReader = typeof RelayReader.Type;

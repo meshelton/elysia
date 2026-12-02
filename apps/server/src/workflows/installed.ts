@@ -20,6 +20,7 @@ import type * as Workflow from "effect/workflow/Workflow";
 import type { WorkflowEngine } from "effect/workflow/WorkflowEngine";
 import { SessionAssemblyWorkflow, SessionReassemblyWorkflow } from "../assembly/SessionAssemblyWorkflow.ts";
 import { ClipRenderWorkflow } from "../clipper/ClipRenderWorkflow.ts";
+import { SessionDetectionWorkflow } from "../detection/SessionDetectionWorkflow.ts";
 import { MatchWatchableWorkflow } from "../matches/MatchWatchableWorkflow.ts";
 import { RelayEmptyRoomWorkflow, RelayRoomCloseWorkflow } from "../relay/RoomWorkflows.ts";
 import type { Trigger } from "./triggers.ts";
@@ -31,6 +32,7 @@ export const workflows = [
   MatchWatchableWorkflow,
   // An admin's "assemble this session again" (D46); no event starts it.
   SessionReassemblyWorkflow,
+  SessionDetectionWorkflow,
   // Effect's "any workflow" type does not accept a concrete one's `execute` (4.1.7), hence the cast.
 ] as unknown as ReadonlyArray<Workflow.AnyWithProps>;
 
@@ -97,4 +99,17 @@ export const relayRoomCloseTrigger: Trigger<WorkflowEngine> = {
   eventType: "SessionEnded",
   from: "now",
   start: onStream("session", (room) => RelayRoomCloseWorkflow.execute({ room }, { discard: true })),
+};
+
+/**
+ * An assembled night is watched by its game's detector, and that run then
+ * counts instead of the live one (`detection/SessionDetectionWorkflow.ts`,
+ * D47). From the end of the log: switching it on does not go back over
+ * every night there has been; an admin can ask for one.
+ */
+export const sessionAssembledTrigger: Trigger<WorkflowEngine> = {
+  name: "session-detection",
+  eventType: "SessionAssembled",
+  from: "now",
+  start: onStream("session", (sessionId) => SessionDetectionWorkflow.execute({ sessionId }, { discard: true })),
 };

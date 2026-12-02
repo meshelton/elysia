@@ -75,8 +75,12 @@ pub struct Settings {
     pub last_ko_frames: u32,
     /// ... and the first of those frames no later than this after the call.
     pub last_ko_after_call: f64,
-    /// A splash has to match in two frames within this many seconds.
+    /// A splash has to match in two frames within this many seconds...
     pub splash_window: f64,
+    /// ... or in one frame this well (`None`: one frame is never enough). At
+    /// one picture a second the "GO!" splash (0.8 s) is in one picture at
+    /// most, "GAME!" often in one.
+    pub splash_single_min: Option<f32>,
     /// The starting stock count is the most common of this many readings.
     pub first_counts: usize,
     /// A screen (lobby or not) has to show in this many frames in a row.
@@ -120,6 +124,7 @@ impl Default for Settings {
             last_ko_frames: 3,
             last_ko_after_call: 1.0,
             splash_window: 0.7,
+            splash_single_min: None,
             first_counts: 10,
             screen_frames: 3,
             results_gap: 2.0,
@@ -154,6 +159,9 @@ impl Settings {
             // The first picture after the call can be a second after it.
             last_ko_after_call: 1.0 + gap,
             splash_window: d.splash_window.max(1.2 * gap),
+            // On the one night: a single picture at 0.7 or more caught "GAME!" in all 30 games and
+            // "GO!" in 21, with no picture anywhere else in the night that high.
+            splash_single_min: Some(0.7),
             first_counts: 4,
             screen_frames: 2,
             results_gap: d.results_gap.max(2.5 * gap),
@@ -278,7 +286,7 @@ impl Mark {
         }
     }
 
-    fn see_frame(&mut self, at: f64, score: f32, min: f32, window: f64) {
+    fn see_frame(&mut self, at: f64, score: f32, min: f32, window: f64, single_min: Option<f32>) {
         self.recent.push_back((at, score));
         while self.recent.front().map_or(false, |f| at - f.0 > window) {
             self.recent.pop_front();
@@ -287,7 +295,7 @@ impl Mark {
             return;
         }
         let good: Vec<&(f64, f32)> = self.recent.iter().filter(|f| f.1 >= min).collect();
-        if good.len() >= 2 {
+        if good.len() >= 2 || single_min.map_or(false, |single| score >= single) {
             let best = good.iter().map(|f| f.1).fold(-1.0, f32::max);
             self.picture = Some((good[0].0, best));
         }
@@ -383,8 +391,8 @@ impl Machine {
             let mark = if hit.name == "countdown" { &mut self.go } else { &mut self.set };
             mark.hear(hit.at, hit.score);
         }
-        self.go.see_frame(r.at, r.go_splash, s.go_min, s.splash_window);
-        self.set.see_frame(r.at, r.game_splash, s.game_min, s.splash_window);
+        self.go.see_frame(r.at, r.go_splash, s.go_min, s.splash_window, s.splash_single_min);
+        self.set.see_frame(r.at, r.game_splash, s.game_min, s.splash_window, s.splash_single_min);
 
         // Open a game when the HUD has been there for a moment.
         self.recent_hud.push_back((r.at, r.hud.as_ref().map(|h| h.players)));
@@ -877,5 +885,39 @@ mod tests {
         out.extend(m.finish());
         assert_eq!(kinds(&out), ["go"]);
         assert_eq!(out[0].data["sources"], json!(["sound"]));
+    }
+
+    #[test]
+    fn at_one_picture_a_second_one_clear_splash_is_enough_and_one_faint_one_is_not() {
+        let run = |score: f32| {
+            let mut m = Machine::new(Settings::for_rate(1.0));
+            let mut out = Vec::new();
+            for i in 0..40 {
+                let mut f = blank(i as f64);
+                if i == 12 {
+                    f.go_splash = score;
+                    f.game_splash = score;
+                }
+                out.extend(m.push_frame(&f));
+            }
+            out.extend(m.finish());
+            out
+        };
+        let clear = run(0.8);
+        assert_eq!(kinds(&clear), ["go", "game-set"], "{clear:#?}");
+        assert_eq!(clear[0].data["sources"], json!(["picture"]));
+        assert_eq!(kinds(&run(0.6)), Vec::<String>::new());
+        // At five pictures a second, one frame is never enough.
+        let mut m = Machine::default();
+        let mut out = Vec::new();
+        for i in 0..200 {
+            let mut f = blank(i as f64 / 5.0);
+            if i == 60 {
+                f.go_splash = 0.95;
+            }
+            out.extend(m.push_frame(&f));
+        }
+        out.extend(m.finish());
+        assert!(out.is_empty(), "{out:#?}");
     }
 }

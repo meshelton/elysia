@@ -22,6 +22,8 @@ import {
   type RelayHealth,
   relayKeys,
   type RelayPageClaims,
+  type RelayReader,
+  type RelayReaderRequest,
   relayPeerId,
   type RelayRequest,
   type RelayRoomList,
@@ -154,6 +156,9 @@ const ICE_CONSENT_SECONDS = 10;
 const isId = Schema.is(Id);
 const errorText = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+/** A copy of one track sent to a program on this machine (the game detector). */
+type Reader = { port: number; answer: RelayReader; ready: Promise<void>; close: () => void };
+
 export type WhipAnswer = { status: number; headers?: Record<string, string>; body?: string };
 
 export class Relay {
@@ -171,6 +176,8 @@ export class Relay {
   private livePortsInUse = new Set<number>();
   private sweepTimer: NodeJS.Timeout;
   private stopping = false;
+  /** Local readers of a track (`relayReaderPath`, D47), by track id: one each, closed with the track. */
+  private readers = new Map<string, Reader>();
 
   private readonly config: Config;
   private readonly worker: types.Worker;
@@ -396,6 +403,86 @@ export class Relay {
   }
 
   /** `DELETE /v1/rooms/<room>/peers/<peer>`. */
+  /**
+   * Sends a copy of a live track to `127.0.0.1:<port>` (RTCP to the port
+   * after it) for a reader on this machine, until the track ends or the
+   * reader is removed (`relayReaderPath` in the contract). The same port
+   * again changes nothing; another port moves the copy.
+   */
+  async setReader(roomId: string, trackId: string, request: RelayReaderRequest): Promise<{ status: 200; reader: RelayReader } | { status: 404 | 500; message: string }> {
+    const room = this.rooms.get(roomId);
+    const track = room?.tracks.get(trackId);
+    if (room === undefined || room.state !== "open" || room.media === undefined || track === undefined || track.ended) {
+      return { status: 404, message: "that track is not live in that room" };
+    }
+    const existing = this.readers.get(trackId);
+    if (existing !== undefined && existing.port === request.port) {
+      await existing.ready;
+      return { status: 200, reader: existing.answer };
+    }
+    existing?.close();
+    const video = track.producer.kind === "video";
+    let plain: types.PlainTransport | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      if (timer !== undefined) clearInterval(timer);
+      plain?.close();
+      if (this.readers.get(trackId) === reader) this.readers.delete(trackId);
+      console.log(`room ${roomId}: track ${trackId}: reader on port ${request.port} removed`);
+    };
+    let answer: RelayReader | undefined;
+    const ready = (async () => {
+      plain = await room.media!.router.createPlainTransport(LOCAL_COPY);
+      await plain.connect({ ip: "127.0.0.1", port: request.port, rtcpPort: request.port + 1 });
+      // Without header extensions, as for the recorder: GStreamer's depayloaders have aborted on them.
+      const consumer = await plain.consume({ producerId: track.producer.id, rtpCapabilities: { ...room.media!.router.rtpCapabilities, headerExtensions: [] } });
+      const codec = consumer.rtpParameters.codecs[0]!;
+      answer = {
+        trackId: track.id,
+        port: request.port,
+        kind: video ? "video" : "audio",
+        mimeType: codec.mimeType,
+        payloadType: codec.payloadType,
+        clockRate: codec.clockRate,
+        ...(codec.channels === undefined ? {} : { channels: codec.channels }),
+        ...(consumer.rtpParameters.encodings?.[0]?.ssrc === undefined ? {} : { ssrc: consumer.rtpParameters.encodings[0].ssrc }),
+      };
+      if (video) {
+        // A reader that decodes keyframes only gets one about every second whatever the publisher would send.
+        void consumer.requestKeyFrame().catch(() => {});
+        timer = setInterval(() => void consumer.requestKeyFrame().catch(() => {}), request.keyframeEveryMs ?? 1000);
+      }
+    })();
+    const reader: Reader = {
+      port: request.port,
+      get answer() {
+        return answer!;
+      },
+      ready,
+      close,
+    };
+    this.readers.set(trackId, reader);
+    track.closers.push(close);
+    try {
+      await ready;
+    } catch (error) {
+      close();
+      return { status: 500, message: `the copy could not be set up: ${errorText(error)}` };
+    }
+    if (closed) return { status: 404, message: "the track ended" };
+    console.log(`room ${roomId}: track ${trackId}: a copy goes to a reader on port ${request.port}`);
+    return { status: 200, reader: answer! };
+  }
+
+  /** Stops a track's copy to its local reader, if it has one. */
+  removeReader(roomId: string, trackId: string) {
+    const reader = this.readers.get(trackId);
+    if (reader !== undefined && this.rooms.get(roomId)?.tracks.has(trackId)) reader.close();
+  }
+
   removePeer(roomId: string, peerId: string) {
     const room = this.rooms.get(roomId);
     if (!room || room.state !== "open") return;

@@ -300,6 +300,16 @@ export const WorkflowsApi = HttpApiGroup.make("workflows")
       success: WorkflowAction,
     }),
   )
+  .add(
+    // A night's recorded game feed is watched by its game's detector (D47), whose run then replaces
+    // every earlier one. For a night assembled before that was switched on, or a night of no game yet:
+    // `moduleId` says which game it is. `ok` is false when there is nothing to watch with.
+    HttpApiEndpoint.post("detect", "/api/admin/sessions/:sessionId/detect", {
+      params: { sessionId: Id },
+      payload: Schema.Struct({ moduleId: Schema.optionalKey(Schema.String) }),
+      success: WorkflowAction,
+    }),
+  )
   .middleware(AdminOnly);
 
 /**

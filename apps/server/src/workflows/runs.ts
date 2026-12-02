@@ -153,6 +153,12 @@ export interface WorkflowRunsShape {
   readonly resume: (workflow: string, executionId: string) => Effect.Effect<RunSummary, RunActionRefused>;
   readonly abandon: (workflow: string, executionId: string) => Effect.Effect<RunSummary, RunActionRefused>;
   readonly restart: (workflow: string, executionId: string) => Effect.Effect<RunSummary, RunActionRefused>;
+  /**
+   * Starts a run for this payload (its first attempt). When that run exists
+   * and is over (done, failed or abandoned), a new attempt is started, as
+   * `restart` does; one still at work is refused.
+   */
+  readonly start: (definition: Workflow.AnyWithProps, payload: Record<string, unknown>) => Effect.Effect<RunSummary, RunActionRefused>;
 }
 
 export class WorkflowRuns extends Context.Service<WorkflowRuns, WorkflowRunsShape>()("SmashClips.WorkflowRuns") {}
@@ -277,6 +283,36 @@ export const workflowRuns = (
               yield* Effect.sleep("100 millis");
             }
             return yield* new RunActionRefused({ message: "the new run was started but is not in the list yet" });
+          }),
+
+        start: (definition, payload) =>
+          Effect.gen(function* () {
+            const workflow = definition._tag;
+            if (!workflows.some((candidate) => candidate._tag === workflow)) {
+              return yield* new RunActionRefused({ message: `${workflow} is not switched on here` });
+            }
+            // The newest attempt there is for this payload: the next one is started unless it is still at work.
+            const idOf = (attempt: number) => definition.executionId({ ...payload, attempt } as never) as Effect.Effect<string>;
+            let attempt = 0;
+            let run = yield* get(workflow, yield* idOf(0));
+            for (let next = 1; run !== undefined && next < 100; next++) {
+              const later = yield* get(workflow, yield* idOf(next));
+              if (later === undefined) break;
+              attempt = next;
+              run = later;
+            }
+            if (run !== undefined && (run.status === "running" || run.status === "waiting")) {
+              return yield* new RunActionRefused({ message: `it is already ${run.status}` });
+            }
+            const wanted = run === undefined ? attempt : attempt + 1;
+            const executionId = yield* idOf(wanted);
+            yield* (definition.execute({ ...payload, attempt: wanted } as never, { discard: true }) as Effect.Effect<string, never, WorkflowEngine>).pipe(withEngine);
+            for (let i = 0; i < 50; i++) {
+              const now = yield* get(workflow, executionId);
+              if (now !== undefined) return now;
+              yield* Effect.sleep("100 millis");
+            }
+            return yield* new RunActionRefused({ message: "the run was started but is not in the list yet" });
           }),
       };
     }),
