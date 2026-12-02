@@ -12,7 +12,11 @@
 #   companion/docker/run.sh site '<link>' [seconds]
 #                                    the companion and OBS against a real site:
 #                                    the link is what "Go live with OBS" on the
-#                                    room page hands out (smashclips://feed?…)
+#                                    room page hands out (smashclips://feed?…).
+#                                    For a site on this machine, put
+#                                    SC_COMPANION_NETWORK=host in front: the
+#                                    container then shares the host's network
+#                                    (and so its ports, while it runs).
 #
 # Nothing is installed on this machine and no ports are opened on it. Images
 # and containers are named sc-companion-*; containers and the network are
@@ -47,6 +51,9 @@ RUN_ARGS=(--rm --name sc-companion-obs-run -v "$BIN:/companion:ro")
 if [ "$MODE" = site ]; then
   [ -n "${2:-}" ] || { echo "usage: $0 site '<link>' [seconds]" >&2; exit 1; }
   cp docker/real-site.sh "$BIN/" && chmod a+rx "$BIN/real-site.sh"
+  # A site on this machine (scripts/dev-services.sh) listens on 127.0.0.1,
+  # which a container only reaches on the host's network.
+  [ "${SC_COMPANION_NETWORK:-}" = host ] && RUN_ARGS+=(--network host)
   set +e
   $DOCKER run "${RUN_ARGS[@]}" -e "LINK=$2" -e "FOR=${3:-40}" "$IMAGE" bash /companion/real-site.sh
   STATUS=$?
