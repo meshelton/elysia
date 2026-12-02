@@ -1,0 +1,23 @@
+[package]
+name = "smash-detect"
+version = "0.1.0"
+edition = "2021"
+description = "Reads a recording of a Super Smash Bros. Ultimate screen (picture and game sound) and reports what happened"
+publish = false
+
+# A workspace of its own: the generic vision plumbing lives elsewhere and an
+# adapter will join the two later.
+[workspace]
+
+[dependencies]
+png = "=0.18.1"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.145"
+
+[profile.release]
+opt-level = 3
+debug = false
+
+# The tests compare pictures and sound; unoptimised they take minutes.
+[profile.dev]
+opt-level = 2
