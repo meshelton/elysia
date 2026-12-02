@@ -55,10 +55,19 @@ cargo test                                   # everything, against a fake site a
 cargo build                                  # the library, companion-cli and the window
 target/debug/companion-cli find-obs          # what it can see of OBS; changes nothing
 target/debug/companion-cli go-live --link 'smashclips://feed?…' --window Factorio
+target/debug/companion-cli sound             # Linux: which applications are playing sound
 target/debug/smashclips-companion 'smashclips://feed?…'    # the window
 docker/run.sh                                # a real OBS in Docker, to a fake WHIP endpoint
-docker/run.sh live                           # the same, properly live into a LiveKit Ingress
+docker/run.sh live                           # the same, properly live into a LiveKit Ingress,
+                                             # with the sound that arrives recorded and checked
+docker/run.sh live plugin                    # the same with OBS's PipeWire audio plugin installed
 ```
+
+**The game's sound on Linux** (D32). The feed carries the game's sound and nothing else, with nothing to set up in OBS or in the sound settings. It needs `pactl` (package `libpulse` or `pulseaudio-utils`) and PipeWire's PulseAudio server or PulseAudio; `xprop` helps it tell which application a window belongs to. While a feed is live there is a sound device called `smashclips_game` with the game on it; it goes away when the feed stops, and the next start of the companion removes it if the last one crashed.
+
+- `go-live --no-audio` sends picture only.
+- `go-live --audio-app NAME` names the application whose sound to send, when the companion does not find it from the window. `companion-cli sound` lists the names. While live, the command line and the window both list them to pick from if nothing was found.
+- With the OBS plugin obs-pipewire-audio-capture installed, the companion uses that and moves nothing.
 
 - `SMASHCLIPS_COMPANION_TRACE=1` prints each request to OBS (names only, never keys).
 - `smashclips-companion --register` makes this copy the handler for `smashclips://` links without installing it.
@@ -72,4 +81,4 @@ cd companion/app
 cargo tauri build
 ```
 
-On Windows this makes an NSIS `.exe` (and an `.msi`) under `companion/target/release/bundle/`, and the installer registers the `smashclips://` scheme. It is not code-signed, so Windows shows a SmartScreen warning. On Linux it makes a `.deb`, `.rpm` and AppImage. None of the Windows or macOS side has been run yet; D30 lists what is untested.
+On Windows this makes an NSIS `.exe` (and an `.msi`) under `companion/target/release/bundle/`, and the installer registers the `smashclips://` scheme. It is not code-signed, so Windows shows a SmartScreen warning. On Linux it makes a `.deb`, `.rpm` and AppImage. None of the Windows or macOS side has been run yet; D30 and D32 list what is untested.

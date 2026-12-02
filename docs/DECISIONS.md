@@ -344,3 +344,54 @@ The companion is in `companion/`: a Rust library with all the logic (`core/`), a
 **Seen once, not explained:** on the first WHIP stream after the deploy (from ffmpeg) the sound was recorded and the picture never arrived. Four later streams, one of them from OBS, were whole. ffmpeg's WHIP output is new and may be the cause; watch for it with OBS.
 
 **The Windows companion is built by GitHub Actions** (`.github/workflows/companion.yml`), because it cannot be built on Linux. The repository is public, so this costs nothing. The installer is unsigned.
+
+## D32. Game sound on Linux (decided alone, 2026-12-01; to confirm)
+
+D30 left Linux feeds with picture only, because OBS 33 has no input for one application's sound on Linux. Now the feed carries the game's sound and only the game's, and the person sets nothing up. The code is `companion/core/src/sound.rs`; the state machine in `feed.rs` calls it.
+
+**Two ways, chosen from what OBS says it has**
+
+1. **A sound device of the companion's own (the default).** When a window is picked, the companion uses `pactl` to load a null sink called `smashclips_game`, move the game's playback streams onto it, and load a loopback from the sink's monitor to the person's default output so they still hear the game. OBS records the monitor with its own `pulse_output_capture` input (`device_id: "smashclips_game.monitor"`). When the feed stops, fails or the window is closed, each stream goes back to the sink it came from and the two modules are unloaded, by the ids `pactl` gave when they were loaded.
+2. **The plugin obs-pipewire-audio-capture, when OBS lists `pipewire_audio_application_capture`.** OBS records the application itself (`TargetName` set to the program's name) and nothing is moved or loaded.
+
+Whole-system sound is never recorded. `pulse_output_capture` with no device records the default output, so the input is only ever created with our monitor named.
+
+**How the game's streams are found.** The window OBS lists is `id\r\nname\r\nclass`. `xprop -id <id> _NET_WM_PID` gives its process. A stream is the game's if its process is that one or was started by it (`/proc/<pid>/stat`), or if its program name or application name equals the window's class or title. Streams made through PipeWire's own interface carry no process id (SDL games do this; seen with ffplay), so the stream's client is read too. If nothing matches, the feed goes live with picture only, says so, and lists the applications playing sound; the person picks one in the window, or types its number on the command line, or starts with `--audio-app NAME`. While live the companion looks every two seconds: new streams of the game are moved, and anything else found on the game's sink is sent back to the speakers.
+
+**After a crash.** The sink and loopback live in the sound server, so they outlive a companion that dies; the person keeps hearing the game through the loopback. Every start of the companion (the window, `go-live`, `companion-cli sound`) looks for modules with our sink's name, moves what is on the sink back to the default output and unloads them.
+
+**Choices**
+
+- **`pactl`, not a library.** One program that both sound servers answer, reached through the `System` trait like every other helper, so the logic runs against a fake in tests. `-f json` output is used (pactl 16 and newer) with a fall-back to the text output, read by position because its labels are translated.
+- **The loopback's latency is set to 20 ms** (`latency_msec=20`); the module's default is 200 ms, which is an audible lag in a game.
+- **If the sound server makes a new sink the default** (PulseAudio's `module-switch-on-connect`), the default is set back at once, and the loopback is given the person's output by name.
+- **A stream is moved back to the sink it was on.** Both servers treat a move to the default sink as "no preference", so a game that followed the default follows it again.
+- **Sound that cannot be set up never stops the feed.** No `pactl`, no sound server or a refused module means picture only, with the reason shown.
+- **No new crates.**
+
+**What was tested, and how**
+
+- 128 unit tests (`cargo test` in `companion/`): matching, moving, putting back, crash recovery, the text fall-back, a server that switches defaults, both ways through the whole feed against a fake site, OBS and sound server.
+- `companion/docker/run.sh live`: OBS 33.0.3, PipeWire 1.6.12 with pipewire-pulse, WirePlumber 0.5.19 and pactl 17.0, in Docker with no sound card (a null sink stands for the speakers). The game is ffplay, one process with a window and a 440 Hz tone; an ffmpeg playing 1000 Hz stands for the room's voices. The game's stream moved to `smashclips_game` and the other did not; OBS's log shows it recording `smashclips_game.monitor`; a LiveKit Egress recorded the feed's audio track as published, and it held the 440 Hz tone at -6 dBFS and the 1000 Hz tone below -110 dBFS in three runs (not there); a recording of the speakers at the same time held both at -6 dBFS; after Stop both streams were on the speakers and no module of ours was loaded. The same run first kills the companion with SIGKILL while live, shows the leftovers, and shows the next start removing them.
+- `companion/docker/run.sh live plugin`: the same with obs-pipewire-audio-capture 1.2.2 installed. OBS created the plugin's input, nothing was moved, and the recording held the game's tone only (1000 Hz at -110 and -115 dBFS in two runs).
+- `companion/docker/run.sh` (no media server): the feed fails to connect, and the sound is put back.
+- By hand in the same image: a window owned by xterm with the tone coming from a child process was matched by its process, while another ffmpeg playing at the same time was left alone; `--audio-app "Room voices"` moved that application and not the game.
+- Type-checks for Windows.
+
+**Not tested**
+
+- PulseAudio itself. Only PipeWire's PulseAudio server was run. The module names and arguments are PulseAudio's own, but the default-switching guard and the 20 ms loopback have only met a fake.
+- A pactl older than 16 (the text fall-back), other than against text modelled on pactl 17's.
+- The Flatpak OBS: whether its `pulse_output_capture` reaches the host's sound server (its permissions say it should), and the Flatpak build of the plugin, which its README says may need `flatpak override --filesystem=xdg-run/pipewire-0 com.obsproject.Studio`.
+- Games in a sandbox (Flatpak, Steam's runtime) and Proton or Wine games. A sandboxed window reports a process id from inside the sandbox, so matching falls back to names and then to the person picking.
+- A Wayland-only OBS (the desktop's own window dialog): the companion learns nothing about the window, so the person always picks the application.
+- A real desktop with a real sound card: how the 20 ms loopback feels, and what the two seconds before a newly opened stream is moved sound like. (The sound server remembers where an application was last put, so a reopened stream may start on our sink at once; not checked.)
+- The new list in the Tauri window was built, not looked at.
+- OBS's own volume meter was not read; the recording made at LiveKit is the evidence that sound arrives.
+
+**Still true after this**
+
+- A companion that is killed leaves OBS running and sending. That is as before (D30); the sound is put right at the next start, OBS is not closed.
+- Capturing the browser that has the room in it would send the room's voices, as it would on Windows. The companion does not stop that.
+
+**What a Linux player needs installed:** OBS 30 or newer with WHIP (the Flatpak, or Arch's package), PipeWire with pipewire-pulse or PulseAudio, `pactl`, and ideally `xprop`. The plugin is optional.
