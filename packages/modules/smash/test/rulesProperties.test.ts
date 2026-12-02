@@ -216,7 +216,7 @@ describe("over random nights", () => {
               players: Array.from({ length: 2 + Math.floor(random() * 3) }, () => ({ port: port(), place: 1 + Math.floor(random() * 4) })),
             });
           case "screen":
-            return observe("screen", at, { state: pick(random, ["menu", "in-game", "results", "loading"] as const) });
+            return observe("screen", at, { state: pick(random, ["lobby", "in-game", "results", "other"] as const) });
           case "banana":
             return { kind: "banana", at, data: { peel: true } };
           case "game-set":

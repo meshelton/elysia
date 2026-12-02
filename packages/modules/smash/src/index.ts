@@ -1,7 +1,9 @@
 /**
  * The Smash Ultimate game module (DESIGN.md "Smash module: detection and stats").
  *
- *   observations.ts  what a detector reports: the spec the vision side is written against
+ *   observations.ts  what a detector reports: the one spec, for the detector and the rules
+ *   evaluation.ts    measuring: the matches shown against what is known of a night
+ *   detector.ts      how the server calls the detector program
  *   rules.ts         which events an observation leads to
  *   events.ts        the module's own events (`smash/KO`, `smash/ResultsRead`, …)
  *   state.ts         one match's stream, folded: each run's reading and a person's corrections
@@ -14,6 +16,7 @@
  *   api.ts, model.ts the pages' HTTP API and what it carries
  */
 import { defaultReferenceTrack, type GameModule } from "@smash-clips/core";
+import { smashDetector } from "./detector.ts";
 import { smashEvents } from "./events.ts";
 import { smashHighlights } from "./highlights.ts";
 import { smashDetection } from "./rules.ts";
@@ -23,6 +26,8 @@ export * from "./api.ts";
 export * from "./characters.ts";
 export * from "./correction.ts";
 export * from "./derive.ts";
+export * from "./detector.ts";
+export * from "./evaluation.ts";
 export * from "./events.ts";
 export * from "./highlights.ts";
 export * from "./model.ts";
@@ -46,4 +51,5 @@ export const smashModule: GameModule = {
   referenceTrack: defaultReferenceTrack,
   highlights: smashHighlights,
   detection: smashDetection,
+  detector: smashDetector,
 };

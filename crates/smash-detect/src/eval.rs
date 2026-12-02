@@ -19,6 +19,7 @@ pub struct DetectedGame {
     pub set_sources: Vec<String>,
     pub set_picture_at: Option<f64>,
     pub set_sound_score: Option<f64>,
+    /// The one port with stocks left at "GAME!", going by the `game-set`'s meters.
     pub last_standing_port: Option<u64>,
     /// The last `hud` observation of the game.
     pub hud: Option<Value>,
@@ -29,14 +30,21 @@ pub struct DetectedGame {
 
 impl DetectedGame {
     pub fn players(&self) -> Option<u64> {
-        self.hud.as_ref().and_then(|h| h["players"].as_u64())
+        self.hud.as_ref().and_then(|h| h["meters"].as_array()).map(|m| m.len() as u64)
     }
     pub fn port(&self, i: usize) -> Option<(&str, &str)> {
-        let p = self.hud.as_ref()?.get("ports")?.get(i)?;
-        Some((p["name"].as_str()?, p["character"].as_str()?))
+        let p = self.hud.as_ref()?.get("meters")?.get(i)?;
+        // A label that could not be read is left out of the observation.
+        Some((p["name"].as_str().unwrap_or("unknown"), p["character"].as_str().unwrap_or("unknown")))
     }
     pub fn winner_port(&self) -> Option<u64> {
-        self.results.as_ref().and_then(|r| r["winner_port"].as_u64())
+        let first: Vec<u64> = self.places()?.iter().enumerate().filter(|(_, p)| **p == 1).map(|(i, _)| i as u64 + 1).collect();
+        if first.len() == 1 { Some(first[0]) } else { None }
+    }
+    /// The results screen's placements, in port order.
+    pub fn places(&self) -> Option<Vec<u64>> {
+        let players = self.results.as_ref()?.get("players")?.as_array()?;
+        Some(players.iter().filter_map(|p| p["place"].as_u64()).collect())
     }
 }
 
@@ -55,7 +63,7 @@ pub fn games(observations: &[Observation]) -> Vec<DetectedGame> {
     let mut open: Option<DetectedGame> = None;
     for o in sorted {
         match o.kind.as_str() {
-            "screen" if o.data["state"] == "game" => {
+            "screen" if o.data["state"] == "in-game" => {
                 if let Some(g) = open.take() {
                     done.push(g);
                 }
@@ -76,8 +84,8 @@ pub fn games(observations: &[Observation]) -> Vec<DetectedGame> {
                 let g = open.as_mut().unwrap();
                 g.go = Some(o.at);
                 g.go_sources = strings(&o.data["sources"]);
-                g.go_picture_at = o.data["picture_at"].as_f64();
-                g.go_sound_score = o.data["sound_score"].as_f64();
+                g.go_picture_at = o.data["pictureAt"].as_f64();
+                g.go_sound_score = o.data["soundScore"].as_f64();
             }
             "hud" => {
                 if let Some(g) = open.as_mut() {
@@ -86,16 +94,16 @@ pub fn games(observations: &[Observation]) -> Vec<DetectedGame> {
             }
             "ko" => {
                 if let Some(g) = open.as_mut() {
-                    g.kos.push((o.at, o.data["port"].as_u64().unwrap_or(0), o.data["stocks_left"].as_u64().unwrap_or(0)));
+                    g.kos.push((o.at, o.data["port"].as_u64().unwrap_or(0), o.data["stocks"].as_u64().unwrap_or(0)));
                 }
             }
             "game-set" => {
                 let mut g = open.take().unwrap_or_default();
                 g.set = Some(o.at);
                 g.set_sources = strings(&o.data["sources"]);
-                g.set_picture_at = o.data["picture_at"].as_f64();
-                g.set_sound_score = o.data["sound_score"].as_f64();
-                g.last_standing_port = o.data["last_standing_port"].as_u64();
+                g.set_picture_at = o.data["pictureAt"].as_f64();
+                g.set_sound_score = o.data["soundScore"].as_f64();
+                g.last_standing_port = last_standing(&o.data["meters"]);
                 done.push(g);
             }
             "results" => {
@@ -120,11 +128,23 @@ pub fn games(observations: &[Observation]) -> Vec<DetectedGame> {
     done
 }
 
-/// A character's name as a file-name-safe id: "Mr. Game & Watch" ->
-/// "mr-game-and-watch", "R.O.B." -> "rob", "King K. Rool" -> "king-k-rool".
+/// The one port with stocks left, when every meter's count is known.
+fn last_standing(meters: &Value) -> Option<u64> {
+    let meters = meters.as_array()?;
+    if meters.iter().any(|m| m["stocks"].as_u64().is_none()) {
+        return None;
+    }
+    let alive: Vec<u64> = meters.iter().filter(|m| m["stocks"].as_u64() != Some(0)).filter_map(|m| m["port"].as_u64()).collect();
+    if alive.len() == 1 { Some(alive[0]) } else { None }
+}
+
+/// A character's id, by the Smash module's rule (`slug` in
+/// packages/modules/smash/src/names.ts): lower case, with one dash for each
+/// run of anything that is not a letter or a digit. "Mr. Game & Watch" ->
+/// "mr-game-watch", "R.O.B." -> "r-o-b", "King K. Rool" -> "king-k-rool".
 pub fn slug(name: &str) -> String {
     let mut out = String::new();
-    for ch in name.replace('&', " and ").replace('.', "").chars() {
+    for ch in name.chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_lowercase());
         } else if !out.ends_with('-') && !out.is_empty() {
@@ -347,7 +367,7 @@ pub fn report(observations: &[Observation], session: &Value, eyes: &Value) -> (S
             }
             // The results screen's digits, where the screen was shown.
             let eye_places: Vec<u64> = eye_games.unwrap()[n]["places"].as_array().map_or(vec![], |a| a.iter().filter_map(|v| v.as_u64()).collect());
-            let read_places: Option<Vec<u64>> = d.results.as_ref().and_then(|r| r["places"].as_array()).map(|a| a.iter().filter_map(|v| v.as_u64()).collect());
+            let read_places: Option<Vec<u64>> = d.places();
             if eye_games.unwrap()[n]["results_shown"] == true {
                 let cut_from = eyes["place_template_games"].as_array().map_or(false, |a| a.iter().any(|v| v.as_u64() == Some(n as u64)));
                 let tally = if cut_from { &mut places_seen } else { &mut places_held };
@@ -399,7 +419,7 @@ pub fn report(observations: &[Observation], session: &Value, eyes: &Value) -> (S
             mode,
             ports.join(", "),
             d.kos.len(),
-            d.results.as_ref().map_or("-".to_string(), |r| r["places"].to_string()),
+            d.places().map_or("-".to_string(), |p| format!("{p:?}")),
             if notes.is_empty() { String::new() } else { format!("<< {}", notes.join("; ")) }
         );
     }
@@ -451,8 +471,8 @@ mod tests {
 
     #[test]
     fn slugs() {
-        assert_eq!(slug("Mr. Game & Watch"), "mr-game-and-watch");
-        assert_eq!(slug("R.O.B."), "rob");
+        assert_eq!(slug("Mr. Game & Watch"), "mr-game-watch");
+        assert_eq!(slug("R.O.B."), "r-o-b");
         assert_eq!(slug("King K. Rool"), "king-k-rool");
         assert_eq!(slug("Zero Suit Samus"), "zero-suit-samus");
     }
@@ -461,16 +481,16 @@ mod tests {
     fn observations_group_into_games_and_compare() {
         let ports = json!([
             {"port": 1, "name": "ann", "character": "zelda"},
-            {"port": 2, "name": "bob", "character": "rob"}
+            {"port": 2, "name": "bob", "character": "r-o-b"}
         ]);
         let observations = vec![
-            o("screen", 96.0, json!({"state": "game", "players": 2})),
-            o("go", 103.6, json!({"sources": ["sound", "picture"], "picture_at": 103.6})),
-            o("ko", 150.0, json!({"port": 2, "stocks_left": 2})),
-            o("hud", 200.0, json!({"players": 2, "final": true, "ports": ports})),
-            o("game-set", 201.0, json!({"sources": ["sound"], "last_standing_port": 1})),
+            o("screen", 96.0, json!({"state": "in-game", "players": 2})),
+            o("go", 103.6, json!({"sources": ["sound", "picture"], "pictureAt": 103.6})),
+            o("ko", 150.0, json!({"port": 2, "stocks": 2})),
+            o("hud", 200.0, json!({"final": true, "meters": ports})),
+            o("game-set", 201.0, json!({"sources": ["sound"], "meters": [{"port": 1, "stocks": 3}, {"port": 2, "stocks": 0}]})),
             o("screen", 201.0, json!({"state": "other"})),
-            o("results", 210.0, json!({"players": 2, "places": [1, 2], "winner_port": 1})),
+            o("results", 210.0, json!({"players": [{"port": 1, "place": 1}, {"port": 2, "place": 2}]})),
         ];
         let found = games(&observations);
         assert_eq!(found.len(), 1);

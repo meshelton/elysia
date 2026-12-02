@@ -102,11 +102,11 @@ portrait samus~teal              2 1 3233.68 3455.28
 portrait kazuya~default          2 1 3895.40 4074.26
 portrait mewtwo~default          2 0 4128.74 4289.62
 portrait sheik~default           2 1 4128.74 4289.62
-portrait mr-game-and-watch~default 2 0 4325.04 4463.18
+portrait mr-game-watch~default     2 0 4325.04 4463.18
 portrait little-mac~wireframe-green 2 1 4325.04 4463.18
 portrait zero-suit-samus~default 2 0 4501.12 4695.02
 portrait sephiroth~default       2 0 4734.90 4864.36
-portrait rob~default             2 0 4915.50 5042.48
+portrait r-o-b~default           2 0 4915.50 5042.48
 portrait incineroar~default      2 1 4915.50 5042.48
 portrait isabelle~default        2 1 5078.20 5234.08
 portrait ice-climbers~default    2 0 5271.44 5433.80

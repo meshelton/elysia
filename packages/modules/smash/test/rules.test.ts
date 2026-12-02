@@ -427,3 +427,71 @@ describe("a three-player free-for-all nobody won", () => {
     expect(w.views()[0]!.players.map((player) => player.place)).toEqual([2, 1, 3]);
   });
 });
+
+describe("what today's detector sends (D47)", () => {
+  const meters = (stocks: [number, number]) => [
+    { port: 1, name: "shelly", character: "roy", stocks: stocks[0] },
+    { port: 2, name: "szunami", character: "mii-brawler", stocks: stocks[1] },
+  ];
+
+  it("a game-set's stock counts fill in a last KO that went unseen, and so name the winner", () => {
+    const w = world();
+    w.observe([observe("go", 100, {}), observe("hud", 104.5, { meters: meters([2, 2]), since: 96.5 }), observe("ko", 150, { port: 2, stocks: 1 })]);
+    w.observe([observe("game-set", 200, { sources: ["sound"], soundAt: 200, meters: [{ port: 1, stocks: 2 }, { port: 2, stocks: 0 }] })]);
+    const [match] = w.views();
+    expect(match!.kos).toMatchObject([{ at: 150, port: 2, stocksLeft: 1 }, { at: 200, port: 2, stocksLeft: 0, inferred: true }]);
+    expect(match!.players.map((player) => player.place)).toEqual([1, 2]);
+    // Told again (a detector that restarted and saw the same end), nothing changes.
+    expect(w.observe([observe("game-set", 201.5, { meters: [{ port: 1, stocks: 2 }, { port: 2, stocks: 0 }] })])).toEqual([]);
+  });
+
+  it("meters with no GO! date the game from when they appeared (`since`)", () => {
+    const w = world();
+    w.observe([observe("screen", 96.5, { state: "in-game", players: 2 }), observe("hud", 104.5, { meters: meters([3, 3]), since: 96.5 })]);
+    w.observe([observe("ko", 130, { port: 2, stocks: 2 }), observe("game-set", 200, { meters: [{ port: 1, stocks: 3 }, { port: 2, stocks: 0 }] })]);
+    expect(w.views()).toMatchObject([{ startedAt: 96.5, endedAt: 200 }]);
+    // A `since` that reaches back into the game before is not believed.
+    w.observe([observe("hud", 216, { meters: meters([3, 3]), since: 199 })]);
+    w.observe([observe("ko", 240, { port: 1 })]);
+    expect(w.views().map((match) => match.startedAt)).toEqual([96.5, 216]);
+  });
+
+  it("damage numbers, labels' confidences and the screens it tells apart change nothing on their own", () => {
+    const w = world();
+    expect(w.observe([observe("percent", 50, { port: 1, percent: 37 }), observe("screen", 60, { state: "lobby" })])).toEqual([]);
+    w.observe([
+      observe("go", 100, { sources: ["sound", "picture"], soundAt: 100, soundScore: 0.9, pictureAt: 100.2, pictureScore: 0.8 }),
+      observe("hud", 104.5, {
+        meters: [
+          { port: 1, colour: "red", name: "shelly", nameConfidence: 0.97, character: "roy", characterConfidence: 0.9, stocks: 3 },
+          { port: 2, colour: "blue", stocks: 3 },
+        ],
+        final: false,
+        since: 96.5,
+      }),
+      observe("percent", 120, { port: 2, percent: 48 }),
+    ]);
+    const [match] = w.views();
+    expect(match!.players).toMatchObject([{ port: 1, playerId: shelly.id, character: "roy" }, { port: 2 }]);
+    expect(match!.players[1]).not.toHaveProperty("name");
+  });
+
+  it("a detector that restarted in the middle of a game keeps it one game with the right outcome", () => {
+    const w = world();
+    // The first process: the start, the roster and one KO; then it dies.
+    w.observe([observe("go", 100, {}), observe("hud", 104.5, { meters: meters([3, 3]), since: 96.5 }), observe("ko", 130, { port: 2, stocks: 2 })]);
+    // The second knows nothing of the first: it opens the game afresh from the meters and starts its counts where they are.
+    w.observe([
+      observe("screen", 150, { state: "in-game", players: 2 }),
+      observe("hud", 158, { meters: meters([3, 2]), since: 150 }),
+      observe("ko", 170, { port: 2, stocks: 1 }),
+      observe("hud", 200, { meters: meters([3, 0]), final: true, since: 150 }),
+      observe("game-set", 200, { meters: [{ port: 1, stocks: 3 }, { port: 2, stocks: 0 }] }),
+    ]);
+    const shown = w.views();
+    expect(shown).toHaveLength(1);
+    expect(shown[0]).toMatchObject({ startedAt: 100, endedAt: 200 });
+    expect(shown[0]!.kos.map((ko) => [ko.port, ko.stocksLeft])).toEqual([[2, 2], [2, 1], [2, 0]]);
+    expect(shown[0]!.players.map((player) => player.place)).toEqual([1, 2]);
+  });
+});

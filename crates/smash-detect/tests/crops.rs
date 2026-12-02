@@ -61,7 +61,7 @@ fn meter(name: &str, character: &str, percent: u16) -> (String, String, Option<u
 #[test]
 fn a_two_player_hud_is_read() {
     let r = read("hud-two~250,580.png");
-    assert_eq!(meters(&r), [meter("pprct.", "mr-game-and-watch", 6), meter("szunami", "little-mac", 148)]);
+    assert_eq!(meters(&r), [meter("pprct.", "mr-game-watch", 6), meter("szunami", "little-mac", 148)]);
     assert!(r.results.is_none());
 }
 

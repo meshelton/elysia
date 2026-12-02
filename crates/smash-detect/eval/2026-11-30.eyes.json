@@ -20,10 +20,10 @@
     {"ports": [["szunami", "samus"], ["shelly", "zelda"]], "places": [2, 1], "results_shown": false},
     {"ports": [["szunami", "samus"], ["pprct.", "kazuya"]], "places": [1, 2], "results_shown": true},
     {"ports": [["pprct.", "mewtwo"], ["szunami", "sheik"]], "places": [1, 2], "results_shown": true},
-    {"ports": [["pprct.", "mr-game-and-watch"], ["szunami", "little-mac"]], "places": [2, 1], "results_shown": true},
+    {"ports": [["pprct.", "mr-game-watch"], ["szunami", "little-mac"]], "places": [2, 1], "results_shown": true},
     {"ports": [["pprct.", "zero-suit-samus"], ["shelly", "zelda"]], "places": [1, 2], "results_shown": true},
     {"ports": [["pprct.", "sephiroth"], ["shelly", "zelda"]], "places": [1, 2], "results_shown": true},
-    {"ports": [["szunami", "rob"], ["shelly", "incineroar"]], "places": [2, 1], "results_shown": true},
+    {"ports": [["szunami", "r-o-b"], ["shelly", "incineroar"]], "places": [2, 1], "results_shown": true},
     {"ports": [["shelly", "incineroar"], ["szunami", "isabelle"]], "places": [1, 2], "results_shown": true},
     {"ports": [["szunami", "ice-climbers"], ["pprct.", "bayonetta"]], "places": [1, 2], "results_shown": true},
     {"ports": [["szunami", "jigglypuff"], ["pprct.", "pit"]], "places": [2, 1], "results_shown": true},
@@ -36,5 +36,5 @@
   "sound_template_games": [0, 3, 6, 9, 12, 15, 18, 21, 24, 27],
   "name_template_games": [2, 3],
   "place_template_games": [4, 5, 7, 9, 17, 20, 26, 27],
-  "character_template_games": {"greninja": [0], "mii-brawler": [0, 1, 3], "roy": [1], "zelda": [5], "donkey-kong": [9], "dark-pit": [10], "chrom": [11], "diddy-kong": [12], "samus": [13], "kazuya": [16], "mewtwo": [17], "sheik": [17], "mr-game-and-watch": [18], "little-mac": [18], "zero-suit-samus": [19], "sephiroth": [20], "rob": [21], "incineroar": [21], "isabelle": [22], "ice-climbers": [23], "bayonetta": [23], "jigglypuff": [24], "pit": [24], "toon-link": [25], "wario": [25], "king-k-rool": [26]}
+  "character_template_games": {"greninja": [0], "mii-brawler": [0, 1, 3], "roy": [1], "zelda": [5], "donkey-kong": [9], "dark-pit": [10], "chrom": [11], "diddy-kong": [12], "samus": [13], "kazuya": [16], "mewtwo": [17], "sheik": [17], "mr-game-watch": [18], "little-mac": [18], "zero-suit-samus": [19], "sephiroth": [20], "r-o-b": [21], "incineroar": [21], "isabelle": [22], "ice-climbers": [23], "bayonetta": [23], "jigglypuff": [24], "pit": [24], "toon-link": [25], "wario": [25], "king-k-rool": [26]}
 }

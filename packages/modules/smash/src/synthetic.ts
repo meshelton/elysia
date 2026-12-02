@@ -84,7 +84,7 @@ export const gameObservations = (game: SyntheticGame): ReadonlyArray<Observation
       ...(percent === undefined ? {} : { percent: percent(player.port) }),
     }));
   const out: Array<Observation> = [
-    observe("screen", Math.max(0, game.start - 12), { state: "loading" }),
+    observe("screen", Math.max(0, game.start - 12), { state: "other" }),
     observe("hud", Math.max(0, game.start - 3), { meters: meters() }),
     observe("screen", Math.max(0, game.start - 3), { state: "in-game" }),
     observe("go", game.start, {}),
@@ -119,7 +119,7 @@ export const gameObservations = (game: SyntheticGame): ReadonlyArray<Observation
     out.push(observe("screen", game.end + 4, { state: "results" }));
     out.push(observe("results", game.end + 12, { players: results }));
   }
-  out.push(observe("screen", game.end + 20, { state: "menu" }));
+  out.push(observe("screen", game.end + 20, { state: "lobby" }));
   return out.sort((a, b) => a.at - b.at);
 };
 

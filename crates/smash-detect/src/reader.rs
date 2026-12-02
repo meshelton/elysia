@@ -130,6 +130,8 @@ pub struct Reader {
     /// footage read the same frames. 0 = every frame.
     pub identity_every: f64,
     pub percent_every: f64,
+    /// How many of a game's first frames the stock icons' look is taken from.
+    pub icon_learn_frames: usize,
     /// The slot last read in.
     identity_slot: i64,
     percent_slot: i64,
@@ -140,7 +142,28 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(data: Data) -> Reader {
-        Reader { data, identity_every: 1.0, percent_every: 0.4, identity_slot: i64::MIN, percent_slot: i64::MIN, last_hud: f64::MIN, icons: Vec::new() }
+        Reader {
+            data,
+            identity_every: 1.0,
+            percent_every: 0.4,
+            icon_learn_frames: ICON_LEARN_FRAMES,
+            identity_slot: i64::MIN,
+            percent_slot: i64::MIN,
+            last_hud: f64::MIN,
+            icons: Vec::new(),
+        }
+    }
+
+    /// A reader for pictures arriving at about `fps` a second. The stock
+    /// icons' look is learned from the first three seconds at five frames a
+    /// second, and from the first twelve frames at lower rates (five were
+    /// tried: the look learned was too rough, and counts flickered).
+    pub fn for_rate(data: Data, fps: f64) -> Reader {
+        let mut reader = Reader::new(data);
+        if fps < 4.0 {
+            reader.icon_learn_frames = 12;
+        }
+        reader
     }
 
     pub fn read(&mut self, at: f64, frame: &Frame) -> FrameReading {
@@ -201,7 +224,7 @@ impl Reader {
     fn count_stocks(&mut self, frame: &Frame, slot: usize, right_end: i32) -> Option<u8> {
         if let IconLook::Learning(seen) = &mut self.icons[slot] {
             seen.push(hud::stock_patch(frame, right_end, 0, (0, 0)));
-            if seen.len() >= ICON_LEARN_FRAMES {
+            if seen.len() >= self.icon_learn_frames {
                 self.icons[slot] = learn_icon(seen);
             }
         }

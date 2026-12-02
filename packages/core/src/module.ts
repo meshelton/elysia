@@ -128,6 +128,40 @@ export interface MatchDetection<State = any> {
   readonly decide: (input: DetectionInput<State>) => ReadonlyArray<Emission>;
 }
 
+/**
+ * How a module's detector program is called (DECISIONS.md D47). The program
+ * is installed beside the server and found by a setting (`DETECTORS`); this
+ * says what to give it. Plain data and functions: nothing here runs.
+ *
+ * A detector program prints one observation per line as JSON
+ * (`{ "kind", "at", "data" }`) on standard output, says what goes wrong on
+ * standard error, and exits 0 when it has seen everything.
+ */
+export interface DetectorDescription {
+  /**
+   * The arguments for a whole recording. `picture` is the game feed's file
+   * (a path or a link). `sound`, when the feed's sound is a file of its own,
+   * is that file and where it starts on the picture's timeline, in seconds.
+   * Observations' `at` are on the picture's timeline.
+   */
+  readonly offlineArgs: (input: {
+    readonly picture: string;
+    readonly sound?: { readonly file: string; readonly offsetSeconds: number };
+  }) => ReadonlyArray<string>;
+  /**
+   * The arguments for watching a feed while it is live. The program reads
+   * the decoded feed on standard input as the stream of records that
+   * `packages/vision/live/decode.py` writes (pictures of `livePicture`'s
+   * size, sound as 16 kHz mono) and prints each observation as soon as it
+   * is sure of it. It exits 0 at the end of its input.
+   */
+  readonly liveArgs: (input: { readonly picturesPerSecond: number }) => ReadonlyArray<string>;
+  /** The pictures a live run wants: their size, and about how many a second (the feed's keyframes). */
+  readonly livePicture: { readonly width: number; readonly height: number; readonly perSecond: number };
+  /** The kinds worth passing to `Detection.observe`; the rest are dropped by the sender. All, when absent. */
+  readonly recordedKinds?: ReadonlyArray<string>;
+}
+
 export interface GameModule {
   /** Also the namespace of the module's events: `<id>/<EventName>`. */
   readonly id: string;
@@ -154,6 +188,8 @@ export interface GameModule {
   readonly highlights: (events: ReadonlyArray<DecodedEvent>, context?: HighlightContext) => ReadonlyArray<Highlight>;
   /** How a detector's observations become events. Absent for a module with no detector. */
   readonly detection?: MatchDetection;
+  /** How its detector program is called. Absent: nobody watches this game's feeds. */
+  readonly detector?: DetectorDescription;
 }
 
 /** With no module, time zero is the first game track, or failing that the first track. */

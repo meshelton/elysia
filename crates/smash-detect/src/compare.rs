@@ -29,10 +29,10 @@ fn essence(o: &Observation) -> Option<String> {
     let d = &o.data;
     match o.kind.as_str() {
         "go" | "game-set" => Some(o.kind.clone()),
-        "ko" => Some(format!("ko port {} left {}", d["port"], d["stocks_left"])),
-        "results" => Some(format!("results {}", d["places"])),
+        "ko" => Some(format!("ko port {} left {}", d["port"], d["stocks"])),
+        "results" => Some(format!("results {}", d["players"])),
         "hud" if d["final"] == true => {
-            let ports: Vec<String> = d["ports"]
+            let ports: Vec<String> = d["meters"]
                 .as_array()
                 .map_or(Vec::new(), |p| p.iter().map(|p| format!("{}/{}", p["name"].as_str().unwrap_or("?"), p["character"].as_str().unwrap_or("?"))).collect());
             Some(format!("players {}", ports.join(" ")))

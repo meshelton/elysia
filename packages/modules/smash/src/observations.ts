@@ -1,29 +1,45 @@
 /**
- * What the Smash detector reports: THE SPEC the vision side is written
- * against (DESIGN.md "Smash module: detection and stats").
+ * What the Smash detector reports. THIS FILE IS THE ONE SPEC: the detector
+ * (`crates/smash-detect`) writes exactly this, and the rules (`rules.ts`)
+ * read exactly this. `crates/smash-detect/OBSERVATIONS.md` only points
+ * here. The two were written apart and reconciled once the rules met a real
+ * night's observations (DECISIONS.md D47 says what changed on each side).
  *
  * A detector watches one game feed and emits observations as plain JSON,
- * one per thing seen or heard:
+ * one per line, one per thing seen or heard:
  *
- *   { "kind": "go", "at": 132.4, "data": {} }
+ *   { "kind": "ko", "at": 4394.8, "data": { "port": 1, "stocks": 2 } }
  *
  * - `kind` is one of the kinds below.
- * - `at` is when it happened, in seconds on the feed's own timeline. Whoever
- *   passes the observation on adds the track's offset, the session id, the
- *   feed id and the run id (`live`, or one id per offline run).
+ * - `at` is when it happened, in seconds on the feed's own timeline: the
+ *   moment of the thing itself, not the moment the detector became sure of
+ *   it (a KO is reported about two seconds after it happened, a start or an
+ *   end about three, each with the earlier time in `at`). Whoever passes the
+ *   observation on adds the track's offset, the session id, the feed id and
+ *   the run id (`live`, or one id per offline run).
  * - `data` is the kind's own data, described by the schemas in this file.
+ *   Field names are camelCase. A thing that could not be read is left out;
+ *   there is no `null` and no `"unknown"`.
  *
  * The detector never decides what is a match or who won. It says what is on
- * screen (or in the sound); the rules (`rules.ts`) turn that into events.
- * Every number of seconds mentioned below is in `TIMING` there.
+ * screen (or in the sound); the rules turn that into events. Every number
+ * of seconds mentioned below is in `TIMING` in `rules.ts`.
  *
- * ## Where each kind may come from
+ * ## What today's detector sends, and what it does not
  *
- * `go` and `game-set` carry no picture data on purpose: the announcer's
- * countdown and "GAME!" are easier to hear than the splashes are to see, so
- * the first detector will probably take both from the game's sound. Either
- * source may send them, and both may (repeats are harmless). Everything else
- * is read off the picture.
+ * Sent: `screen`, `go`, `game-set`, `hud` (twice a game), `ko`, `percent`,
+ * `results` (placements only). Not sent by any detector yet, and kept here
+ * because the rules and the pages already handle them: `stage`,
+ * `ko-credit`, the detailed half of `results` (KOs, falls, self-destructs,
+ * damage), a `hud` meter's `percent`, and more than three players. The live
+ * pass (about one picture a second) does not send `percent`.
+ *
+ * ## Where each kind comes from
+ *
+ * `go` and `game-set` rest on the announcer's countdown and "GAME!" being
+ * heard, on the splash being seen, or on both; `sources` says which, and
+ * when both are there `at` is the sound's time (it is the finer one).
+ * Everything else is read off the picture.
  *
  * ## What the rules expect of a detector
  *
@@ -33,10 +49,14 @@
  *   character, stock count and colour, and for the stage, the first reading
  *   in a game stays (the results screen and a person's fix can still
  *   override it). A stock count read too low becomes a KO that only a
- *   person can take away.
+ *   person can take away. Today's detector votes over the game's first
+ *   eight seconds before it names anyone, and leaves out a label that did
+ *   not win the vote; on the one night there is, the first reading and the
+ *   whole game's vote agreed in all 30 games.
  * - **Report changes, not frames.** A `hud` every frame is harmless but
- *   pointless. Send one when the HUD appears and whenever something on it
- *   changes; a few a second at most.
+ *   pointless. Today's detector sends two a game: one eight seconds after
+ *   the meters appeared, and one with the whole game's votes as it ends
+ *   (`final: true`), which fills in whatever the first left out.
  * - **Send everything again if unsure.** Repeats are ignored: an observation
  *   with the same run, feed, time (to the millisecond), kind and port is the
  *   same observation, and the same thing reported twice at slightly
@@ -59,22 +79,27 @@
  *
  * | Screen                         | Send                                                          |
  * | ------------------------------ | ------------------------------------------------------------- |
- * | Menus, lobby                   | `screen` `menu` on entering                                   |
- * | Character select               | `screen` `character-select` on entering                       |
- * | Stage select                   | `screen` `stage-select` on entering                           |
- * | Loading                        | `screen` `loading` on entering                                |
- * | In game: countdown and "GO!"   | `hud` when the meters appear; `go` at "GO!"; `stage`          |
- * | In game                        | `hud` on changes; `ko` and `ko-credit` as they happen         |
- * | "GAME!"                        | `game-set`                                                    |
- * | Results                        | `screen` `results`; `results` once the detailed screen reads  |
+ * | The online arena's lobby       | `screen` `lobby` on entering                                  |
+ * | Menus, character and stage     | `screen` `other` on entering (they are not told apart)        |
+ * | select, loading, victory       |                                                               |
+ * | In game: countdown and "GO!"   | `screen` `in-game` when the meters appear; `go` at "GO!";     |
+ * |                                | `hud` once the meters have been read; `stage`                 |
+ * | In game                        | `ko`, `ko-credit` and `percent` as they happen                |
+ * | "GAME!"                        | the last `ko`, the final `hud`, `game-set`, `screen` `other`  |
+ * | Results                        | `screen` `results`; `results` once the placements read        |
  *
  * ## How a game is found
  *
- * Meters appearing with no game going on make a game **pending**. The `go`
- * that follows within 20 seconds starts it, at the time of the `go`. If no
- * `go` comes, the next thing seen in it 10 seconds or more after the meters
- * appeared starts it at the time they appeared. A `go` with no meters
- * before it starts a game by itself. Meters followed by nothing for a
+ * A `go` starts a game by itself, and with today's detector that is how
+ * every game starts: its first `hud` comes eight seconds after the meters
+ * appeared, the "GO!" about three and a half, so the `go` is first.
+ *
+ * When the `go` is missed, the meters do it: a `hud` with no game going on
+ * makes a game **pending**, dated at the moment the meters appeared
+ * (`since`, or the `hud`'s own time without one). The `go` that follows
+ * within 20 seconds starts it, at the time of the `go`. If no `go` comes,
+ * the next thing seen in it 10 seconds or more after the meters appeared
+ * starts it at the time they appeared. Meters followed by nothing for a
  * minute were not a game: the next meters are a new one. (A `ko` is proof
  * enough, though, and still starts the game its meters belong to.)
  *
@@ -90,8 +115,12 @@
  * anything that is not a letter or digit turned into a dash (`mario`,
  * `banjo-kazooie`, `pokemon-stadium-2`). The rules tidy what they are sent
  * the same way, so `"Mii Brawler"` is accepted as `mii-brawler`.
- * `characters.ts` has the list for fighters. Names are sent as read off the
- * screen; the rules do the matching against known nicknames.
+ * `characters.ts` has the list for fighters, and the detector's portraits
+ * are filed under the same ids (`r-o-b`, `mr-game-watch`). Names are sent as
+ * read off the screen; the rules do the matching against known nicknames.
+ * (Today's detector knows a nickname by a picture of its name plate, so it
+ * can only send names it has a picture of: anyone else's meter has no
+ * `name`, and the page asks "who is this?".)
  */
 import type { Observation } from "@smash-clips/core";
 import * as Option from "effect/Option";
@@ -113,20 +142,42 @@ const Text = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(64));
 const Count = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 99 }));
 const Percent = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 999.9 }));
 
-/** One damage meter as read from the HUD. Leave out whatever could not be read in this frame. */
+/** How sure a reading is, 0 to 1: the share of the once-a-second readings that voted for it, times how well they matched. */
+const Confidence = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 1 }));
+
+/** One damage meter as read from the HUD. Leave out whatever could not be read. */
 export const Meter = Schema.Struct({
   port: Port,
   colour: Schema.optionalKey(MeterColour),
   /** The Switch nickname in the meter, as read (online play always shows it). */
   name: Schema.optionalKey(Text),
+  /** For a person looking into a misread; the rules do not use it. */
+  nameConfidence: Schema.optionalKey(Confidence),
   /** The fighter's id, from the portrait. */
   character: Schema.optionalKey(Text),
+  /** As `nameConfidence`. */
+  characterConfidence: Schema.optionalKey(Confidence),
   /** Stock icons showing. */
   stocks: Schema.optionalKey(Count),
   /** The damage percent. Noisy; the rules only pass it on with a KO. */
   percent: Schema.optionalKey(Percent),
 });
 export type Meter = typeof Meter.Type;
+
+/**
+ * What a `go` or a `game-set` rests on. All of it is evidence for a person
+ * (and for measuring the detector); the rules read none of it.
+ */
+const heardOrSeen = {
+  /** `sound`, `picture`, or both. */
+  sources: Schema.optionalKey(Schema.Array(Schema.Literals(["sound", "picture"]))),
+  /** When the call was heard (to 20 ms), and how well it matched, 0 to 1. */
+  soundAt: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  soundScore: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  /** The first frame with the splash, and its best match. */
+  pictureAt: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  pictureScore: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+} as const;
 
 /**
  * `go`: "GO!", seen or heard. The game starts here.
@@ -137,7 +188,7 @@ export type Meter = typeof Meter.Type;
  *   missed: that game ends here and a new one starts.
  * - A `go` timed inside a game that has already ended is ignored.
  */
-export const Go = Schema.Struct({});
+export const Go = Schema.Struct({ ...heardOrSeen });
 
 /**
  * `game-set`: "GAME!", seen or heard. The game ends here.
@@ -145,8 +196,17 @@ export const Go = Schema.Struct({});
  * Ignored when no game is open, or less than 10 seconds after the start.
  * When every player is known and the stocks lost say who is left standing,
  * the end records the placements; otherwise it records no winner.
+ *
+ * `meters` is each meter's stock count as "GAME!" was called (only `port`
+ * and `stocks` are read). A count lower than the KOs seen account for
+ * becomes the missing KOs, marked `inferred` and timed at the end, before
+ * the placements are worked out: so a KO the detector missed (the live pass
+ * misses some) still leaves the right player standing.
  */
-export const GameSet = Schema.Struct({});
+export const GameSet = Schema.Struct({
+  ...heardOrSeen,
+  meters: Schema.optionalKey(Schema.Array(Meter).check(Schema.isMaxLength(8))),
+});
 
 /**
  * `hud`: the damage meters, all of the ones on screen in one observation.
@@ -168,6 +228,10 @@ export const GameSet = Schema.Struct({});
  */
 export const Hud = Schema.Struct({
   meters: Schema.Array(Meter).check(Schema.isMaxLength(8)),
+  /** True for the reading sent as the game ends, with the whole game's votes. The rules treat it like any other. */
+  final: Schema.optionalKey(Schema.Boolean),
+  /** When the meters first appeared, on the feed's timeline. A game the meters start is dated here. */
+  since: Schema.optionalKey(Schema.Finite),
 });
 
 /**
@@ -180,7 +244,11 @@ export const Hud = Schema.Struct({
 export const Stage = Schema.Struct({ stage: Text });
 
 /**
- * `ko`: a meter "exploded": this port lost a stock.
+ * `ko`: this port lost a stock (its stock icon went and stayed gone).
+ *
+ * `at` is the first frame the icon was gone; the stock that ends a game is
+ * dated at the "GAME!" call. Two stocks lost in one go are two observations
+ * with the same `at` and different `stocks`.
  *
  * - A second `ko` for the same port within 3 seconds is the same KO. So is
  *   one that arrives after a later stock count has already counted it.
@@ -245,20 +313,49 @@ export type ResultsPlayer = typeof ResultsPlayer.Type;
  */
 export const Results = Schema.Struct({
   players: Schema.Array(ResultsPlayer).check(Schema.isMinLength(2), Schema.isMaxLength(8)),
+  /** How many frames read these placements, of how many frames read at all, and the weakest digit's match. Evidence; not used by the rules. */
+  frames: Schema.optionalKey(Schema.Int),
+  framesRead: Schema.optionalKey(Schema.Int),
+  score: Schema.optionalKey(Schema.Finite),
 });
 
-/** The detector's screen states (DESIGN.md), as it enters each. */
-export const ScreenState = Schema.Literals(["menu", "character-select", "stage-select", "loading", "in-game", "results"]);
+/**
+ * `percent`: a port's damage number changed. `percent` is the whole part of
+ * the number.
+ *
+ * The rules record nothing for it: no page shows damage over time yet, and
+ * a night has about two thousand of them. It is in the spec so that the
+ * detector's output is one vocabulary; whoever passes observations on may
+ * leave it out (`recordedKinds`).
+ */
+export const PercentChange = Schema.Struct({ port: Port, percent: Percent });
+
+/**
+ * The kinds of screen the detector tells apart, as it enters each:
+ * `in-game` (the HUD is up; dated at its first frame, about 3.5 s before
+ * "GO!"), `results` (the placement digits are up), `lobby` (the online
+ * arena's lobby), `other` (anything else: menus, character select, loading,
+ * the victory animation).
+ */
+export const ScreenState = Schema.Literals(["in-game", "results", "lobby", "other"]);
 
 /**
  * `screen`: the screen changed.
  *
  * Only used as a fallback: any state other than `in-game` ends a game that
  * is still open and at least 10 seconds old (a missed "GAME!", or a game
- * quit from the pause menu). The HUD disappearing is not a state: it also
- * vanishes for a moment during some attacks.
+ * quit from the pause menu). The HUD disappearing for a moment is not a
+ * state (it also vanishes during some attacks); the detector sends `other`
+ * with `reason: "hud-lost"` only once it has been gone for 30 seconds, dated
+ * at the last frame that had it.
  */
-export const Screen = Schema.Struct({ state: ScreenState });
+export const Screen = Schema.Struct({
+  state: ScreenState,
+  /** With `in-game`: how many damage meters. */
+  players: Schema.optionalKey(Count),
+  /** With `other`: `hud-lost` when a game ended without a "GAME!". */
+  reason: Schema.optionalKey(Text),
+});
 
 /** Every kind, with its data. */
 export const observationKinds = {
@@ -268,9 +365,17 @@ export const observationKinds = {
   stage: Stage,
   ko: Ko,
   "ko-credit": KoCredit,
+  percent: PercentChange,
   results: Results,
   screen: Screen,
 } as const;
+
+/**
+ * The kinds the rules can make an event of. A sender may drop the others
+ * (today only `percent`) before `Detection.observe`: they would be checked
+ * and ignored one by one.
+ */
+export const recordedKinds: ReadonlyArray<string> = ["go", "game-set", "hud", "stage", "ko", "ko-credit", "results", "screen"];
 
 export type SmashObservationKind = keyof typeof observationKinds;
 

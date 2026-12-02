@@ -67,6 +67,36 @@ pub struct Settings {
     pub hud_report_after: f64,
     /// The lobby bar has to match this well for the screen to be the lobby.
     pub lobby_min: f32,
+    /// A lower stock count has to be seen in this many frames as well as for
+    /// `ko_hold` seconds.
+    pub ko_frames: u32,
+    /// The stock that ends a game: its icon has to be missing in this many
+    /// frames after "GAME!" is called.
+    pub last_ko_frames: u32,
+    /// ... and the first of those frames no later than this after the call.
+    pub last_ko_after_call: f64,
+    /// A splash has to match in two frames within this many seconds.
+    pub splash_window: f64,
+    /// The starting stock count is the most common of this many readings.
+    pub first_counts: usize,
+    /// A screen (lobby or not) has to show in this many frames in a row.
+    pub screen_frames: u32,
+    /// The results screen is done when no digits were read for this long.
+    pub results_gap: f64,
+    /// Damage numbers are reported at all. Off for a live feed at about one
+    /// picture a second: "the same number twice in a row" then means a
+    /// number that stood for a second, which most do not.
+    pub report_percent: bool,
+    /// A player's last stock going, while the game is on, has to be seen
+    /// gone in this many frames in a row (`None`: as any other stock). At
+    /// high damage the game blinks the last icon grey about once a second,
+    /// and pictures taken once a second can catch it grey twice or three
+    /// times running; an icon gone for good is gone in every picture after.
+    /// A player who goes out as "GAME!" is called is told at the call.
+    pub last_stock_frames: Option<u32>,
+    /// A results screen seen in one frame only is believed when its weakest
+    /// digit matches at least this well. `None`: one frame is never enough.
+    pub results_single_min: Option<f32>,
 }
 
 impl Default for Settings {
@@ -86,6 +116,51 @@ impl Default for Settings {
             vote_share: 0.5,
             hud_report_after: 8.0,
             lobby_min: 0.7,
+            ko_frames: 5,
+            last_ko_frames: 3,
+            last_ko_after_call: 1.0,
+            splash_window: 0.7,
+            first_counts: 10,
+            screen_frames: 3,
+            results_gap: 2.0,
+            report_percent: true,
+            last_stock_frames: None,
+            results_single_min: None,
+        }
+    }
+}
+
+impl Settings {
+    /// The settings for pictures arriving at about `fps` a second. Five a
+    /// second (a recording read offline) gives the defaults everything was
+    /// first measured with. Fewer stretch the windows that count frames, so
+    /// that each still sees a few: at one a second a HUD needs 3.2 s to open
+    /// a game instead of 1.6, and a KO three frames over two seconds instead
+    /// of five frames over 1.6 s. What cannot work at one a second is said
+    /// in docs/spikes/smash-detector.md.
+    pub fn for_rate(fps: f64) -> Settings {
+        let d = Settings::default();
+        if fps >= 4.0 {
+            return d;
+        }
+        let gap = 1.0 / fps.max(0.2);
+        Settings {
+            hud_open_window: d.hud_open_window.max(3.2 * gap),
+            ko_hold: d.ko_hold.max(2.0 * gap - 0.1),
+            ko_frames: 3,
+            // The HUD goes a second or two after the call, so one picture may be all there is;
+            // two players gone at once (one only blinking) is still no answer.
+            last_ko_frames: 1,
+            // The first picture after the call can be a second after it.
+            last_ko_after_call: 1.0 + gap,
+            splash_window: d.splash_window.max(1.2 * gap),
+            first_counts: 4,
+            screen_frames: 2,
+            results_gap: d.results_gap.max(2.5 * gap),
+            report_percent: false,
+            last_stock_frames: Some(6),
+            results_single_min: Some(0.75),
+            ..d
         }
     }
 }
@@ -137,6 +212,8 @@ struct SlotTrack {
     /// (value, first read at, times read).
     percent: Option<u16>,
     percent_candidate: Option<(u16, f64, u32)>,
+    /// The damage number believed when the stock count first read lower.
+    percent_before: Option<u16>,
 }
 
 impl SlotTrack {
@@ -150,6 +227,7 @@ impl SlotTrack {
             lower: None,
             percent: None,
             percent_candidate: None,
+            percent_before: None,
         }
     }
 
@@ -177,6 +255,8 @@ struct Mark {
     recent: VecDeque<(f64, f32)>,
     /// Nothing more is sent before this time (one splash lasts over a second).
     quiet_until: f64,
+    /// The time of the moment last sent.
+    sent_at: Option<f64>,
 }
 
 impl Mark {
@@ -189,9 +269,18 @@ impl Mark {
         }
     }
 
-    fn see_frame(&mut self, at: f64, score: f32, min: f32) {
+    /// A sound hit. One that is about a moment already sent (a live matcher
+    /// can be seconds late, and the splash alone was enough) is dropped.
+    fn hear(&mut self, at: f64, score: f32) {
+        let told = self.sent_at.map_or(false, |sent| (at - sent).abs() < 10.0);
+        if self.sound.is_none() && !told {
+            self.sound = Some((at, score));
+        }
+    }
+
+    fn see_frame(&mut self, at: f64, score: f32, min: f32, window: f64) {
         self.recent.push_back((at, score));
-        while self.recent.front().map_or(false, |f| at - f.0 > 0.7) {
+        while self.recent.front().map_or(false, |f| at - f.0 > window) {
             self.recent.pop_front();
         }
         if at < self.quiet_until || self.picture.is_some() {
@@ -221,14 +310,15 @@ impl Mark {
         }
         // The sound's time is the finer one (20 ms steps against frames).
         let at = sound.map(|s| s.0).or(picture.map(|p| p.0)).unwrap();
+        self.sent_at = Some(at);
         Some((
             at,
             json!({
                 "sources": sources,
-                "sound_at": sound.map(|s| round(s.0, 2)),
-                "sound_score": sound.map(|s| round(s.1 as f64, 3)),
-                "picture_at": picture.map(|p| round(p.0, 2)),
-                "picture_score": picture.map(|p| round(p.1 as f64, 3)),
+                "soundAt": sound.map(|s| round(s.0, 2)),
+                "soundScore": sound.map(|s| round(s.1 as f64, 3)),
+                "pictureAt": picture.map(|p| round(p.0, 2)),
+                "pictureScore": picture.map(|p| round(p.1 as f64, 3)),
             }),
         ))
     }
@@ -291,12 +381,10 @@ impl Machine {
 
         while let Some(hit) = self.sounds.pop_front() {
             let mark = if hit.name == "countdown" { &mut self.go } else { &mut self.set };
-            if mark.sound.is_none() {
-                mark.sound = Some((hit.at, hit.score));
-            }
+            mark.hear(hit.at, hit.score);
         }
-        self.go.see_frame(r.at, r.go_splash, s.go_min);
-        self.set.see_frame(r.at, r.game_splash, s.game_min);
+        self.go.see_frame(r.at, r.go_splash, s.go_min, s.splash_window);
+        self.set.see_frame(r.at, r.game_splash, s.game_min, s.splash_window);
 
         // Open a game when the HUD has been there for a moment.
         self.recent_hud.push_back((r.at, r.hud.as_ref().map(|h| h.players)));
@@ -320,7 +408,7 @@ impl Machine {
                         go_seen: false,
                     });
                     self.results = None;
-                    self.set_screen("game", with[0], json!({ "players": players }), &mut out);
+                    self.set_screen("in-game", with[0], json!({ "players": players }), &mut out);
                     break;
                 }
             }
@@ -344,7 +432,7 @@ impl Machine {
                         // A stock seen gone just after "GAME!" was called went
                         // at the call (the icon is seen gone a frame later).
                         let cap = self.set.first_at().unwrap_or(f64::MAX);
-                        Self::track_stocks(track, i, count, r.at, s.ko_hold, cap, &mut out);
+                        Self::track_stocks(track, i, count, r.at, &s, cap, &mut out);
                     }
                     if let Some(p) = &slot.percent {
                         // The same number twice in a row is believed. A number
@@ -360,7 +448,9 @@ impl Machine {
                         let lower = value != 0 && track.percent.map_or(false, |last| value < last);
                         if times >= if lower { 4 } else { 2 } && track.percent != Some(value) {
                             track.percent = Some(value);
-                            out.push(obs("percent", since, json!({ "port": i + 1, "percent": value })));
+                            if s.report_percent {
+                                out.push(obs("percent", since, json!({ "port": i + 1, "percent": value })));
+                            }
                         }
                     }
                 }
@@ -388,25 +478,28 @@ impl Machine {
                 // since about the call (within a second of it) for the most
                 // frames (at least three). Only one, and only from the call:
                 // the splash's flashes and its fading out hide other icons.
-                let last = (0..game.players)
+                let candidates: Vec<(usize, (u8, f64, u32))> = (0..game.players)
                     .filter(|&i| game.slots[i].stocks == Some(1))
                     .filter_map(|i| game.slots[i].lower.map(|l| (i, l)))
-                    .filter(|(_, (level, since, frames))| *level == 0 && *frames >= 3 && *since <= at + 1.0)
-                    .max_by_key(|(_, (_, _, frames))| *frames);
+                    .filter(|(_, (level, since, frames))| *level == 0 && *frames >= s.last_ko_frames && *since <= at + s.last_ko_after_call)
+                    .collect();
+                // With few pictures a blinking icon can look gone as well:
+                // two candidates then are no answer.
+                let last = if s.last_stock_frames.is_some() && candidates.len() > 1 {
+                    None
+                } else {
+                    candidates.into_iter().max_by_key(|(_, (_, _, frames))| *frames)
+                };
                 if let Some((i, (_, since, _))) = last {
-                    out.push(obs("ko", since.min(at), json!({ "port": i + 1, "stocks_left": 0 })));
+                    let percent = game.slots[i].percent_before.take();
+                    out.push(obs("ko", since.min(at), ko_data(i, 0, percent)));
                     game.slots[i].stocks = Some(0);
                 }
                 out.push(obs("hud", at, hud_data(&game, &s, true)));
-                data["stocks"] = json!(game.slots.iter().map(|t| t.stocks).collect::<Vec<_>>());
-                // Whoever still has stocks when "GAME!" is called, if that is
-                // exactly one player. The results screen is the better word.
-                let alive: Vec<usize> = (0..game.players)
-                    .filter(|&i| game.slots[i].stocks.map_or(false, |n| n > 0))
-                    .collect();
-                let all_known = game.slots.iter().all(|t| t.stocks.is_some());
-                data["last_standing_port"] =
-                    if alive.len() == 1 && all_known { json!(alive[0] + 1) } else { Value::Null };
+                // Each meter's stock count as "GAME!" was called, so that
+                // whoever is left standing can be told even when a KO went
+                // unseen. The results screen is the better word on who won.
+                data["meters"] = stock_meters(&game);
             }
             out.push(obs("game-set", at, data));
             self.set_screen("other", at, json!({}), &mut out);
@@ -432,7 +525,7 @@ impl Machine {
                 ("results", "other") => "results", // results stay until the lobby shows
                 (_, c) => c,
             };
-            if self.screen_run.1 >= 3 && wanted != self.screen && self.results.is_none() {
+            if self.screen_run.1 >= s.screen_frames && wanted != self.screen && self.results.is_none() {
                 self.set_screen(wanted, r.at, json!({}), &mut out);
             }
         }
@@ -446,16 +539,15 @@ impl Machine {
         let end = self.now + 1e6;
         while let Some(hit) = self.sounds.pop_front() {
             let mark = if hit.name == "countdown" { &mut self.go } else { &mut self.set };
-            if mark.sound.is_none() {
-                mark.sound = Some((hit.at, hit.score));
-            }
+            mark.hear(hit.at, hit.score);
         }
         if let Some((at, data)) = self.go.take(end, s.merge_window) {
             out.push(obs("go", at, data));
         }
-        if let Some((at, data)) = self.set.take(end, s.merge_window) {
+        if let Some((at, mut data)) = self.set.take(end, s.merge_window) {
             if let Some(game) = self.game.take() {
                 out.push(obs("hud", at, hud_data(&game, &s, true)));
+                data["meters"] = stock_meters(&game);
             }
             out.push(obs("game-set", at, data));
         }
@@ -475,11 +567,11 @@ impl Machine {
         out.push(obs("screen", at, data));
     }
 
-    fn track_stocks(track: &mut SlotTrack, slot: usize, count: u8, at: f64, hold: f64, cap: f64, out: &mut Vec<Observation>) {
+    fn track_stocks(track: &mut SlotTrack, slot: usize, count: u8, at: f64, s: &Settings, cap: f64, out: &mut Vec<Observation>) {
         let Some(believed) = track.stocks else {
             // The starting count is the most common of the first ten readings.
             track.first_counts.push(count);
-            if track.first_counts.len() >= 10 {
+            if track.first_counts.len() >= s.first_counts {
                 let mut tally = [0u32; 16];
                 for &c in &track.first_counts {
                     tally[c.min(15) as usize] += 1;
@@ -496,12 +588,22 @@ impl Machine {
         // Lower than believed: it has to stay at or below this for `hold`.
         let (level, since, frames) = match track.lower {
             Some((level, since, frames)) => (level.max(count), since, frames + 1),
-            None => (count, at, 1),
+            None => {
+                // The damage they were at: the last number believed before
+                // the icon went (the number goes back to 0 with the stock).
+                track.percent_before = track.percent.filter(|p| *p > 0);
+                (count, at, 1)
+            }
         };
         track.lower = Some((level, since, frames));
-        if frames >= 5 && at - since >= hold {
+        if level == 0 && s.last_stock_frames.map_or(false, |n| frames < n) {
+            // Not yet: a blinking icon, or a candidate for the end of the game (see `Settings`).
+            return;
+        }
+        if frames >= s.ko_frames && at - since >= s.ko_hold {
+            let percent = track.percent_before.take();
             for left in (level..believed).rev() {
-                out.push(obs("ko", since.min(cap), json!({ "port": slot + 1, "stocks_left": left })));
+                out.push(obs("ko", since.min(cap), ko_data(slot, left, percent)));
             }
             track.stocks = Some(level);
             track.lower = None;
@@ -523,7 +625,9 @@ impl Machine {
             }
         }
         // The screen is done when no digits have been read for two seconds.
-        if self.results.as_ref().map_or(false, |e| r.at - e.1 > 2.0) {
+        // (And never before an end that is still waiting to be sent: the
+        // game's end must be told before its results.)
+        if self.set.first_at().is_none() && self.results.as_ref().map_or(false, |e| r.at - e.1 > self.settings.results_gap) {
             self.flush_results(out);
         }
     }
@@ -533,58 +637,76 @@ impl Machine {
         let total: u32 = votes.values().map(|v| v.0).sum();
         let ((players, places), (n, score)) =
             votes.into_iter().max_by(|a, b| a.1 .0.cmp(&b.1 .0).then(a.0.cmp(&b.0))).unwrap();
-        // One frame alone is not believed.
-        if n < 2 {
+        // One frame alone is not believed, unless few frames are all there
+        // will be and it read very clearly.
+        if n < 2 && !self.settings.results_single_min.map_or(false, |min| score >= min) {
             return;
         }
         self.results_quiet_until = last + 20.0;
-        let winners: Vec<usize> = (0..players).filter(|&i| places[i] == 1).map(|i| i + 1).collect();
+        let panels: Vec<Value> = (0..players).map(|i| json!({ "port": i + 1, "place": places[i] })).collect();
         out.push(obs(
             "results",
             first,
-            json!({
-                "players": players,
-                "places": places,
-                "winner_port": if winners.len() == 1 { json!(winners[0]) } else { Value::Null },
-                "frames": n,
-                "frames_read": total,
-                "score": round(score as f64, 3),
-            }),
+            json!({ "players": panels, "frames": n, "framesRead": total, "score": round(score as f64, 3) }),
         ));
     }
 }
 
+/// A `ko`'s data. `stocks` is what the port has left.
+fn ko_data(slot: usize, left: u8, percent: Option<u16>) -> Value {
+    let mut data = json!({ "port": slot + 1, "stocks": left });
+    if let Some(p) = percent {
+        data["percent"] = json!(p);
+    }
+    data
+}
+
+/// Each meter's port and stock count, leaving out a count never settled.
+fn stock_meters(game: &Game) -> Value {
+    let meters: Vec<Value> = game
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let mut meter = json!({ "port": i + 1 });
+            if let Some(n) = t.stocks {
+                meter["stocks"] = json!(n);
+            }
+            meter
+        })
+        .collect();
+    json!(meters)
+}
+
+/// A `hud`'s data. Whatever could not be read is left out: an unknown name
+/// or character has no field, never the word "unknown".
 fn hud_data(game: &Game, s: &Settings, last: bool) -> Value {
-    let ports: Vec<Value> = game
+    let meters: Vec<Value> = game
         .slots
         .iter()
         .enumerate()
         .map(|(i, t)| {
             let (name, name_conf) = t.names.result(s.vote_share);
             let (character, character_conf) = t.characters.result(s.vote_share);
-            json!({
-                "port": i + 1,
-                "colour": t.colour(),
-                "name": name,
-                "name_confidence": round(name_conf, 2),
-                "character": character,
-                "character_confidence": round(character_conf, 2),
-                "stocks": t.stocks,
-            })
+            let mut meter = json!({ "port": i + 1 });
+            if let Some(colour) = t.colour() {
+                meter["colour"] = json!(colour);
+            }
+            if name != "unknown" {
+                meter["name"] = json!(name);
+                meter["nameConfidence"] = json!(round(name_conf, 2));
+            }
+            if character != "unknown" {
+                meter["character"] = json!(character);
+                meter["characterConfidence"] = json!(round(character_conf, 2));
+            }
+            if let Some(n) = t.stocks {
+                meter["stocks"] = json!(n);
+            }
+            meter
         })
         .collect();
-    let mut colours: Vec<Option<LineColour>> = game.slots.iter().map(|t| t.colour()).collect();
-    colours.sort_by_key(|c| c.map(|c| c as u8));
-    let before = colours.len();
-    colours.dedup();
-    let mode = if colours.len() < before {
-        "teams"
-    } else if game.players == 2 {
-        "1v1"
-    } else {
-        "ffa"
-    };
-    json!({ "players": game.players, "mode": mode, "final": last, "since": game.hud_since, "ports": ports })
+    json!({ "meters": meters, "final": last, "since": round(game.hud_since, 2) })
 }
 
 #[cfg(test)]
@@ -615,7 +737,7 @@ mod tests {
                 players: 2,
                 slots: vec![
                     slot(LineColour::Red, stocks[0], "ann", "zelda"),
-                    slot(LineColour::Blue, stocks[1], "bob", "rob"),
+                    slot(LineColour::Blue, stocks[1], "bob", "r-o-b"),
                 ],
             }),
             ..blank(at)
@@ -677,7 +799,7 @@ mod tests {
         assert_eq!(
             kinds(&out),
             [
-                "screen:game", "go", "hud", "ko", "ko", "ko", "hud", "game-set", "screen:other",
+                "screen:in-game", "go", "hud", "ko", "ko", "ko", "hud", "game-set", "screen:other",
                 "screen:results", "results", "screen:lobby"
             ],
             "{out:#?}"
@@ -688,19 +810,19 @@ mod tests {
         let kos: Vec<(f64, u64, u64)> = out
             .iter()
             .filter(|o| o.kind == "ko")
-            .map(|o| (o.at, o.data["port"].as_u64().unwrap(), o.data["stocks_left"].as_u64().unwrap()))
+            .map(|o| (o.at, o.data["port"].as_u64().unwrap(), o.data["stocks"].as_u64().unwrap()))
             .collect();
         assert_eq!(kos, [(40.0, 2, 2), (70.0, 2, 1), (100.0, 2, 0)]);
         let last = out.iter().filter(|o| o.kind == "hud").last().unwrap();
         assert_eq!(last.data["final"], json!(true));
-        assert_eq!(last.data["mode"], json!("1v1"));
-        assert_eq!(last.data["ports"][0]["name"], json!("ann"));
-        assert_eq!(last.data["ports"][1]["character"], json!("rob"));
+        assert_eq!(last.data["meters"][0]["name"], json!("ann"));
+        assert_eq!(last.data["meters"][1]["character"], json!("r-o-b"));
+        assert_eq!(last.data["meters"][1]["stocks"], json!(0));
         let set = out.iter().find(|o| o.kind == "game-set").unwrap();
         assert_eq!(set.at, 100.42);
-        assert_eq!(set.data["last_standing_port"], json!(1));
+        assert_eq!(set.data["meters"], json!([{"port": 1, "stocks": 3}, {"port": 2, "stocks": 0}]));
         let results = out.iter().find(|o| o.kind == "results").unwrap();
-        assert_eq!(results.data["winner_port"], json!(1));
+        assert_eq!(results.data["players"], json!([{"port": 1, "place": 1}, {"port": 2, "place": 2}]));
     }
 
     #[test]

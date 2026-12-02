@@ -89,6 +89,44 @@ impl Drop for VideoFrames {
     }
 }
 
+/// The recording's first audio track as raw samples through a pipe: mono,
+/// 16 kHz, signed 16-bit little-endian.
+pub struct AudioSamples {
+    child: Child,
+    out: ChildStdout,
+}
+
+impl AudioSamples {
+    pub fn open(path: &Path, span: &Span) -> Result<Self, String> {
+        let mut cmd = base_command(path, span);
+        cmd.args(["-vn", "-sn", "-map", "0:a:0", "-ac", "1", "-ar", &SAMPLE_RATE.to_string(), "-f", "s16le", "-"]);
+        let mut child = cmd.spawn().map_err(|e| format!("could not start ffmpeg: {e}"))?;
+        let out = child.stdout.take().unwrap();
+        Ok(AudioSamples { child, out })
+    }
+
+    /// Up to `bytes` more bytes (a whole number of samples); empty at the end.
+    pub fn read(&mut self, bytes: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; bytes & !1];
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.out.read(&mut buf[filled..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => filled += n,
+            }
+        }
+        buf.truncate(filled & !1);
+        buf
+    }
+}
+
+impl Drop for AudioSamples {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// The recording's first audio track as a fingerprint (see `sound.rs`).
 /// The first row is at `span.from`.
 pub fn audio_fingerprint(path: &Path, span: &Span) -> Result<Vec<Row>, String> {

@@ -325,11 +325,12 @@ export const decide = (input: DetectionInput<SmashMatchState>): ReadonlyArray<Em
     fill(work);
     return work.events.length === 0 ? [] : [{ _tag: "OnMatch", matchId: match.matchId, events: work.events }];
   };
-  const newMatch = (fill: (work: Work) => void): Emission => ({
+  /** A match first seen now, or (the meters of a `hud` that says since when they were up) a little earlier. */
+  const newMatch = (fill: (work: Work) => void, foundAt: number = at): Emission => ({
     _tag: "NewMatch",
-    startedAt: at,
+    startedAt: foundAt,
     events: (matchId) => {
-      const work = workOn({ matchId, startedAt: at, state: initialState }, input);
+      const work = workOn({ matchId, startedAt: foundAt, state: initialState }, input);
       fill(work);
       return work.events;
     },
@@ -378,7 +379,14 @@ export const decide = (input: DetectionInput<SmashMatchState>): ReadonlyArray<Em
         return onMatch(next, (work) => work.readPorts(meters, at));
       }
       if (meters.length < 2) return [];
-      return [newMatch((work) => work.readPorts(meters, at))];
+      // The meters were up before they could be read: the game is dated from when they appeared,
+      // unless that reaches back into the game before.
+      const since = observation.data.since;
+      const foundAt =
+        since !== undefined && since < at && at - since <= TIMING.goAfterHud && !(status === "ended" && since <= run!.endedAt!)
+          ? since
+          : at;
+      return [newMatch((work) => work.readPorts(meters, at), foundAt)];
     }
 
     case "ko":
@@ -406,13 +414,26 @@ export const decide = (input: DetectionInput<SmashMatchState>): ReadonlyArray<Em
       return target === undefined ? [] : onMatch(target, (work) => work.stage(id));
     }
 
-    case "game-set":
-      return current !== undefined && endable
-        ? onMatch(current, (work) => {
-            work.startIfDue(at);
-            work.end(at);
-          })
-        : [];
+    case "game-set": {
+      const meters = onePerPort(observation.data.meters ?? []);
+      if (current !== undefined && endable) {
+        return onMatch(current, (work) => {
+          work.startIfDue(at);
+          // The stock counts as "GAME!" was called: KOs that went unseen are filled in before the placements.
+          work.inferKos(meters, at);
+          work.end(at);
+        });
+      }
+      // The same end told again, with stock counts the first telling lacked.
+      if (current !== undefined && status === "ended" && Math.abs(at - run!.endedAt!) <= TIMING.lateKo) {
+        return onMatch(current, (work) => work.inferKos(meters, run!.endedAt!));
+      }
+      return [];
+    }
+
+    // Damage over time is not recorded (see `observations.ts`).
+    case "percent":
+      return [];
 
     case "screen":
       // Any screen but the game itself means the game is over, however it ended.

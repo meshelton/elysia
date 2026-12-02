@@ -3,11 +3,11 @@
 use crate::data::Data;
 use crate::decode::{audio_fingerprint, Picture, Span, VideoFrames};
 use crate::image::{Frame, FRAME_H, FRAME_W};
-use crate::machine::{Machine, Observation};
+use crate::machine::{Machine, Observation, Settings};
 use crate::reader::{FrameReading, Reader};
 use crate::sound::{self, SoundHit};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// One line of a readings file: everything the machine is fed.
@@ -25,6 +25,12 @@ pub struct Options {
     pub picture: Picture,
     pub use_sound: bool,
     pub use_picture: bool,
+    /// The game's sound, when it is not in the recording itself (the relay
+    /// records a feed's picture and sound as two files). A path or a link.
+    pub sound: Option<PathBuf>,
+    /// Where that file's time zero sits on the recording's timeline, in
+    /// seconds (the sound track's start minus the picture's).
+    pub sound_offset: f64,
 }
 
 impl Default for Options {
@@ -35,6 +41,8 @@ impl Default for Options {
             picture: None,
             use_sound: true,
             use_picture: true,
+            sound: None,
+            sound_offset: 0.0,
         }
     }
 }
@@ -50,9 +58,19 @@ pub fn read_recording(recording: &Path, data: Data, opt: &Options) -> Result<Vec
     let mut lines: Vec<Line> = Vec::new();
     if opt.use_sound {
         let started = Instant::now();
-        let rows = audio_fingerprint(recording, &opt.span)?;
+        // A sound file of its own is read from the moment that lines up
+        // with the picture's `from`; before its start there is nothing.
+        let (source, span, first_row_at) = match &opt.sound {
+            Some(file) => {
+                let from = (opt.span.from - opt.sound_offset).max(0.0);
+                let to = opt.span.to.map(|to| (to - opt.sound_offset).max(0.0));
+                (file.as_path(), Span { from, to, ..opt.span.clone() }, from + opt.sound_offset + opt.span.time_offset)
+            }
+            None => (recording, opt.span.clone(), opt.span.from + opt.span.time_offset),
+        };
+        let rows = audio_fingerprint(source, &span)?;
         for t in [&data.countdown, &data.game].into_iter().flatten() {
-            lines.extend(sound::find_hits(&rows, opt.span.from + opt.span.time_offset, t).into_iter().map(Line::Sound));
+            lines.extend(sound::find_hits(&rows, first_row_at, t).into_iter().map(Line::Sound));
         }
         eprintln!(
             "sound: {:.0} s read, {} hits, took {:.1} s",
@@ -64,7 +82,7 @@ pub fn read_recording(recording: &Path, data: Data, opt: &Options) -> Result<Vec
     if opt.use_picture {
         let started = Instant::now();
         let mut frames = VideoFrames::open(recording, &opt.span, opt.fps, opt.picture)?;
-        let mut reader = Reader::new(data);
+        let mut reader = Reader::for_rate(data, opt.fps);
         let mut count = 0u64;
         while let Some((at, buf)) = frames.next() {
             lines.push(Line::Frame(reader.read(at, &Frame::new(FRAME_W, FRAME_H, buf))));
@@ -75,10 +93,27 @@ pub fn read_recording(recording: &Path, data: Data, opt: &Options) -> Result<Vec
     Ok(lines)
 }
 
+/// The rate a file of readings was taken at: the commonest gap between
+/// frames. Five a second when there are too few frames to tell.
+pub fn rate_of(lines: &[Line]) -> f64 {
+    let times: Vec<f64> = lines.iter().filter_map(|l| if let Line::Frame(f) = l { Some(f.at) } else { None }).collect();
+    let mut gaps: Vec<f64> = times.windows(2).map(|w| w[1] - w[0]).filter(|g| *g > 0.0).collect();
+    if gaps.len() < 3 {
+        return 5.0;
+    }
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    (1.0 / gaps[gaps.len() / 2] * 100.0).round() / 100.0
+}
+
+/// Run the machine over readings taken at five frames a second.
+pub fn observe(lines: &[Line]) -> Vec<Observation> {
+    observe_with(lines, Settings::default())
+}
+
 /// Run the machine over readings. Sound hits are handed over just before the
 /// first frame at or after their time, as a live matcher would deliver them
 /// (a little late). The result is in time order.
-pub fn observe(lines: &[Line]) -> Vec<Observation> {
+pub fn observe_with(lines: &[Line], settings: Settings) -> Vec<Observation> {
     let mut sounds: Vec<SoundHit> = Vec::new();
     let mut frames: Vec<FrameReading> = Vec::new();
     for line in lines {
@@ -98,7 +133,7 @@ pub fn observe(lines: &[Line]) -> Vec<Observation> {
             at += 1.0;
         }
     }
-    let mut machine = Machine::default();
+    let mut machine = Machine::new(settings);
     let mut out = Vec::new();
     let mut next = 0;
     for f in &frames {
