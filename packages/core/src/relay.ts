@@ -1316,6 +1316,12 @@ export const RelayHealth = Schema.Struct({
   rooms: Schema.Int,
   /** The live recorder process. `off` when the relay runs without one. */
   recorder: Schema.Literals(["running", "restarting", "off"]),
+  /**
+   * The relay's clock right now. A session's zero is on the relay's clock,
+   * while the API places markers and matches with its own; this lets the API
+   * measure the difference. Optional: older relays do not send it.
+   */
+  nowMs: Schema.optionalKey(UnixMs),
 });
 export type RelayHealth = typeof RelayHealth.Type;
 
