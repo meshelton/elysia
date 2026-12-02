@@ -475,4 +475,9 @@ The media server is created for every game night (D6). Measured on 2026-12-01, a
 - Nothing connects to the build server: powering off is the signal that it is done. A build that fails part-way still powers off and is snapshotted; the server made from it then downloads whatever is missing, so the cost of a bad build is a slow start, not a broken night.
 - Snapshots cost $0.06 per GB a month.
 
-Not yet deployed or timed: switching the running media server to the snapshot replaces it, so this waits until the user has finished testing on it.
+**Deployed and timed 2026-12-01: it saved 18 seconds, not the two minutes expected.** The snapshot is 8.1 GiB and took 5 min 29 s to build. A start from it took 2 min 34 s against 2 min 52 s: the containers start in 4 s instead of about 40 s, but DigitalOcean takes 58 s to create a Droplet from the snapshot (26 s from its stock image) and the server still needs 58 s to boot and report ready. About two minutes looks like the floor on DigitalOcean.
+
+Two faults found while switching over, both still open:
+
+- The deploy cannot replace a running media server. The Droplet was replaced, but the resources after it (`MediaReady`, the Docker context, the containers) planned as unchanged because their inputs were not known at plan time (`changed` in `digitalocean/common.ts` never plans a replace on an unknown), leaving the local Docker context on the old address and the next plan failing. Repaired by hand (context repointed, `stack:media-off`, `stack:up`). Until fixed, change the media server's image or setup only while it is off.
+- A session still "recording" when its media server disappears stays "recording": the sweep (D27) only looks at "assembling" sessions. Ended by hand with "Stop for the night", after which the sweep deleted it.
