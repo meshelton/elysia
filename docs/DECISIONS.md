@@ -1157,3 +1157,28 @@ The same machine was running the two browsers (one decoding 1080p60), both ffmpe
 - A camera's first second and a half is not recorded (fix 2). Recording the small size for that moment and marking the file's size from its largest would keep it; nothing asked for it.
 - A sender that bursts at its start is placed up to the burst too late when it is the night's first track (the clamp at zero).
 - The match workflow looks every two minutes, so a cut appears two to four minutes after "End match". A shorter wait while the night is on would make that seconds.
+
+## D48. Python bindings for the Smash detector, for Sam's site (decided alone, 2026-12-02; to confirm)
+
+The owner asked for a pull request to Sam's original clip site (`pprct/smash-clips`, Python) that fills in each game's players, characters, mode and winner with our detector. Sam's uploader already finds games by sound; what it lacks is who played. So the detector got Python bindings, `crates/smash-detect-py`, released as wheels on this repository, and his uploader installs them by URL. The change to his repository is prepared, not opened; the owner reviews it and opens it.
+
+**Choices**
+
+- **PyO3 0.30.1 and maturin 1.16.0, abi3 for CPython 3.10 and newer**: one wheel per platform (Windows x64, macOS arm64, macOS x64, Linux x64 as manylinux_2_28). No `extension-module` feature: PyO3 0.30 leaves that to maturin, which sets `PYO3_BUILD_EXTENSION_MODULE` itself, so `cargo test` still links.
+- **Its own Cargo workspace, `smash-detect` by path, and no change to `smash-detect`**. Everything it needs is already public (`decode`, `reader`, `sound`, `pipeline::observe`, `eval::games`, `tools::cut`). Another agent is renaming the crate's observations; the binding's tests read a fixture all the way through, so a rename that breaks it shows up in `cargo test` here.
+- **A Python-facing shape of its own.** `read_games(recording, [(start, end), ...])` returns per game `found`, `mode`, `players` (port, name, character as the game prints it, the detector's character id, both confidences, colour, place), `winner_port` and `winner_from` (`"results"`, or `"stocks"` when no results screen was shown). Unknown is `None`. It is documented in the crate's README and does not move when the detector's internal names do. `detect()` gives the raw observations and says they may change.
+- **It reads only around the games it is given** (20 s before, 75 s after, joined where close), because the caller already knows where the games are. Each given game is paired with the detected game it overlaps most.
+- **The reference data is built into the module** (`build.rs` embeds `crates/smash-detect/data`) and written once to a folder in the temp directory, because `Data::load` reads a folder. An extra folder of pictures can be passed (`extra_data`), and `python -m smash_detect cut` cuts a new nickname or costume from a recording, so Sam's group can add people without a new release.
+- **The GIL is released while reading**; progress comes back through a callback, which also lets Ctrl+C stop it. A missing ffmpeg raises `FfmpegNotFoundError` with how to install it.
+- **The smoke test's fixture is a 50-second video made from crops already in the repository** (`tests/make-fixture.sh`: the HUD and results crops of `crates/smash-detect/tests/fixtures` and the "GAME!" splash, on black, with silence). No footage goes into git.
+- **Released as a GitHub pre-release** on a `smash-detect-py-v<version>` tag by `.github/workflows/smash-detect-py.yml`, not on PyPI. Pip installs it by direct URL with environment markers, one line per platform.
+
+**On Sam's side** (branch `smash-detector`, in the clone; not pushed): a new `uploader/read_players.py` and a step in `upload.py` after the previews are made. It reads the 720p preview (what the detector was built on), fills in only empty games, checks every filled game with his own `server/app/games.py` (`clean`), and saves `games.json` and `games-history/1.json` the way his server saves an edit, before `session.json`. `--redetect` does the same for an uploaded session and leaves everything people entered alone. Without the wheel, or if it fails, the upload is exactly as before with one line saying so. No server change.
+
+**Measured** on the night of 2026-11-30 through his uploader's own function, with the installed wheel: all 30 games filled; mode 30/30 against the by-eye readings; names 66/66 and characters 66/66 by eye, 28/28 and 28/28 against the 12 games people labelled; winners 30/30 by eye, 8/8 against the labelled ones; nothing left empty. With the site's current games (people's labels in place), 22 more games were filled and no value a person entered changed. Five and a half minutes with two decoding threads. This is the night the detector was built from, so these numbers say the pieces fit together, not how well it does on another night.
+
+**Open**
+
+- Neither repository has a licence file; the owner decides.
+- The wheels are unsigned and on a pre-release; pip installs them by URL with no hash pinning.
+- Names read off the screen are matched to his site's roster ignoring case; a nickname nobody has cut a picture of reads as empty.

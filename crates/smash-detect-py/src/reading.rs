@@ -274,6 +274,9 @@ pub fn read_games(recording: &Path, wanted: &[Wanted], opt: &Options, progress: 
         return Err(format!("{}: no such file", recording.display()));
     }
     let stretches = spans(wanted);
+    if stretches.is_empty() {
+        return Ok(wanted.iter().map(|w| game_value(w, None)).collect());
+    }
     let total: f64 = stretches.iter().map(|(s, e)| e - s).sum();
     let mut detected: Vec<DetectedGame> = Vec::new();
     let mut done = 0.0;
@@ -366,6 +369,18 @@ mod tests {
         let found = observations(&fixture(), 0.0, Some(25.0), &Options::default(), &mut |_, _| true).unwrap();
         assert!(found.iter().any(|o| o.at >= 12.0 && o.at < 25.0 && o.data["winner_port"] == 1));
         assert!(found.iter().all(|o| o.at < 25.0));
+    }
+
+    #[test]
+    fn no_games_reads_nothing() {
+        let mut calls = 0;
+        let got = read_games(&fixture(), &[Wanted { start: None, end: None }], &Options::default(), &mut |_, _| {
+            calls += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!((got.len(), got[0]["found"].as_bool(), calls), (1, Some(false), 0));
+        assert!(read_games(&fixture(), &[], &Options::default(), &mut |_, _| true).unwrap().is_empty());
     }
 
     #[test]

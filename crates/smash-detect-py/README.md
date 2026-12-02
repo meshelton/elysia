@@ -24,7 +24,7 @@ games = smash_detect.read_games("night.mkv", [(146.2, 388.4), (433.3, 574.8)])
 
 `read_games(recording, games, *, known_names=None, extra_data=None, picture=None, threads=2, use_sound=True, on_progress=None)`
 
-- `games`: `(start, end)` pairs in seconds, either may be `None`. Only these stretches of the recording are read (from 20 s before each start to 75 s after each end, for the results screen). A two-hour night with games all through it takes about three minutes; ffmpeg's decoding is nearly all of it.
+- `games`: `(start, end)` pairs in seconds, either may be `None`. Only these stretches of the recording are read (from 20 s before each start to 75 s after each end, for the results screen). The 114-minute reference night took a little over three minutes with `threads=4` and five and a half with the default two; ffmpeg's decoding is nearly all of it.
 - `known_names`: only look for these nicknames (default: all on file).
 - `extra_data`: a folder of extra reference pictures (below).
 - `picture`: `(x, y, w, h)`, where the game's picture is in the recording's frame, if the recording is not framed like the reference footage (the game's picture filling the frame, inside a thin black border).
