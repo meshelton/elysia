@@ -38,14 +38,14 @@ Everything the detector compares against is in `data/`, cut from footage by `dat
 
 ```sh
 # a portrait: the left meter of a two-player game, at ten moments of that game
-target/release/smash-detect cut recording.mp4 --region portrait:2:0 \
+target/release/smash-detect cut recording.mp4 --region portrait:2:0 --drop red \
   --at 4340,4350,4360,4370,4380,4390,4400,4410,4420,4430 --out data/characters/mr-game-and-watch~default.png
 # a nickname: the same meter's name plate
 target/release/smash-detect cut recording.mp4 --region name:2:0 \
   --at 4340,4350,4360,4370,4380,4390,4400,4410,4420,4430 --out data/names/pprct..png
 ```
 
-A file's label is its name up to the first `~`. Pixels that changed between the moments given (the stage behind a portrait) are made transparent and do not count.
+A file's label is its name up to the first `~`. Pixels that changed between the moments given (the stage behind a portrait) are made transparent and do not count; `--drop red` does the same for the red diamond the left player's portrait sits on.
 
 ## Measure it
 

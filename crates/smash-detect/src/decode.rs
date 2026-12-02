@@ -17,6 +17,10 @@ pub struct Span {
     pub to: Option<f64>,
     /// ffmpeg decoding threads.
     pub threads: usize,
+    /// Added to every time reported. For a file that was cut out of a longer
+    /// recording, the cut's start puts its times back on the recording's
+    /// timeline.
+    pub time_offset: f64,
 }
 
 fn base_command(path: &Path, span: &Span) -> Command {
@@ -63,7 +67,7 @@ impl VideoFrames {
         cmd.args(["-an", "-sn", "-vf", &filter, "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]);
         let mut child = cmd.spawn().map_err(|e| format!("could not start ffmpeg: {e}"))?;
         let out = child.stdout.take().unwrap();
-        Ok(VideoFrames { child, out, buf: vec![0u8; FRAME_W * FRAME_H * 3], index: 0, from: span.from, fps })
+        Ok(VideoFrames { child, out, buf: vec![0u8; FRAME_W * FRAME_H * 3], index: 0, from: span.from + span.time_offset, fps })
     }
 
     /// The next frame and its time on the recording's timeline, or `None` at

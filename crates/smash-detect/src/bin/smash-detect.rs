@@ -6,6 +6,7 @@ use smash_detect::data::{self, Data};
 use smash_detect::decode::{audio_fingerprint, Picture, Span, VideoFrames};
 use smash_detect::image::{Frame, FRAME_H, FRAME_W};
 use smash_detect::reader::Reader;
+use smash_detect::hud::LineColour;
 use smash_detect::layout;
 use smash_detect::machine::Observation;
 use smash_detect::pipeline::{load_readings, observe, read_recording, Options};
@@ -24,6 +25,8 @@ smash-detect <recording> [options]      print observations as JSON lines
                        (default: framed like the reference footage)
   --data DIR           the reference data (default: the crate's data/)
   --threads N          ffmpeg decoding threads (default 2)
+  --time-offset S      add S to every time (for a file cut out of a longer
+                       recording: where the cut starts)
   --no-sound           picture only
   --no-picture         sound only
   --readings FILE      also write every frame's raw reading and every sound
@@ -32,7 +35,7 @@ smash-detect replay <readings file>     observations from saved readings
 
 Tools that build the reference data (see data/build.sh):
 smash-detect cut <recording> --region NAME --at T1,T2,... --out FILE.png
-                 [--steady 18] [--picture x,y,w,h]
+                 [--steady 18] [--drop red|blue|yellow|green] [--picture x,y,w,h]
 smash-detect cut-glyph <recording> --region x,y,w,h --at T --out FILE.png
                  one digit of a damage number, as a shape
 smash-detect learn-sound <recording> --name countdown|game --at T1,T2,...
@@ -59,12 +62,13 @@ fn print(observations: &[Observation]) {
 }
 
 fn analyse(args: &Args) -> Result<(), String> {
-    args.only(&["from", "to", "fps", "names", "picture", "data", "threads", "no-sound", "no-picture", "readings"])?;
+    args.only(&["from", "to", "fps", "names", "picture", "data", "threads", "time-offset", "no-sound", "no-picture", "readings"])?;
     let recording = PathBuf::from(&args.positional[0]);
     let span = Span {
         from: args.number("from")?.unwrap_or(0.0),
         to: args.number("to")?,
         threads: args.number("threads")?.unwrap_or(2),
+        time_offset: args.number("time-offset")?.unwrap_or(0.0),
     };
     let fps: f64 = args.number("fps")?.unwrap_or(5.0);
     let mut data = Data::load(&args.get("data").map(PathBuf::from).unwrap_or_else(data::default_dir))?;
@@ -100,7 +104,7 @@ fn replay(args: &Args) -> Result<(), String> {
 }
 
 fn cut(args: &Args) -> Result<(), String> {
-    args.only(&["region", "at", "out", "steady", "picture"])?;
+    args.only(&["region", "at", "out", "steady", "picture", "drop"])?;
     let recording = args.positional.get(1).ok_or("cut needs a recording")?;
     let rect = layout::named_rect(args.get("region").ok_or("cut needs --region")?)?;
     let times = args.numbers("at")?;
@@ -109,7 +113,15 @@ fn cut(args: &Args) -> Result<(), String> {
     }
     let out = PathBuf::from(args.get("out").ok_or("cut needs --out")?);
     let steady = args.number("steady")?.unwrap_or(18.0);
-    let (kept, all) = tools::cut(Path::new(recording), picture_arg(args)?, rect, &times, steady, &out)?;
+    let drop = match args.get("drop") {
+        None => None,
+        Some("red") => Some(LineColour::Red),
+        Some("blue") => Some(LineColour::Blue),
+        Some("yellow") => Some(LineColour::Yellow),
+        Some("green") => Some(LineColour::Green),
+        Some(other) => return Err(format!("--drop: '{other}' is not red, blue, yellow or green")),
+    };
+    let (kept, all) = tools::cut(Path::new(recording), picture_arg(args)?, rect, &times, steady, drop, &out)?;
     eprintln!("{}: {}x{}, {kept} of {all} pixels steady over {} frames", out.display(), rect.w, rect.h, times.len());
     Ok(())
 }
@@ -132,7 +144,7 @@ fn read_frames(args: &Args) -> Result<(), String> {
     let dir = args.get("data").map(PathBuf::from).unwrap_or_else(data::default_dir);
     for at in args.numbers("at")? {
         let mut reader = Reader::new(Data::load(&dir)?);
-        let span = Span { from: at, to: Some(at + 0.5), threads: 2 };
+        let span = Span { from: at, to: Some(at + 0.5), threads: 2, time_offset: 0.0 };
         let mut frames = VideoFrames::open(&recording, &span, 30.0, picture_arg(args)?)?;
         let (_, buf) = frames.next().ok_or_else(|| format!("no frame at {at}"))?;
         // The same frame several times over, so the stock icons' look is
@@ -183,7 +195,7 @@ fn sound_hits(args: &Args) -> Result<(), String> {
     if let Some(t) = args.number("threshold")? {
         template.threshold = t;
     }
-    let span = Span { from: args.number("from")?.unwrap_or(0.0), to: args.number("to")?, threads: 2 };
+    let span = Span { from: args.number("from")?.unwrap_or(0.0), to: args.number("to")?, threads: 2, time_offset: 0.0 };
     let rows = audio_fingerprint(Path::new(recording), &span)?;
     for hit in sound::find_hits(&rows, span.from, &template) {
         println!("{:9.2}  {:.3}", hit.at, hit.score);

@@ -40,7 +40,7 @@ echo "$STRETCHES" | while read -r name start length; do
   [ -n "$name" ] || continue
   end=$((start + length))
   base="$WORK/$name-original.readings.jsonl"
-  [ -s "$base" ] || "$BIN/smash-detect" "$REC" --from "$start" --to "$end" --threads 3 --readings "$base" > /dev/null
+  [ -s "$base" ] || "$BIN/smash-detect" "$REC" --from "$start" --to "$end" --threads 3 --readings "$base" 2> /dev/null > /dev/null
   echo "$VARIANTS" | while read -r variant size video sound; do
     [ -n "$variant" ] || continue
     out="$WORK/$name-$variant"
@@ -48,8 +48,10 @@ echo "$STRETCHES" | while read -r name start length; do
       -vf "scale=$size" -c:v libx264 -profile:v baseline -preset veryfast -tune zerolatency \
       -b:v "$video" -maxrate "$video" -bufsize "$video" -g 60 -threads 3 \
       -c:a libopus -b:a "$sound" "$out.mkv"
-    [ -s "$out.readings.jsonl" ] || "$BIN/smash-detect" "$out.mkv" --threads 3 --readings "$out.readings.jsonl" > /dev/null
+    # The cut starts at $start of the recording: put its times back there, so
+    # both runs look at names and numbers on the same frames.
+    [ -s "$out.readings.jsonl" ] || "$BIN/smash-detect" "$out.mkv" --time-offset "$start" --threads 3 --readings "$out.readings.jsonl" 2> /dev/null > /dev/null
     echo "== stretch $name, $variant =="
-    "$BIN/smash-eval" compare "$base" "$out.readings.jsonl" --shift "$start"
+    "$BIN/smash-eval" compare "$base" "$out.readings.jsonl"
   done
 done

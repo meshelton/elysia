@@ -107,14 +107,32 @@ fn learn_icon(seen: &[Vec<f32>]) -> IconLook {
     IconLook::Known { look, steady }
 }
 
+/// Is `at` in a later slot of the `every`-second grid than the one last read
+/// in? If so, remember it. (The small nudge keeps times like 0.6000000001
+/// and 0.5999999999 in the same slot.)
+fn new_slot(at: f64, every: f64, last: &mut i64) -> bool {
+    if every <= 0.0 {
+        return true;
+    }
+    let slot = (at / every + 1e-6).floor() as i64;
+    if slot == *last {
+        return false;
+    }
+    *last = slot;
+    true
+}
+
 pub struct Reader {
     pub data: Data,
-    /// Seconds between name/portrait comparisons.
+    /// Seconds between name/portrait comparisons, and between readings of
+    /// the damage numbers. Time is cut into slots of this length and the
+    /// first frame with a HUD in each slot is read, so two runs over the same
+    /// footage read the same frames. 0 = every frame.
     pub identity_every: f64,
-    last_identity: f64,
-    /// Seconds between readings of the damage numbers.
     pub percent_every: f64,
-    last_percent: f64,
+    /// The slot last read in.
+    identity_slot: i64,
+    percent_slot: i64,
     last_hud: f64,
     /// Each meter's stock icon.
     icons: Vec<IconLook>,
@@ -122,7 +140,7 @@ pub struct Reader {
 
 impl Reader {
     pub fn new(data: Data) -> Reader {
-        Reader { data, identity_every: 1.0, last_identity: f64::MIN, percent_every: 0.4, last_percent: f64::MIN, last_hud: f64::MIN, icons: Vec::new() }
+        Reader { data, identity_every: 1.0, percent_every: 0.4, identity_slot: i64::MIN, percent_slot: i64::MIN, last_hud: f64::MIN, icons: Vec::new() }
     }
 
     pub fn read(&mut self, at: f64, frame: &Frame) -> FrameReading {
@@ -141,19 +159,11 @@ impl Reader {
         let hud = lines.map(|lines| {
             if at - self.last_hud > NEW_GAME_GAP || self.icons.len() != lines.players {
                 self.icons = vec![IconLook::Learning(Vec::new()); lines.players];
-                self.last_identity = f64::MIN;
+                self.identity_slot = i64::MIN;
             }
             self.last_hud = at;
-            let identity = at - self.last_identity >= self.identity_every;
-            if identity {
-                self.last_identity = at;
-            }
-            // A little slack, so "every 0.4 s" at five frames a second is
-            // every second frame and not every third.
-            let read_percent = at - self.last_percent >= self.percent_every - 0.01;
-            if read_percent {
-                self.last_percent = at;
-            }
+            let identity = new_slot(at, self.identity_every, &mut self.identity_slot);
+            let read_percent = new_slot(at, self.percent_every, &mut self.percent_slot);
             let ends = layout::line_right_ends(lines.players).unwrap();
             let slots = (0..lines.players)
                 .map(|slot| {

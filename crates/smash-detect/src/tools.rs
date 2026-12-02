@@ -3,6 +3,7 @@
 //! commands that built what is in `data/` are listed in `data/build.sh`.
 
 use crate::decode::{audio_fingerprint, Picture, Span, VideoFrames};
+use crate::hud::{is_diamond, LineColour};
 use crate::image::{write_png, Rect, Rgba, FRAME_H, FRAME_W};
 use crate::percent::{brightness, GLYPH_BODY_MIN};
 use crate::sound::{self, SoundTemplate, ROWS_PER_SECOND};
@@ -15,18 +16,24 @@ use std::path::Path;
 /// counts as steady when its values across the frames stay within `steady`
 /// grey levels of the median on average. With a single frame everything is
 /// steady.
+///
+/// `drop` also makes transparent every pixel that has the colour of that
+/// player's diamond (`hud::is_diamond`). A portrait sits on a diamond in its
+/// player's colour, which is steady all game but says nothing about the
+/// character: a portrait cut on the red side would match worse on the blue.
 pub fn cut(
     recording: &Path,
     picture: Picture,
     rect: Rect,
     times: &[f64],
     steady: f32,
+    drop: Option<LineColour>,
     out: &Path,
 ) -> Result<(usize, usize), String> {
     let (w, h) = (rect.w as usize, rect.h as usize);
     let mut crops: Vec<Vec<u8>> = Vec::new();
     for &t in times {
-        let span = Span { from: t, to: Some(t + 0.5), threads: 2 };
+        let span = Span { from: t, to: Some(t + 0.5), threads: 2, time_offset: 0.0 };
         let mut frames = VideoFrames::open(recording, &span, 30.0, picture)?;
         let (_, buf) = frames.next().ok_or_else(|| format!("no frame at {t}"))?;
         let mut crop = vec![0u8; w * h * 3];
@@ -53,7 +60,8 @@ pub fn cut(
             let dev = vals.iter().map(|&v| (v as f32 - median as f32).abs()).sum::<f32>() / vals.len() as f32;
             spread = spread.max(dev);
         }
-        if crops.len() > 1 && spread > steady {
+        let dropped = drop.map_or(false, |c| is_diamond([img.px[p * 4], img.px[p * 4 + 1], img.px[p * 4 + 2]], c));
+        if (crops.len() > 1 && spread > steady) || dropped {
             img.px[p * 4 + 3] = 0;
         } else {
             kept += 1;
@@ -73,7 +81,7 @@ pub fn cut(
 /// bright pixels that does not touch the rectangle's edge; the outline is
 /// whatever lies within `ring` pixels of the body.
 pub fn cut_glyph(recording: &Path, picture: Picture, rect: Rect, at: f64, ring: i32, out: &Path) -> Result<(usize, usize), String> {
-    let span = Span { from: at, to: Some(at + 0.5), threads: 2 };
+    let span = Span { from: at, to: Some(at + 0.5), threads: 2, time_offset: 0.0 };
     let mut frames = VideoFrames::open(recording, &span, 30.0, picture)?;
     let (_, buf) = frames.next().ok_or_else(|| format!("no frame at {at}"))?;
     let (w, h) = (rect.w as usize, rect.h as usize);
@@ -164,7 +172,7 @@ pub struct LearnSound<'a> {
 /// Learn a sound reference from a recording and write it as JSON. Returns
 /// each example's placed anchor time and its score against the result.
 pub fn learn_sound(recording: &Path, opt: &LearnSound, out: &Path) -> Result<Vec<(f64, f32)>, String> {
-    let span = Span { from: 0.0, to: None, threads: 2 };
+    let span = Span { from: 0.0, to: None, threads: 2, time_offset: 0.0 };
     let raw = audio_fingerprint(recording, &span)?;
     let feat = sound::prepare(&raw, opt.whiten_seconds);
     let row = |seconds: f64| (seconds * ROWS_PER_SECOND as f64).round() as usize;

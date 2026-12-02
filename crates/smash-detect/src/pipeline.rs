@@ -30,7 +30,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
-            span: Span { from: 0.0, to: None, threads: 2 },
+            span: Span { from: 0.0, to: None, threads: 2, time_offset: 0.0 },
             fps: 5.0,
             picture: None,
             use_sound: true,
@@ -52,7 +52,7 @@ pub fn read_recording(recording: &Path, data: Data, opt: &Options) -> Result<Vec
         let started = Instant::now();
         let rows = audio_fingerprint(recording, &opt.span)?;
         for t in [&data.countdown, &data.game].into_iter().flatten() {
-            lines.extend(sound::find_hits(&rows, opt.span.from, t).into_iter().map(Line::Sound));
+            lines.extend(sound::find_hits(&rows, opt.span.from + opt.span.time_offset, t).into_iter().map(Line::Sound));
         }
         eprintln!(
             "sound: {:.0} s read, {} hits, took {:.1} s",

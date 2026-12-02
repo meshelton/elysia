@@ -24,8 +24,13 @@ pub struct Observation {
     pub data: Value,
 }
 
+fn round(value: f64, places: i32) -> f64 {
+    let scale = 10f64.powi(places);
+    (value * scale).round() / scale
+}
+
 fn obs(kind: &str, at: f64, data: Value) -> Observation {
-    Observation { kind: kind.to_string(), at: (at * 100.0).round() / 100.0, data }
+    Observation { kind: kind.to_string(), at: round(at, 2), data }
 }
 
 /// The numbers the machine judges by. Times are in seconds, so the frame
@@ -74,9 +79,9 @@ impl Default for Settings {
             game_min: 0.55,
             merge_window: 2.5,
             ko_hold: 1.6,
-            name_min: 0.55,
+            name_min: 0.65,
             name_margin: 0.08,
-            character_min: 0.6,
+            character_min: 0.65,
             character_margin: 0.05,
             vote_share: 0.5,
             hud_report_after: 8.0,
@@ -220,10 +225,10 @@ impl Mark {
             at,
             json!({
                 "sources": sources,
-                "sound_at": sound.map(|s| s.0),
-                "sound_score": sound.map(|s| s.1),
-                "picture_at": picture.map(|p| p.0),
-                "picture_score": picture.map(|p| p.1),
+                "sound_at": sound.map(|s| round(s.0, 2)),
+                "sound_score": sound.map(|s| round(s.1 as f64, 3)),
+                "picture_at": picture.map(|p| round(p.0, 2)),
+                "picture_score": picture.map(|p| round(p.1 as f64, 3)),
             }),
         ))
     }
@@ -404,7 +409,7 @@ impl Machine {
                     if alive.len() == 1 && all_known { json!(alive[0] + 1) } else { Value::Null };
             }
             out.push(obs("game-set", at, data));
-            self.set_screen("other", r.at, json!({}), &mut out);
+            self.set_screen("other", at, json!({}), &mut out);
         }
         // A HUD that went away without a "GAME!": the game is lost track of.
         if self.game.as_ref().map_or(false, |g| r.at - g.last_hud > s.hud_lost_after) {
@@ -543,7 +548,7 @@ impl Machine {
                 "winner_port": if winners.len() == 1 { json!(winners[0]) } else { Value::Null },
                 "frames": n,
                 "frames_read": total,
-                "score": score,
+                "score": round(score as f64, 3),
             }),
         ));
     }
@@ -561,9 +566,9 @@ fn hud_data(game: &Game, s: &Settings, last: bool) -> Value {
                 "port": i + 1,
                 "colour": t.colour(),
                 "name": name,
-                "name_confidence": (name_conf * 100.0).round() / 100.0,
+                "name_confidence": round(name_conf, 2),
                 "character": character,
-                "character_confidence": (character_conf * 100.0).round() / 100.0,
+                "character_confidence": round(character_conf, 2),
                 "stocks": t.stocks,
             })
         })

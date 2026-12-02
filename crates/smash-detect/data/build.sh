@@ -77,8 +77,12 @@ spread() { # spread <go> <game>: ten times between the two calls
 # --- Characters ----------------------------------------------------------------
 # One portrait per character and costume, from the first game it appears in:
 # portrait <character~note> <players> <slot> <go> <game>
+# The diamond behind a portrait has its player's colour (red, blue, green by
+# slot on this night); those pixels are dropped so that a portrait cut in one
+# slot matches as well in another.
 portrait() {
-  "$BIN" cut "$REC" --region "portrait:$2:$3" --at "$(spread "$4" "$5")" --out "$OUT/characters/$1.png"
+  case "$3" in 0) colour=red ;; 1) colour=blue ;; *) colour=green ;; esac
+  "$BIN" cut "$REC" --region "portrait:$2:$3" --at "$(spread "$4" "$5")" --drop "$colour" --out "$OUT/characters/$1.png"
 }
 portrait greninja~default        3 0  149.76  389.66
 # A Mii's outfit takes its team's colour, so each player's Mii needs a

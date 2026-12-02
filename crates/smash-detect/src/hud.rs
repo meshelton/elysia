@@ -45,6 +45,22 @@ fn pixel_colour(p: [u8; 3]) -> Option<LineColour> {
     }
 }
 
+/// Is this pixel the colour of the diamond a portrait sits on, for a meter
+/// whose line has this colour? Much narrower than `pixel_colour`: the
+/// diamond is one flat, strong colour (measured on the footage: red about
+/// 215/35/50, blue 10/115/210, green 32/160/72, each with a little shading),
+/// and a character's own reds, blues and greens should not be caught.
+/// Yellow was never seen and falls back to the hue band.
+pub fn is_diamond(p: [u8; 3], colour: LineColour) -> bool {
+    let (r, g, b) = (p[0], p[1], p[2]);
+    match colour {
+        LineColour::Red => (165..=250).contains(&r) && g <= 65 && (10..=80).contains(&b),
+        LineColour::Blue => r <= 50 && (90..=140).contains(&g) && (180..=245).contains(&b),
+        LineColour::Green => r <= 65 && (125..=185).contains(&g) && (45..=95).contains(&b),
+        LineColour::Yellow => pixel_colour(p) == Some(LineColour::Yellow),
+    }
+}
+
 /// Is there a meter's coloured line ending at `right_end`? Returns the colour
 /// and the share of the line's columns that show it (0..1).
 ///
@@ -225,6 +241,17 @@ mod tests {
 
     fn line(buf: &mut [u8], right_end: i32, c: [u8; 3]) {
         draw(buf, Rect::new(right_end - 108, 652, 108, 3), c);
+    }
+
+    #[test]
+    fn diamonds_are_narrower_than_hue_bands() {
+        assert!(is_diamond([216, 40, 56], LineColour::Red));
+        assert!(is_diamond([8, 120, 216], LineColour::Blue));
+        assert!(is_diamond([32, 160, 72], LineColour::Green));
+        // A pink costume and a blue-grey coat are not diamond.
+        assert!(!is_diamond([250, 180, 190], LineColour::Red));
+        assert!(!is_diamond([60, 70, 110], LineColour::Blue));
+        assert!(!is_diamond([216, 40, 56], LineColour::Blue));
     }
 
     #[test]
