@@ -5,6 +5,7 @@ import { runSignedIn } from "../../app/signedIn.ts";
 import { paths } from "../../routes.ts";
 import { errorMessage, isNotFound } from "./errors.ts";
 import { type MediaState, onMediaError } from "./recovery.ts";
+import { MatchCuts } from "./MatchCuts.tsx";
 import { Viewer, type ViewerDeps } from "./Viewer.tsx";
 import "./viewer.css";
 
@@ -152,6 +153,11 @@ export function SessionView({ sessionId, deps }: { sessionId: string; deps: View
         <>
           <p role="status">{STATUS_TEXT[session.status]}</p>
           {retry}
+          <MatchCuts
+            matches={session.matches}
+            heading="Matches so far"
+            note="Each match below was cut on its own during the night, and can be watched now."
+          />
         </>
       )}
     </div>

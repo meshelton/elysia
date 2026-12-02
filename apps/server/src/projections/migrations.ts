@@ -185,12 +185,28 @@ const detectorRuns = Effect.gen(function* () {
   // SessionModuleSet is new; a log written before this code has none, so the sessions need no replay.
 });
 
+const matchCuts = Effect.gen(function* () {
+  const sql = yield* SqlClient;
+  // A match cut into a file of its own during its night (`matchCuts.ts`). Its
+  // projection is new, so it starts from the beginning of the log by itself.
+  yield* sql`
+    create table read_match_cuts (
+      match_id text primary key,
+      session_id text not null,
+      file text not null,
+      from_seconds double precision not null,
+      to_seconds double precision not null,
+      made_at text not null
+    )`;
+});
+
 /** Bring the read side's tables up to date. Safe to run on every start. */
 export const migrateReadModels = Migrator.make({})({
   loader: Migrator.fromRecord({
     "0001_read_models": initial,
     "0002_recordings_and_matches": recordingsAndMatches,
     "0003_detector_runs": detectorRuns,
+    "0004_match_cuts": matchCuts,
   }),
   table: "projection_migrations",
 });

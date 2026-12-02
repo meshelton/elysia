@@ -46,6 +46,8 @@ export interface MatchRecord {
   readonly startedAt: number;
   readonly endedAt?: number;
   readonly mode?: string;
+  /** The file the match was cut into during its night (`MatchCutMade`): its bucket key and the stretch of the timeline it holds. */
+  readonly cut?: { readonly file: string; readonly from: number; readonly to: number };
 }
 
 export interface SessionDetailRecord extends SessionRecord {

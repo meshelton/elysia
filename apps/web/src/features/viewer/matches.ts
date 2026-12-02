@@ -36,3 +36,27 @@ export const matchSpan = (match: Pick<Match, "startedAt" | "endedAt">, total: nu
   const right = percentOf(match.endedAt ?? total, total);
   return { left, width: Math.max(0, right - left) };
 };
+
+/** An ended match as a list of watchable cuts shows it. */
+export interface CutLine {
+  readonly id: string;
+  /** `Match 1`, `Match 2`, … counted over all the session's matches, as `matchLines` does. */
+  readonly name: string;
+  readonly start: string;
+  readonly length: string;
+  /** The link to the match's own file, once it has been cut (`Match.cut`). */
+  readonly url: string | undefined;
+}
+
+/**
+ * The session's ended matches, each with its cut when there is one: what the
+ * room page and a session that is not ready yet offer to play. Empty when no
+ * match has a cut yet (nothing to offer; with LiveKit there never is one).
+ */
+export const cutLines = (matches: ReadonlyArray<Match>): CutLine[] => {
+  const lines = matchLines(matches).flatMap((line, index) => {
+    const match = matches[index]!;
+    return match.endedAt === undefined ? [] : [{ id: line.id, name: line.name, start: line.start, length: line.length, url: match.cut?.url }];
+  });
+  return lines.some((line) => line.url !== undefined) ? lines : [];
+};

@@ -7,6 +7,15 @@ const matchId = newId();
 const sessionId = newId();
 const start = (startedAt = 120): MatchCommand => ({ type: "start", matchId, sessionId, startedAt });
 const end = (endedAt = 300): MatchCommand => ({ type: "end", endedAt });
+const cut = (from = 120, to = 300, file = `sessions/${sessionId}/matches/${matchId}.mp4`): MatchCommand => ({
+  type: "recordCut",
+  matchId,
+  sessionId,
+  file,
+  from,
+  to,
+  madeAt: new Date("2026-12-02T21:00:00.000Z"),
+});
 
 /** The state after these commands, each of which must be accepted. */
 const after = (...commands: ReadonlyArray<MatchCommand>): MatchState =>
@@ -94,5 +103,27 @@ describe("match: decide", () => {
       ok: false,
       reason: expect.stringContaining("MatchStarted"),
     });
+  });
+});
+
+describe("match: its cut", () => {
+  it("records the file an ended match was cut into, with the stretch it holds", () => {
+    expect(payloadOf(decide(after(start(120), end(300)), cut()))).toEqual({
+      type: "MatchCutMade",
+      payload: { matchId, sessionId, file: `sessions/${sessionId}/matches/${matchId}.mp4`, from: 120, to: 300, madeAt: "2026-12-02T21:00:00.000Z" },
+    });
+    // A later cut of the same match is recorded too; the newest is the one shown.
+    expect(payloadOf(decide(after(start(120), end(300), cut()), cut(121, 300))).type).toBe("MatchCutMade");
+    // It changes nothing else about the match.
+    expect(after(start(120), end(300), cut())).toEqual({ status: "ended", startedAt: 120 });
+  });
+
+  it("refuses a cut of a match still being played, an empty stretch and no file, and knows no cut of no match", () => {
+    expect(decide(after(start()), cut())).toEqual(rejected);
+    expect(decide(after(start(), end()), cut(300, 300))).toEqual(rejected);
+    expect(decide(after(start(), end()), cut(-1, 300))).toEqual(rejected);
+    expect(decide(after(start(), end()), cut(120, Number.NaN))).toEqual(rejected);
+    expect(decide(after(start(), end()), cut(120, 300, ""))).toEqual(rejected);
+    expect(decide(initial, cut())).toEqual({ _tag: "NotFound" });
   });
 });

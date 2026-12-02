@@ -128,6 +128,16 @@ export interface MatchCommandsShape {
   ) => Effect.Effect<void, Rejected | EventStoreError>;
   /** `endedAt` must be after the match's start. Ending an ended match is `Rejected`. */
   readonly end: (matchId: Id, input: { endedAt: number }, context: CommandContext) => Effect.Effect<void, CommandError>;
+  /**
+   * Records that an ended match was cut into a file of its own (`file` is its
+   * bucket key; `from` and `to` are on the session's timeline). Give an
+   * idempotency key: the same cut recorded twice is one fact.
+   */
+  readonly recordCut: (
+    matchId: Id,
+    input: { sessionId: Id; file: string; from: number; to: number; madeAt: Date },
+    context: CommandContext,
+  ) => Effect.Effect<void, CommandError>;
 }
 
 export class MatchCommands extends Context.Service<MatchCommands, MatchCommandsShape>()("SmashClips.MatchCommands") {}

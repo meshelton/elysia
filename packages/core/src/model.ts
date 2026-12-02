@@ -97,6 +97,12 @@ export const Match = Schema.Struct({
   /** Absent while the match is still being played. */
   endedAt: Schema.optionalKey(Seconds),
   mode: Schema.optionalKey(Schema.String),
+  /**
+   * The match cut into a file of its own while its night was still going
+   * (`MatchCutMade`): a short-lived link to it, and the stretch of the
+   * session's timeline it holds. Absent until there is one.
+   */
+  cut: Schema.optionalKey(Schema.Struct({ url: Schema.String, from: Seconds, to: Seconds })),
 });
 export type Match = typeof Match.Type;
 

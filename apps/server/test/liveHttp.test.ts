@@ -224,6 +224,7 @@ const matchCommandsFake: MatchCommandsShape = {
       yield* noted(`end match ${matchId}`, context);
       world.matches.set(matchId, { ...match, endedAt: input.endedAt });
     }),
+  recordCut: unused,
 };
 
 const clipCommandsFake: ClipCommandsShape = {

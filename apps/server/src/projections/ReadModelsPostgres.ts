@@ -10,6 +10,7 @@ import type { SqlError } from "effect/sql/SqlError";
 import { EventStore } from "../services/EventStore.ts";
 import { ReadModelError, ReadModels, type ReadModelsShape } from "../services/ReadModels.ts";
 import { clipsProjection, getClip, listClipsWithStatus, listClips } from "./clips.ts";
+import { matchCutsProjection } from "./matchCuts.ts";
 import { getMatch, matchesProjection } from "./matches.ts";
 import { migrateReadModels } from "./migrations.ts";
 import { getPlayerByUser, playersProjection } from "./players.ts";
@@ -26,6 +27,7 @@ import { smashProjection } from "../smash/projection.ts";
 export const readModelProjections: ReadonlyArray<Projection> = [
   sessionsProjection,
   matchesProjection,
+  matchCutsProjection,
   clipsProjection,
   playersProjection,
   // Game modules' own projections.

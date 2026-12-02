@@ -95,3 +95,22 @@ export const highlightClips = (
       end: suggestion.end,
       layout: suggestion.layout,
     }));
+
+/**
+ * How long to wait before the next look at a match whose night is still
+ * going, when the relay's live pieces did not cover it yet: the piece that
+ * holds a match's last seconds reaches the bucket a few seconds after "End
+ * match", so the first looks come quickly and then slow down, to the usual
+ * wait (`waitSeconds`) at most. `look` counts these looks from 0. The cut
+ * then appears seconds after the match ended, and a night whose pieces never
+ * cover a match (the recorder died) costs a handful of looks, not one every
+ * few seconds all night.
+ */
+export const LIVE_LOOK_SECONDS = [2, 3, 5, 10, 20, 40, 80] as const;
+
+export const liveWaitSeconds = (look: number, waitSeconds: number): number =>
+  Math.min(waitSeconds, LIVE_LOOK_SECONDS[Math.max(0, Math.floor(look))] ?? waitSeconds);
+
+/** The cut's stretch of the session's timeline: the match's own, as the cut was made from it. */
+export const cutRange = (match: { readonly startedAt: number; readonly endedAt?: number | undefined }): TimeRange | undefined =>
+  match.endedAt === undefined || !(match.endedAt > match.startedAt) ? undefined : { from: Math.max(0, match.startedAt), to: match.endedAt };

@@ -6,7 +6,7 @@
 import { Id, newId, type AssembledTrack } from "@smash-clips/core";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vitest";
-import { clipIdFor, highlightClips, matchClip } from "../src/matches/watchable.ts";
+import { clipIdFor, cutRange, highlightClips, LIVE_LOOK_SECONDS, liveWaitSeconds, matchClip } from "../src/matches/watchable.ts";
 import { statusOf, summaryOf } from "../src/workflows/runs.ts";
 import { runKey } from "../src/workflows/steps.ts";
 
@@ -144,5 +144,24 @@ describe("the clips an ended match gets", () => {
     const more = highlightClips(matchId, { from: 90, to: 200 }, session, [{ at: 95, label: "KO", trackIds: [] }, ...highlights], 5);
     expect(more.map((clip) => clip.clipId)).toContain(clipIdFor(matchId, "highlight/100000"));
     expect(highlightClips(matchId, { from: 90, to: 200 }, session, highlights, 0)).toEqual([]);
+  });
+});
+
+describe("a match cut while its night goes on", () => {
+  it("is looked for again within seconds at first, then less often, never less often than the usual wait", () => {
+    const waits = Array.from({ length: 10 }, (_, look) => liveWaitSeconds(look, 120));
+    expect(waits).toEqual([2, 3, 5, 10, 20, 40, 80, 120, 120, 120]);
+    // The first few looks together are well under a minute: the cut appears seconds after the match ended.
+    expect(waits.slice(0, 3).reduce((a, b) => a + b)).toBe(10);
+    expect(LIVE_LOOK_SECONDS.every((seconds, n) => n === 0 || seconds > LIVE_LOOK_SECONDS[n - 1]!)).toBe(true);
+    // A shorter usual wait (tests, impatient settings) caps them all.
+    expect(liveWaitSeconds(0, 0.05)).toBe(0.05);
+    expect(liveWaitSeconds(-1, 120)).toBe(2);
+  });
+
+  it("holds the match's own stretch of the timeline, and an unended match has none", () => {
+    expect(cutRange({ startedAt: 2.5, endedAt: 5.5 })).toEqual({ from: 2.5, to: 5.5 });
+    expect(cutRange({ startedAt: 2.5 })).toBeUndefined();
+    expect(cutRange({ startedAt: 5, endedAt: 5 })).toBeUndefined();
   });
 });

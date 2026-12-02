@@ -23,7 +23,7 @@ import {
   type StageState,
   stagePicture,
 } from "../src/features/viewer/layouts.ts";
-import { matchLines, matchSpan } from "../src/features/viewer/matches.ts";
+import { cutLines, matchLines, matchSpan } from "../src/features/viewer/matches.ts";
 import {
   clampPlacement,
   defaultPlacement,
@@ -704,6 +704,19 @@ describe("matches", () => {
       { id: id(2), name: "Match 1", startedAt: 65, start: "1:05", length: "3:00", mode: "Stock" },
       { id: id(3), name: "Match 2", startedAt: 3700, start: "1:01:40", length: "in progress", mode: undefined },
     ]);
+  });
+
+  it("offers the ended matches to play once one has been cut, numbered as everywhere else", () => {
+    const cut = (n: number) => ({ cut: { url: `https://bucket.example/m${n}.mp4?signed`, from: 0, to: 1 } });
+    const matches = [{ ...match(2, 65, 245.9), ...cut(2) }, match(3, 300, 400), match(4, 500)];
+    expect(cutLines(matches)).toEqual([
+      { id: id(2), name: "Match 1", start: "1:05", length: "3:00", url: "https://bucket.example/m2.mp4?signed" },
+      // Ended and not cut yet: listed, with nothing to play.
+      { id: id(3), name: "Match 2", start: "5:00", length: "1:40", url: undefined },
+    ]);
+    // Nothing is offered while no match has a cut (and with LiveKit none ever has).
+    expect(cutLines([match(2, 65, 245.9), match(3, 300)])).toEqual([]);
+    expect(cutLines([])).toEqual([]);
   });
 
   it("places a match on the timeline; one without an end runs to the end", () => {

@@ -127,6 +127,8 @@ export const MatchCommandsDirect: Layer.Layer<MatchCommands, never, EventStore> 
       start: (input, context) =>
         run(input.matchId, matchLogic, { type: "start", ...input }, context).pipe(Effect.asVoid, neverNotFound),
       end: (matchId, input, context) => run(matchId, matchLogic, { type: "end", ...input }, context).pipe(Effect.asVoid),
+      recordCut: (matchId, input, context) =>
+        run(matchId, matchLogic, { type: "recordCut", matchId, ...input }, context).pipe(Effect.asVoid),
     };
   }),
 );

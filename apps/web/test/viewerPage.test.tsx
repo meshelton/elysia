@@ -167,6 +167,22 @@ describe("the session page's states", () => {
     expect(screen.queryByRole("button", { name: "Make clip" })).toBeNull();
   });
 
+  it("plays the matches cut during the night while the session is not ready yet", async () => {
+    const cutMatch = { id: "00000000-0000-4000-8000-0000000000a1", sessionId: SESSION, startedAt: 60, endedAt: 240, cut: { url: "https://bucket.example/cut.mp4?signed", from: 60, to: 240 } };
+    const user = await open(session({ status: "recording", duration: undefined, matches: [cutMatch as never] }));
+    const list = within(screen.getByRole("region", { name: "Matches so far" }));
+    expect(list.getByText(/Match 1 · 1:00 · 3:00/)).toBeTruthy();
+    expect(document.querySelector("video")).toBeNull();
+    const play = list.getByRole("button", { name: "Play Match 1" });
+    expect(play.getAttribute("aria-expanded")).toBe("false");
+    await user.click(play);
+    const video = screen.getByLabelText("Match 1, cut during the night") as HTMLVideoElement;
+    expect(video.getAttribute("src")).toBe("https://bucket.example/cut.mp4?signed");
+    expect(list.getByRole("button", { name: "Close Match 1" }).getAttribute("aria-expanded")).toBe("true");
+    await user.click(list.getByRole("button", { name: "Close Match 1" }));
+    expect(document.querySelector("video")).toBeNull();
+  });
+
   it("checks again when asked, and opens the player once the session is ready", async () => {
     const user = await open(session({ status: "assembling" }));
     api.sessions.get.mockResolvedValue(session());

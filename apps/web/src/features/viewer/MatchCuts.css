@@ -1,0 +1,7 @@
+/* A night's matches, each cut into a file of its own (MatchCuts.tsx): the room page and a session not ready yet */
+.match-cuts { margin-top: 12px; }
+.match-cuts h3 { margin: 0 0 8px; font-size: 1rem; }
+.match-cuts ol { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+.match-cuts-note { margin: 0 0 8px; }
+.match-cuts-muted { color: var(--muted, inherit); opacity: 0.75; }
+.match-cuts-video { display: block; width: 100%; max-width: 960px; margin-top: 8px; background: #000; border-radius: var(--radius); }

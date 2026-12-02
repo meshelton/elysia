@@ -17,6 +17,7 @@ import {
   type ClipRequest,
   type ClipSummary,
   type Highlight,
+  type Match,
   type PublicClip,
   type Id,
   type SessionDetail,
@@ -25,7 +26,7 @@ import {
 } from "@smash-clips/core";
 import * as Effect from "effect/Effect";
 import type { MediaObject } from "../services/MediaStore.ts";
-import type { ClipRecord, SessionDetailRecord, SessionRecord } from "../services/ReadModels.ts";
+import type { ClipRecord, MatchRecord, SessionDetailRecord, SessionRecord } from "../services/ReadModels.ts";
 
 /** Makes a short-lived link for a bucket key. With `downloadAs`, the browser saves the file under that name. */
 export type Link<E> = (key: string, options?: { readonly downloadAs?: string }) => Effect.Effect<string, E>;
@@ -60,6 +61,20 @@ export const trackView = <E>(track: AssembledTrack, link: Link<E>): Effect.Effec
       ...(track.height === undefined ? {} : { height: track.height }),
       ...(track.fps === undefined ? {} : { fps: track.fps }),
       hasAudio: track.hasAudio,
+    };
+  });
+
+/** A match, with a link to the file it was cut into during its night when there is one (`MatchCutMade`). */
+export const matchView = <E>(match: MatchRecord, link: Link<E>): Effect.Effect<Match, E> =>
+  Effect.gen(function* () {
+    const cut = match.cut === undefined ? undefined : { url: yield* link(match.cut.file), from: match.cut.from, to: match.cut.to };
+    return {
+      id: match.id,
+      sessionId: match.sessionId,
+      startedAt: match.startedAt,
+      ...(match.endedAt === undefined ? {} : { endedAt: match.endedAt }),
+      ...(match.mode === undefined ? {} : { mode: match.mode }),
+      ...(cut === undefined ? {} : { cut }),
     };
   });
 
@@ -113,13 +128,7 @@ export const sessionDetail = <E>(
     return {
       ...sessionSummary(record),
       tracks,
-      matches: record.matches.map((match) => ({
-        id: match.id,
-        sessionId: match.sessionId,
-        startedAt: match.startedAt,
-        ...(match.endedAt === undefined ? {} : { endedAt: match.endedAt }),
-        ...(match.mode === undefined ? {} : { mode: match.mode }),
-      })),
+      matches: yield* Effect.forEach(record.matches, (match) => matchView(match, link), { concurrency: 8 }),
       markers: record.markers.map((marker) => ({
         markerId: marker.markerId,
         at: marker.at,

@@ -7,7 +7,7 @@
  * A detector writes to the same streams by another road: a game module's
  * rules decide its events (`apps/server/src/detection`), not this file.
  */
-import { MatchCorrected, MatchEnded, MatchStarted, type Id } from "@smash-clips/core";
+import { MatchCorrected, MatchCutMade, MatchEnded, MatchStarted, timestamp, type Id } from "@smash-clips/core";
 import { accept, draft, notFound, reject, type Decision, type Fact, type Logic } from "./decision.ts";
 
 export type MatchState =
@@ -19,7 +19,9 @@ export type MatchCommand =
   | { readonly type: "start"; readonly matchId: Id; readonly sessionId: Id; readonly startedAt: number; readonly mode?: string | undefined }
   | { readonly type: "end"; readonly endedAt: number }
   /** "Fix this match". `fields` are checked by whoever knows what they mean: the core's by `matchRuns.ts`, a module's by the module. */
-  | { readonly type: "correct"; readonly correctedByUserId: string; readonly fields: Readonly<Record<string, unknown>> };
+  | { readonly type: "correct"; readonly correctedByUserId: string; readonly fields: Readonly<Record<string, unknown>> }
+  /** The match's workflow cut it into a file of its own (`from` and `to` on the session's timeline). */
+  | { readonly type: "recordCut"; readonly matchId: Id; readonly sessionId: Id; readonly file: string; readonly from: number; readonly to: number; readonly madeAt: Date };
 
 export const initial: MatchState = { status: "absent" };
 
@@ -54,6 +56,22 @@ export const decide = (state: MatchState, command: MatchCommand): Decision => {
   if (command.type === "correct") {
     if (Object.keys(command.fields).length === 0) return reject("the correction changes nothing");
     return accept({ definition: MatchCorrected, payload: { correctedByUserId: command.correctedByUserId, fields: command.fields } });
+  }
+  if (command.type === "recordCut") {
+    // A cut is of a whole match: one that is still being played has no end to cut to.
+    if (state.status !== "ended") return reject("the match has not ended");
+    if (!(command.from >= 0) || !(command.to > command.from)) return reject("the cut must hold some of the session's timeline");
+    if (command.file.length === 0) return reject("the cut has no file");
+    return accept(
+      draft(MatchCutMade, {
+        matchId: command.matchId,
+        sessionId: command.sessionId,
+        file: command.file,
+        from: command.from,
+        to: command.to,
+        madeAt: timestamp(command.madeAt),
+      }),
+    );
   }
   if (state.status === "ended") return reject("the match has already ended");
   // Written so that a NaN is rejected too.

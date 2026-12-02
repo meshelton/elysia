@@ -1,6 +1,7 @@
 import type { LiveStatus, Match } from "@smash-clips/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { run } from "../../api.ts";
+import { MatchCuts } from "../viewer/MatchCuts.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import { apiErrorMessage } from "./errors.ts";
 import { useNow } from "./hooks.ts";
@@ -29,6 +30,8 @@ export function LiveControls(props: {
   const [clipping, setClipping] = useState(false);
   // The match being played, and when this page learned of it.
   const [match, setMatch] = useState<{ value: Match; learnedAtMs: number }>();
+  // Every match of the night, for the ones that have been cut and can be played.
+  const [matches, setMatches] = useState<ReadonlyArray<Match>>([]);
   const [matchBusy, setMatchBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -53,7 +56,9 @@ export function LiveControls(props: {
       const before = matchChanges.current;
       try {
         const detail = await run((api) => api.sessions.get({ params: { sessionId } }));
-        if (!current || before !== matchChanges.current) return;
+        if (!current) return;
+        setMatches(detail.matches ?? []);
+        if (before !== matchChanges.current) return;
         const playing = matchInProgress(detail.matches);
         setMatch((known) =>
           playing === undefined
@@ -187,6 +192,8 @@ export function LiveControls(props: {
           </>
         )}
       </p>
+
+      <MatchCuts matches={matches} heading="Tonight's matches" />
 
       {/* One polite region that is always there, so screen readers announce what is put in it. */}
       <p role="status" className="live-done">

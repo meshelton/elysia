@@ -23,8 +23,11 @@
  *   encode-live     in:  sessionId, the range and the tracks of a `Live` source
  *                   out: the bucket key of the cut, or none
  *       Cuts the match from the live pieces into one file (the game's
- *       picture and every sound), minutes after the match ended instead of
- *       after the night. Done once per run. The run then goes on waiting for
+ *       picture and every sound), seconds after the match ended instead of
+ *       after the night, and records it (`MatchCutMade`), which is what the
+ *       room page and the session page show. Done once per run. While the
+ *       pieces do not cover the match yet, the looks come seconds apart
+ *       (`liveWaitSeconds`), not two minutes. The run then goes on waiting for
  *       the assembled session, and the steps below follow as they always did.
  *
  *   encode-range    in:  sessionId, from, to
@@ -55,14 +58,14 @@ import * as DurableClock from "effect/workflow/DurableClock";
 import * as Workflow from "effect/workflow/Workflow";
 import type { WorkflowEngine } from "effect/workflow/WorkflowEngine";
 import { ClipRenderWorkflow } from "../clipper/ClipRenderWorkflow.ts";
-import { ClipCommands, type ClipCommandsShape } from "../services/Commands.ts";
+import { ClipCommands, type ClipCommandsShape, MatchCommands, type MatchCommandsShape } from "../services/Commands.ts";
 import { cutLiveRange, readLiveTracks } from "../relay/liveCut.ts";
 import { liveSourceFor } from "../relay/livePieces.ts";
 import { Highlights, type HighlightsShape } from "../services/Highlights.ts";
 import { MediaStore, mediaKeys, type MediaStoreShape } from "../services/MediaStore.ts";
 import { ReadModels, type ReadModelsShape } from "../services/ReadModels.ts";
 import { Attempt, runKey, step, StepFailed } from "../workflows/steps.ts";
-import { highlightClips, matchClip, type PlannedClip, type TimeRange } from "./watchable.ts";
+import { cutRange, highlightClips, liveWaitSeconds, matchClip, type PlannedClip, type TimeRange } from "./watchable.ts";
 
 // ---------------------------------------------------------------------------
 // The workflow and what its steps store
@@ -87,7 +90,8 @@ const Source = Schema.Union([
     toMs: Schema.Number,
     tracks: Schema.Array(Schema.Struct({ trackId: Schema.String, media: Schema.Literals(["video", "audio"]) })),
   }),
-  Schema.Struct({ _tag: Schema.tag("NotYet") }),
+  /** `live`: the night is still going and its live pieces do not cover the match yet; the next look comes soon. */
+  Schema.Struct({ _tag: Schema.tag("NotYet"), live: Schema.optionalKey(Schema.Literal(true)) }),
   Schema.Struct({ _tag: Schema.tag("Gone") }),
 ]);
 
@@ -124,13 +128,15 @@ export interface MatchWatchableOptions {
 interface Parts {
   readonly readModels: ReadModelsShape;
   readonly commands: ClipCommandsShape;
+  /** Where the cut is recorded (`MatchCutMade`). */
+  readonly matches: MatchCommandsShape;
   readonly highlights: HighlightsShape;
   /** The bucket, for the live pieces. Only there when `livePieces` is on. */
   readonly media: MediaStoreShape | undefined;
 }
 
 const makeSteps = (parts: Parts, options: MatchWatchableOptions) => {
-  const { readModels, commands, highlights, media } = parts;
+  const { readModels, commands, matches, highlights, media } = parts;
 
   /** Asks for a clip under its planned id. One that already exists is the same clip: nothing to do. */
   const request = (matchId: Id, sessionId: Id, clip: PlannedClip) =>
@@ -187,7 +193,7 @@ const makeSteps = (parts: Parts, options: MatchWatchableOptions) => {
             nowMs: yield* Clock.currentTimeMillis,
             ...(options.livePiecesSettleMs === undefined ? {} : { settleMs: options.livePiecesSettleMs }),
           });
-          if (found._tag === "NotYet") return { _tag: "NotYet" as const };
+          if (found._tag === "NotYet") return { _tag: "NotYet" as const, live: true as const };
           // `Nothing`: no game picture in the range. Said as a cut of no tracks, so it is not looked for again.
           const tracks = found._tag === "Ready" ? found.tracks : [];
           return { _tag: "Live" as const, sessionId: session.id, fromMs, toMs, tracks };
@@ -211,7 +217,22 @@ const makeSteps = (parts: Parts, options: MatchWatchableOptions) => {
             outputKey: key,
             ...(options.tempRoot === undefined ? {} : { tempRoot: options.tempRoot }),
           });
-          return { key: made === undefined ? null : key };
+          if (made === undefined) return { key: null };
+          // Said where the site reads it, so the room page and the session page can play it. The same cut
+          // recorded again (the step done twice) is one fact.
+          const match = yield* readModels.getMatch(matchId);
+          const range = match === undefined ? undefined : cutRange(match);
+          if (range !== undefined) {
+            yield* matches
+              .recordCut(
+                matchId,
+                { sessionId: source.sessionId, file: key, ...range, madeAt: new Date(yield* Clock.currentTimeMillis) },
+                { cause: { _tag: "System" }, idempotencyKey: `match-cut:${matchId}:${source.fromMs}-${source.toMs}` },
+              )
+              // A match deleted or reopened meanwhile has no cut to show.
+              .pipe(Effect.catchTags({ Rejected: () => Effect.void, NotFound: () => Effect.void }));
+          }
+          return { key };
         }).pipe(Effect.annotateLogs({ matchId })),
       }),
 
@@ -257,7 +278,10 @@ const body = (steps: ReturnType<typeof makeSteps>, options: MatchWatchableOption
     // 1. Wait until the match's recordings are there. On the way, with the
     // relay recording, the match is cut from the live pieces as soon as they
     // cover it; that is done once, and the wait for the session goes on.
+    // While the night is on and its pieces do not cover the match yet, the
+    // looks come seconds apart at first (`liveWaitSeconds`).
     let live = options.livePieces === true;
+    let liveLooks = 0;
     let source = yield* steps.source(matchId, 1, live);
     for (let n = 1; source._tag === "NotYet" || source._tag === "Live"; n++) {
       if (source._tag === "Live") {
@@ -267,7 +291,8 @@ const body = (steps: ReturnType<typeof makeSteps>, options: MatchWatchableOption
       if (n >= maxLooks) {
         return yield* new StepFailed({ step: `source/${n}`, message: `the match's recordings were still not there after ${n} looks` });
       }
-      yield* DurableClock.sleep({ name: `source/${n}`, duration: Duration.seconds(waitSeconds) });
+      const wait = source._tag === "NotYet" && source.live === true ? liveWaitSeconds(liveLooks++, waitSeconds) : waitSeconds;
+      yield* DurableClock.sleep({ name: `source/${n}`, duration: Duration.seconds(wait) });
       source = yield* steps.source(matchId, n + 1, live);
     }
     if (source._tag === "Gone") return "skipped" as const;
@@ -289,12 +314,13 @@ const body = (steps: ReturnType<typeof makeSteps>, options: MatchWatchableOption
 /** Registers the workflow. Clip rendering must be registered in the same engine: its clips are rendered there. */
 export const matchWatchable = (
   options: MatchWatchableOptions = {},
-): Layer.Layer<never, never, ReadModels | ClipCommands | Highlights | WorkflowEngine> =>
+): Layer.Layer<never, never, ReadModels | ClipCommands | MatchCommands | Highlights | WorkflowEngine> =>
   Layer.unwrap(
     Effect.gen(function* () {
       const parts: Parts = {
         readModels: yield* ReadModels,
         commands: yield* ClipCommands,
+        matches: yield* MatchCommands,
         highlights: yield* Highlights,
         // Only asked for when it is used, so a server without the relay needs no bucket here.
         media: options.livePieces ? yield* Effect.serviceOption(MediaStore).pipe(Effect.map((found) => (found._tag === "Some" ? found.value : undefined))) : undefined,

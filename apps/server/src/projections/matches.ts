@@ -65,6 +65,10 @@ interface MatchRow {
   readonly started_at_seconds: number;
   readonly ended_at_seconds: number | null;
   readonly mode: string | null;
+  /** From `read_match_cuts` (`matchCuts.ts`); null when the match has no cut. */
+  readonly cut_file: string | null;
+  readonly cut_from_seconds: number | null;
+  readonly cut_to_seconds: number | null;
 }
 
 const toMatch = (row: MatchRow): MatchRecord => ({
@@ -74,6 +78,9 @@ const toMatch = (row: MatchRow): MatchRecord => ({
   startedAt: row.started_at_seconds,
   ...(row.ended_at_seconds === null ? {} : { endedAt: row.ended_at_seconds }),
   ...(row.mode === null ? {} : { mode: row.mode }),
+  ...(row.cut_file === null || row.cut_from_seconds === null || row.cut_to_seconds === null
+    ? {}
+    : { cut: { file: row.cut_file, from: row.cut_from_seconds, to: row.cut_to_seconds } }),
 });
 
 /**
@@ -82,8 +89,10 @@ const toMatch = (row: MatchRow): MatchRecord => ({
  * projection, and a match may be applied a moment before its session.
  */
 const selectMatches = (sql: SqlClient, where: { readonly sessionId: Id } | { readonly id: Id }) => sql<MatchRow>`
-  select m.id, m.session_id, m.started_at_seconds, m.ended_at_seconds, m.mode
+  select m.id, m.session_id, m.started_at_seconds, m.ended_at_seconds, m.mode,
+    c.file as cut_file, c.from_seconds as cut_from_seconds, c.to_seconds as cut_to_seconds
   from read_matches m
+  left join read_match_cuts c on c.match_id = m.id
   where ${"id" in where ? sql`m.id = ${where.id}` : sql`m.session_id = ${where.sessionId}`}
     and not exists (select 1 from read_sessions s where s.id = m.session_id and s.deleted)
   order by m.started_at_seconds, m.seq`;

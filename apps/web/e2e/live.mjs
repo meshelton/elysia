@@ -25,6 +25,13 @@ const password = option("password", "dev-admin-password");
 const seconds = Number(option("seconds", "40"));
 /** How many game feeds to publish (1 or 2). */
 const feeds = Number(option("feeds", "1"));
+/**
+ * `--match-cut`: the site runs the match workflow on the relay
+ * (`MATCH_WORKFLOW=on`, D46). The ended match must then be playable from the
+ * room page within a minute, and from the session page before the night is
+ * assembled.
+ */
+const matchCut = args.includes("--match-cut");
 const backend = wantedBackend(args);
 mkdirSync(shots, { recursive: true });
 
@@ -62,6 +69,7 @@ const api = (path) =>
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 let sessionId;
+let matchEndedAt = 0;
 try {
   await step("01-sign-in", async () => {
     await page.goto(`${site}/`);
@@ -120,8 +128,36 @@ try {
     await page.getByRole("button", { name: "Clip that!" }).click();
     await wait(5000);
     await page.getByRole("button", { name: "End match" }).click();
+    matchEndedAt = Date.now();
     await page.getByText("No match in progress").waitFor({ timeout: 15000 });
   });
+
+  /** Plays the first match's cut from a list of them, and says how its picture came out. */
+  const playCut = async (list) => {
+    await list.getByRole("button", { name: "Play Match 1" }).click();
+    const video = page.getByLabel("Match 1, cut during the night");
+    await video.waitFor({ timeout: 10000 });
+    await page.waitForFunction(
+      () => {
+        const v = [...document.querySelectorAll("video")].find((v) => v.getAttribute("aria-label") === "Match 1, cut during the night");
+        return v && v.videoWidth > 0 && v.currentTime > 1;
+      },
+      null,
+      { timeout: 30000 },
+    );
+    return video.evaluate((v) => `${v.videoWidth}x${v.videoHeight}, ${v.duration.toFixed(1)} s long, playing at ${v.currentTime.toFixed(1)} s`);
+  };
+
+  if (matchCut) {
+    await step("06b-match-cut-on-the-room-page", async () => {
+      const list = page.getByRole("region", { name: "Tonight's matches" });
+      await list.getByRole("button", { name: "Play Match 1" }).waitFor({ timeout: 60000 });
+      const seconds = ((Date.now() - matchEndedAt) / 1000).toFixed(1);
+      const played = await playCut(list);
+      await list.getByRole("button", { name: "Close Match 1" }).click();
+      return `playable ${seconds} s after End match: ${played}`;
+    });
+  }
 
   await step("07-record-a-while", async () => {
     await wait(Math.max(0, seconds - 20) * 1000);
@@ -134,6 +170,16 @@ try {
     await page.locator('[role=dialog], [role=alertdialog]').getByRole("button", { name: "Stop for the night" }).click();
     await page.getByText(/being put together/).waitFor({ timeout: 30000 });
   });
+
+  if (matchCut) {
+    await step("08b-match-cut-on-the-session-page", async () => {
+      await page.goto(`${site}/sessions/${sessionId}`);
+      const list = page.getByRole("region", { name: "Matches so far" });
+      await list.waitFor({ timeout: 15000 });
+      const status = (await api(`/api/sessions/${sessionId}`)).body?.status;
+      return `while the session is ${status}: ${await playCut(list)}`;
+    });
+  }
 
   await step("09-session-is-put-together", async () => {
     const started = Date.now();

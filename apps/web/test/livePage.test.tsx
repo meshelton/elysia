@@ -646,6 +646,25 @@ describe("matches", () => {
     expect(controls.getByRole("timer").textContent).toBe("1:05");
   });
 
+  it("lists the night's ended matches and plays one that has been cut, keeping its link while it plays", async () => {
+    api.live.status.mockResolvedValue({ available: true, session });
+    const cut = (url: string) => ({ ...match, id: "old", startedAt: 60, endedAt: 300, cut: { url, from: 60, to: 300 } });
+    api.sessions.get.mockResolvedValue({ matches: [cut("https://bucket.example/first.mp4?signed"), match] });
+    const { user } = await enter({ pollMs: 50 });
+    const list = within(await screen.findByRole("region", { name: "Tonight's matches" }));
+    expect(list.getByText(/Match 1 · 1:00 · 4:00/)).toBeTruthy();
+    // The match still being played is not in it.
+    expect(list.queryByText(/Match 2/)).toBeNull();
+    await user.click(list.getByRole("button", { name: "Play Match 1" }));
+    const video = screen.getByLabelText("Match 1, cut during the night");
+    expect(video.getAttribute("src")).toBe("https://bucket.example/first.mp4?signed");
+    // The page reads the session again, with a fresh link: the video playing keeps the one it started with.
+    const reads = api.sessions.get.mock.calls.length;
+    api.sessions.get.mockResolvedValue({ matches: [cut("https://bucket.example/fresh.mp4?signed"), match] });
+    await waitFor(() => expect(api.sessions.get.mock.calls.length).toBeGreaterThan(reads + 1));
+    expect(screen.getByLabelText("Match 1, cut during the night").getAttribute("src")).toBe("https://bucket.example/first.mp4?signed");
+  });
+
   it("says so when a match could not be started", async () => {
     api.live.startMatch.mockRejectedValue(new TypeError("Failed to fetch"));
     const { user } = await enter();

@@ -8,7 +8,7 @@
  */
 import * as Schema from "effect/Schema";
 import { Id } from "../ids.ts";
-import { Seconds } from "./common.ts";
+import { MediaKey, Seconds, Timestamp } from "./common.ts";
 import { defineEvent } from "./define.ts";
 
 /** Which detector pass an observation came from: `live`, then one id per offline run. */
@@ -93,6 +93,25 @@ export const MatchDetected = defineEvent("MatchDetected", {
   }),
 });
 
+/**
+ * The match was cut into a file of its own while its night was still going
+ * (with the relay, from its live pieces), so it can be watched before the
+ * night is assembled. A later cut of the same match replaces an earlier one.
+ * Written by the match's workflow (`MatchWatchable`), once per cut.
+ */
+export const MatchCutMade = defineEvent("MatchCutMade", {
+  schema: Schema.Struct({
+    matchId: Id,
+    sessionId: Id,
+    /** The cut's key in the media bucket. Never a link. */
+    file: MediaKey,
+    /** The stretch of the session's timeline the file holds, in seconds. */
+    from: Seconds,
+    to: Seconds,
+    madeAt: Timestamp,
+  }),
+});
+
 export const matchEvents = [
   MatchStarted,
   PlayerIdentified,
@@ -100,4 +119,5 @@ export const matchEvents = [
   MatchCorrected,
   DetectionRunSuperseded,
   MatchDetected,
+  MatchCutMade,
 ] as const;

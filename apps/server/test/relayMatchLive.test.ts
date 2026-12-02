@@ -21,7 +21,9 @@ import { EventStoreMigrations, EventStorePostgres } from "../src/eventstore/inde
 import { matchWatchable } from "../src/matches/MatchWatchableWorkflow.ts";
 import { readModelsPostgres } from "../src/projections/index.ts";
 import { LIVE_CUT_FRAME } from "../src/relay/livePieces.ts";
+import { matchView } from "../src/http/views.ts";
 import { MatchCommands, SessionCommands } from "../src/services/Commands.ts";
+import { ReadModels } from "../src/services/ReadModels.ts";
 import { Highlights } from "../src/services/Highlights.ts";
 import { MediaStore, mediaKeys } from "../src/services/MediaStore.ts";
 import { makeMediaStoreLocal } from "../src/testing/MediaStoreLocal.ts";
@@ -156,6 +158,25 @@ describe("a match during a night on the relay", () => {
     expect(sameColour(await centre(88), timelineColours[5]!)).toBe(true);
     expect(toneLevel(await samples(output), 880, 0.2, 2.8)).toBeGreaterThan(0.07);
 
+    // The cut is a fact the site reads: the match carries it, and its view a link to it.
+    const recorded = await server.run(
+      Effect.gen(function* () {
+        const readModels = yield* ReadModels;
+        for (let tries = 0; tries < 100; tries++) {
+          yield* readModels.caughtUp;
+          const match = yield* readModels.getMatch(matchId);
+          if (match?.cut) return match;
+          yield* Effect.sleep("20 millis");
+        }
+        return yield* readModels.getMatch(matchId);
+      }),
+    );
+    expect(recorded?.cut).toEqual({ file: mediaKeys.liveMatch(sessionId, matchId), from: 2.5, to: 5.5 });
+    const view = await Effect.runPromise(matchView(recorded!, (key) => Effect.succeed(`https://bucket.example/${key}?signed`)));
+    expect(view.cut).toEqual({ url: `https://bucket.example/${mediaKeys.liveMatch(sessionId, matchId)}?signed`, from: 2.5, to: 5.5 });
+    const session = await server.run(Effect.flatMap(ReadModels, (readModels) => readModels.getSession(sessionId)));
+    expect(session?.matches.map((match) => match.cut?.file)).toEqual([mediaKeys.liveMatch(sessionId, matchId)]);
+
     // What the run stored is a key and track ids: no path into the bucket, which is what a link is here.
     const stored = await everythingStored(server.databaseUrl);
     expect(stored).toContain(mediaKeys.liveMatch(sessionId, matchId));
@@ -176,6 +197,9 @@ describe("a match during a night on the relay", () => {
     await eventually(async () => (await everythingStored(withPieces.databaseUrl)).includes("encode-live"), "the match to be looked at");
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(existsSync(join(withPieces.bucket, soundOnly.key))).toBe(false);
+    // And nothing is said of a cut that was not made.
+    const uncut = await withPieces.run(Effect.flatMap(ReadModels, (readModels) => Effect.andThen(readModels.caughtUp, readModels.getMatch(soundOnly.matchId))));
+    expect(uncut?.cut).toBeUndefined();
 
     // With LiveKit recording, the pieces are never looked at: the run only waits for the session.
     const without = startServer({ livePieces: false });
