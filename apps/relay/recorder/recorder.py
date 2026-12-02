@@ -63,21 +63,28 @@ def describe(kind, port, payload_type, prefix, endpoint):
     """The gst-launch description of one track's pipeline."""
     if kind == "video":
         caps = f"application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload={payload_type}"
-        depay = "rtph264depay ! h264parse ! h264timestamper"
+        # avc3: parameter sets stay in the stream, so a resolution change does not end the file.
+        depay = "rtph264depay ! h264parse name=parse config-interval=-1 ! video/x-h264,stream-format=avc3 ! h264timestamper"
     else:
         caps = f"application/x-rtp,media=audio,clock-rate=48000,encoding-name=OPUS,payload={payload_type}"
         depay = "rtpopusdepay ! opusparse"
     return (
         f'udpsrc address=127.0.0.1 port={port} caps="{caps}" '
-        f"! rtpjitterbuffer name=jitter latency={JITTER_MS} do-lost=true "
+        f"! rtpjitterbuffer name=jitter latency={JITTER_MS} "
         f"! {depay} "
         f"! isofmp4mux name=mux fragment-duration={FRAGMENT_NS} "
-        f"! awss3putobjectsink name=sink next-file=next-buffer sync=false async=false "
+        f"! awss3putobjectsink name=sink next-file=next-key-frame min-keyframe-distance=0 sync=false async=false "
         f'endpoint-uri="{endpoint}" force-path-style=true region={S3["region"]} bucket={S3["bucket"]} '
         f'access-key={S3["access"]} secret-access-key={S3["secret"]} key="{prefix}/%05d.m4s" '
         f"request-timeout=10000 retry-attempts=3 "
         f"udpsrc address=127.0.0.1 port={port + 1} ! jitter.sink_rtcp"
     )
+
+
+def stamp_decode_time(_pad, info):
+    buffer = info.get_buffer()
+    buffer.dts = buffer.pts
+    return Gst.PadProbeReturn.OK
 
 
 def add(command):
@@ -105,7 +112,7 @@ def add(command):
             event="piece",
             id=track_id,
             n=state["pieces"],
-            init=bool(first.get_flags() & Gst.BufferFlags.HEADER),
+            init=bool(first.get_flags() & Gst.BufferFlags.DISCONT) and bool(first.get_flags() & Gst.BufferFlags.HEADER),
             pts=first.pts if first.pts != Gst.CLOCK_TIME_NONE else None,
             duration=sum(b.duration for b in buffers if b.duration != Gst.CLOCK_TIME_NONE),
             bytes=sum(b.get_size() for b in buffers),
@@ -113,6 +120,11 @@ def add(command):
         )
         state["pieces"] += 1
         return Gst.PadProbeReturn.OK
+
+    # The muxer needs a decode time on every frame and the parser gives none.
+    # WebRTC video has no B-frames, so decode time is presentation time.
+    # (GStreamer's h264timestamper does this too, but in 1.28.9 it jumps 1000
+    # hours ahead when the resolution changes, and the muxer then stops.)
 
     pipeline.get_by_name("mux").get_static_pad("src").add_probe(
         Gst.PadProbeType.BUFFER | Gst.PadProbeType.BUFFER_LIST, on_piece
@@ -122,7 +134,9 @@ def add(command):
         if tracks.get(track_id) is not state:
             return
         if message.type == Gst.MessageType.EOS:
-            finish(track_id, "finished")
+            # End-of-stream that nobody asked for means an element gave up (the
+            # muxer does on a change of resolution); the relay starts a new part.
+            finish(track_id, "finished" if state.get("removing") else "error: the pipeline stopped by itself")
         elif message.type == Gst.MessageType.ERROR:
             error, debug = message.parse_error()
             finish(track_id, f"error: {error.message} ({(debug or '').splitlines()[0] if debug else ''})")
@@ -137,6 +151,7 @@ def remove(track_id, _reason="removed"):
     """Ends a track cleanly: end-of-stream makes the muxer write its last piece."""
     state = tracks.get(track_id)
     if state:
+        state["removing"] = True
         state["pipeline"].send_event(Gst.Event.new_eos())
 
 

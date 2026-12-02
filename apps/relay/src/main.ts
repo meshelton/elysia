@@ -52,6 +52,12 @@ const MEDIA_CODECS: types.RouterRtpCodecCapability[] = [
   h264("64001f"),
 ];
 
+// A copy of a track sent to another process on this machine. mediasoup would
+// otherwise estimate the "link" (default on, starting at 600 kbit/s), hear no
+// feedback from GStreamer, and step a simulcast camera down to its smallest
+// layer and then to nothing.
+const LOCAL_COPY: types.PlainTransportOptions = { listenInfo: { protocol: "udp", ip: "127.0.0.1" }, rtcpMux: false, comedia: false, enableBwe: false };
+
 type Track = {
   id: string; // the producer's id
   peer: string;
@@ -153,6 +159,17 @@ const onProducer = async (room: Room, peer: string, producer: types.Producer, so
   room.tracks.set(track.id, track);
   console.log(`track started: ${room.name} ${peer} ${source} ${track.kind} "${label}" ${producer.type}`);
 
+  // For debugging keyframes: RELAY_TRACE=1 logs every keyframe and keyframe request of a camera.
+  if (process.env["RELAY_TRACE"] && track.kind === "video") {
+    await producer.enableTraceEvent(["keyframe", "pli", "sr"]);
+    const t0 = Date.now();
+    producer.on("trace", (trace) => {
+      if (trace.type === "sr") return;
+      const info = trace.info as { rid?: string; ssrc?: number };
+      console.log(`trace ${peer} +${((Date.now() - t0) / 1000).toFixed(1)}s ${trace.type} ${info.rid ?? info.ssrc ?? ""}`);
+    });
+  }
+
   // (2) The packet log: tap the track inside this process.
   if (room.log) {
     const log = room.log;
@@ -169,7 +186,7 @@ const onProducer = async (room: Room, peer: string, producer: types.Producer, so
     });
     // The publisher's RTCP sender reports say what its clock read at an RTP
     // timestamp. mediasoup does not forward RTCP, but it reports each one.
-    await producer.enableTraceEvent(["sr"]);
+    if (!process.env["RELAY_TRACE"]) await producer.enableTraceEvent(["sr"]);
     producer.on("trace", (trace) => {
       if (trace.type !== "sr") return;
       const info = trace.info as { ssrc: number; ntpSec: number; ntpFrac: number; rtpTs: number; packetCount: number; octetCount: number };
@@ -183,7 +200,7 @@ const onProducer = async (room: Room, peer: string, producer: types.Producer, so
 
   // (1) The live recorder: mediasoup sends this track's RTP to the recorder's port.
   if (liveRecorder) {
-    const plain = await room.router.createPlainTransport({ listenInfo: { protocol: "udp", ip: "127.0.0.1" }, rtcpMux: false, comedia: false });
+    const plain = await room.router.createPlainTransport(LOCAL_COPY);
     await plain.connect({ ip: "127.0.0.1", port: track.livePort, rtcpPort: track.livePort + 1 });
     const liveConsumer = await plain.consume({ producerId: producer.id, rtpCapabilities: room.router.rtpCapabilities, paused: true });
     liveRecorder.add({
@@ -201,7 +218,10 @@ const onProducer = async (room: Room, peer: string, producer: types.Producer, so
     // A piece of the recording can only start on a keyframe. OBS sends one every
     // second or two; a browser sends one only when asked, so ask.
     if (track.kind === "video" && KEYFRAME_EVERY_MS > 0 && source !== "game") {
-      const timer = setInterval(() => void liveConsumer.requestKeyFrame().catch(() => {}), KEYFRAME_EVERY_MS);
+      const timer = setInterval(() => {
+        if (process.env["RELAY_TRACE"]) console.log(`trace ${peer} asking for a keyframe; consumer closed=${liveConsumer.closed} paused=${liveConsumer.paused} layers=${JSON.stringify(liveConsumer.currentLayers)}`);
+        void liveConsumer.requestKeyFrame().catch((error) => console.error("keyframe request failed:", error));
+      }, KEYFRAME_EVERY_MS);
       track.closers.push(() => clearInterval(timer));
     }
     track.closers.push(() => {
@@ -369,7 +389,7 @@ const handle = async (request: IncomingMessage, response: ServerResponse) => {
     // A second, live reader of one track in another process (the detector's stand-in):
     // mediasoup sends a copy of the track to a local UDP port.
     if (method === "POST" && what === "taps") {
-      const plain = await room.router.createPlainTransport({ listenInfo: { protocol: "udp", ip: "127.0.0.1" }, rtcpMux: false, comedia: false });
+      const plain = await room.router.createPlainTransport(LOCAL_COPY);
       await plain.connect({ ip: "127.0.0.1", port: body.port, rtcpPort: body.port + 1 });
       const consumer = await plain.consume({ producerId: body.producerId, rtpCapabilities: room.router.rtpCapabilities });
       if (body.keyframeEveryMs) {

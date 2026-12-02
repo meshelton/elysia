@@ -6,7 +6,7 @@
 // track's packets in sending order and stamp them with times derived from
 // their RTP timestamps (src/packets.ts). GStreamer does the rest: `pcapparse`
 // reads the result, `rtph264depay`/`rtpopusdepay` take the media out of RTP,
-// and `mp4mux` writes the file. With --keep-order the packets are handed over
+// and `isofmp4mux` writes the file. With --keep-order the packets are handed over
 // exactly as logged and GStreamer's `rtpjitterbuffer` is asked to sort them;
 // docs/spikes/mediasoup-relay.md says why that is not the default.
 //
@@ -40,6 +40,7 @@ type Manifest = {
   codec: { clockRate: number };
   logged?: { payloadType: number };
   startedAtMicros?: number;
+  simulcastLayers: number;
 };
 
 const pcapOf = (records: { timeMicros: number; port: number; payload: Uint8Array }[]): Buffer => {
@@ -72,7 +73,9 @@ for (const manifest of manifests) {
   const clockRate = manifest.codec.clockRate;
   const name = `${manifest.peer}-${manifest.source}-${manifest.id.slice(0, 4)}`.replace(/[^\w-]/g, "_");
   const zeroOnRelay = timestampZeroOnRelayClock(packets, clockRate);
-  const zeroOnPublisher = timestampZeroOnPublisherClock(senderReports(mine), packets, clockRate);
+  // A simulcast camera's sender reports are per layer, in each layer's own
+  // timestamps, while mediasoup hands us one stitched stream: not comparable.
+  const zeroOnPublisher = manifest.simulcastLayers === 1 ? timestampZeroOnPublisherClock(senderReports(mine), packets, clockRate) : undefined;
   const firstTimestamp = packets[0]!.timestamp;
 
   // Ordered, and timed by the sender's RTP clock placed on the relay's clock.
@@ -84,11 +87,14 @@ for (const manifest of manifests) {
     manifest.kind === "video"
       ? `application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload=${manifest.logged?.payloadType}`
       : `application/x-rtp,media=audio,clock-rate=48000,encoding-name=OPUS,payload=${manifest.logged?.payloadType}`;
-  const depay = manifest.kind === "video" ? "rtph264depay ! h264parse ! h264timestamper" : "rtpopusdepay ! opusparse";
+  // avc3 keeps the H.264 parameter sets in the stream, so a camera that changes
+  // resolution part-way (browsers do, and simulcast starts small) stays one file.
+  const depay =
+    manifest.kind === "video" ? "rtph264depay ! h264parse config-interval=-1 ! video/x-h264,stream-format=avc3 ! h264timestamper" : "rtpopusdepay ! opusparse";
   // The jitter buffer is needed even for packets already in order: it is what
   // gives each buffer its timestamp from the RTP timestamp (mode=none: from that
   // alone, not from arrival times). Without it the muxer refuses the stream.
-  const pipeline = `filesrc location=/work/${input} ! pcapparse dst-port=${manifest.logPort} caps="${caps}" ! rtpjitterbuffer mode=none latency=1000 ! ${depay} ! mp4mux ! filesink location=/work/${name}.mp4`;
+  const pipeline = `filesrc location=/work/${input} ! pcapparse dst-port=${manifest.logPort} caps="${caps}" ! rtpjitterbuffer mode=none latency=1000 ! ${depay} ! isofmp4mux fragment-duration=2000000000 ! filesink location=/work/${name}.mp4`;
   execFileSync("docker", ["--context", "default", "run", "--rm", "-u", `${process.getuid!()}:${process.getgid!()}`, "-v", `${out}:/work`, GST_IMAGE, "bash", "-c", `gst-launch-1.0 -q ${pipeline}`], { stdio: ["ignore", "inherit", "inherit"] });
 
   const result = {

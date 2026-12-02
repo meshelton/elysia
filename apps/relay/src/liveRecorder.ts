@@ -22,6 +22,13 @@ export type RecorderTrack = {
 /** One piece of a track in storage, as listed in the track's index. Times are Unix nanoseconds. */
 export type Piece = { key: string; init: boolean; pts: number | null; duration: number; bytes: number };
 
+/**
+ * The muxer's buffers are stamped 1000 hours ahead of the pipeline's time (the
+ * H.264 timestamper adds that so decode times can never be negative); the MP4
+ * pieces themselves carry the true time. Take it off for the index.
+ */
+const MUXER_OFFSET_NS = 1000 * 3600 * 1e9;
+
 type Live = { track: RecorderTrack; part: number; pieces: Piece[]; dirty: boolean };
 
 export class LiveRecorder {
@@ -83,9 +90,12 @@ export class LiveRecorder {
       if (!entry) return;
       const n = event["n"] as number;
       entry.pieces.push({
-        key: `${entry.track.prefix}/${entry.part}/${String(n).padStart(5, "0")}.m4s`,
+        // Object 00000 is the init piece alone. Piece n of the muxer is object
+        // n + 1, which the S3 sink writes with the init piece in front, so every
+        // object plays by itself.
+        key: `${entry.track.prefix}/${entry.part}/${String(n + 1).padStart(5, "0")}.m4s`,
         init: event["init"] as boolean,
-        pts: event["pts"] as number | null,
+        pts: event["pts"] === null ? null : (event["pts"] as number) - MUXER_OFFSET_NS,
         duration: event["duration"] as number,
         bytes: event["bytes"] as number,
       });

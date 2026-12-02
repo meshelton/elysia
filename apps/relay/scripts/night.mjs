@@ -10,6 +10,8 @@
 //   --leave-at 30        the last person's browser is killed after 30 s (no goodbye)
 //   --no-watch           nobody watches (to separate the cost of forwarding)
 //   --keep-open          do not close the room at the end (for crash tests)
+//   --camera-file f      an .mjpeg or .y4m file as every camera's picture, instead of
+//                        Chromium's test pattern (which compresses to almost nothing)
 import { execFileSync, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { chromium } from "playwright-core";
@@ -61,11 +63,33 @@ console.log(`room ${room}; pids`, pids);
 
 const browsers = [];
 const pages = [];
+const publishers = [];
+// Whatever happens, leave no browser or ffmpeg behind.
+const cleanUp = () => {
+  for (const child of publishers) child.kill("SIGKILL");
+  for (const browser of browsers) browser.process()?.kill("SIGKILL");
+};
+process.on("uncaughtException", (error) => {
+  console.error(error);
+  cleanUp();
+  process.exit(1);
+});
+process.on("unhandledRejection", (error) => {
+  console.error(error);
+  cleanUp();
+  process.exit(1);
+});
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => (cleanUp(), process.exit(1)));
 for (let i = 0; i < people; i++) {
   // A browser per person, so one can be killed without the others noticing.
   const browser = await chromium.launch({
     executablePath: "/usr/bin/chromium",
-    args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", "--autoplay-policy=no-user-gesture-required"],
+    args: [
+      "--use-fake-device-for-media-stream",
+      "--use-fake-ui-for-media-stream",
+      "--autoplay-policy=no-user-gesture-required",
+      ...(arg("camera-file") ? [`--use-file-for-fake-video-capture=${arg("camera-file")}`] : []),
+    ],
   });
   browsers.push(browser);
   const page = await browser.newPage();
@@ -77,13 +101,12 @@ for (let i = 0; i < people; i++) {
   pages.push(page);
 }
 
-const publishers = [];
 for (let i = 0; i < feeds; i++) {
   if (!game) throw new Error("--game <file> is needed for game feeds");
   const child = spawn(
     "ffmpeg",
     ["-v", "error", "-re", "-readrate_initial_burst", "0.01", "-stream_loop", "-1", "-i", game, "-c", "copy", "-f", "whip", "-authorization", TOKEN, `${RELAY}/whip/${room}?peer=obs${i + 1}&label=Switch${i + 1}`],
-    { stdio: ["ignore", "inherit", "inherit"] },
+    { stdio: ["ignore", "ignore", "inherit"] },
   );
   publishers.push(child);
 }
