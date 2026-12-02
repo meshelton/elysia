@@ -31,6 +31,25 @@ it("reads its settings, and names a missing one without printing any value", () 
   expect(() => readConfig({ ...env, PORT: "abc" })).toThrow(/PORT/);
 });
 
+it("reads the clip renderer's address and token together, or neither", () => {
+  expect(readConfig(env).renderer).toBeUndefined();
+  expect(readConfig({ ...env, RENDERER_URL: "https://abc.mkc1.microvm.ondigitalocean.com/", RENDERER_TOKEN: "t" }).renderer).toEqual({
+    url: "https://abc.mkc1.microvm.ondigitalocean.com",
+    token: "t",
+  });
+  expect(readConfig({ ...env, RENDERER_URL: "http://127.0.0.1:8090", RENDERER_TOKEN: "t" }).renderer?.url).toBe("http://127.0.0.1:8090");
+  // An empty value is the same as none: a deploy without the renderer may still set the names.
+  expect(readConfig({ ...env, RENDERER_URL: "", RENDERER_TOKEN: "" }).renderer).toBeUndefined();
+  expect(() => readConfig({ ...env, RENDERER_URL: "https://x" })).toThrow(/both RENDERER_URL and RENDERER_TOKEN/);
+  expect(() => readConfig({ ...env, RENDERER_TOKEN: "secret-token" })).toThrow(/both RENDERER_URL and RENDERER_TOKEN/);
+  for (const url of ["renderer.example.com", "ftp://x", "https://x/render", "https://x?token=secret-token"]) {
+    const attempt = () => readConfig({ ...env, RENDERER_URL: url, RENDERER_TOKEN: "secret-token" });
+    expect(attempt).toThrow(/RENDERER_URL must be an http\(s\) address with no path/);
+    // The message names the variable and never a value.
+    expect(attempt).not.toThrow(/secret-token/);
+  }
+});
+
 it("reads the live room's settings: none, keys only (media server off), or all", () => {
   expect(readConfig(env).liveKit).toBeUndefined();
   const keys = { LIVEKIT_API_KEY: "APIx", LIVEKIT_API_SECRET: "s" };

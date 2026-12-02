@@ -11,6 +11,8 @@
  *   also what `MediaStoreLocal` does.
  * - Links are presigned GET requests. The signature does not cover a `Range`
  *   header, so browsers and ffmpeg can read byte ranges through them.
+ * - `uploadUrlFor` makes a presigned PUT: whoever holds the link can write
+ *   that one object until it expires, and nothing else.
  * - `putFile` reads the file as a stream and uploads it in parts, so a
  *   multi-gigabyte recording never sits in memory.
  * - Addressing is path-style (`https://endpoint/bucket/key`), which the S3
@@ -139,6 +141,21 @@ export const makeMediaStoreS3 = (config: MediaStoreS3Config): Effect.Effect<Medi
         }),
       );
 
+    const uploadUrlFor: MediaStoreShape["uploadUrlFor"] = (key, options) =>
+      run(
+        `upload link for ${key}`,
+        Effect.gen(function* () {
+          // A presigned PUT. The content type is signed in, so the uploader
+          // must send exactly it; the body's length is whatever is sent.
+          const signed = yield* presignRequest(
+            S3.putObject,
+            { Bucket, Key: key, ...(options?.contentType === undefined ? {} : { ContentType: options.contentType }) },
+            { expiresIn: options?.expiresInSeconds ?? DEFAULT_LINK_SECONDS },
+          );
+          return { url: signed.url, headers: signed.headers };
+        }),
+      );
+
     const putFile: MediaStoreShape["putFile"] = (key, path, options) =>
       run(
         `upload ${path} to ${key}`,
@@ -198,7 +215,7 @@ export const makeMediaStoreS3 = (config: MediaStoreS3Config): Effect.Effect<Medi
             }),
           );
 
-    return { urlFor, putFile, list, deletePrefix };
+    return { urlFor, uploadUrlFor, putFile, list, deletePrefix };
   });
 
 /** The `MediaStore` on one bucket, reached with one access key. */

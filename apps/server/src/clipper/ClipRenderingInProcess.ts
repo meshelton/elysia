@@ -1,12 +1,17 @@
 /**
  * Renders clips inside the server process, each in a background fiber.
  * Tests and local development use this, and it is the fallback in production
- * (DECISIONS.md D22). `start` returns at once; the outcome is recorded later
- * with `ClipCommands.complete` or `ClipCommands.fail`.
+ * (DECISIONS.md D22, D33). `start` returns at once; the outcome is recorded
+ * later with `ClipCommands.complete` or `ClipCommands.fail`.
  *
  * The decisions (which tracks, which file name, what to tell the user when
  * it goes wrong) are the plain functions at the top. The Effect code below
  * them only fetches, runs and records.
+ *
+ * Everything around the encoding itself (finding the clip, taking turns,
+ * recording the outcome, picking up after a restart) is `makeClipRendering`,
+ * which the remote renderer (`ClipRenderingRemote.ts`) uses too. The two
+ * differ only in the step that turns a clip into an uploaded file.
  */
 import { Id, type AssembledTrack, type ClipLayout } from "@smash-clips/core";
 import * as Cause from "effect/Cause";
@@ -16,14 +21,23 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Clipper, ClipRendering, type RenderRequest } from "../services/Clipper.ts";
-import { ClipCommands, type CommandContext } from "../services/Commands.ts";
-import { MediaStore, mediaKeys } from "../services/MediaStore.ts";
-import { ReadModels, type ClipRecord } from "../services/ReadModels.ts";
+import {
+  Clipper,
+  ClipRendering,
+  type ClipperShape,
+  type ClipRenderError,
+  type ClipRenderingShape,
+  type RenderRequest,
+  type RenderResult,
+} from "../services/Clipper.ts";
+import { ClipCommands, type ClipCommandsShape, type CommandContext } from "../services/Commands.ts";
+import { MediaStore, mediaKeys, type MediaStoreError, type MediaStoreShape } from "../services/MediaStore.ts";
+import { ReadModels, type ClipRecord, type ReadModelsShape } from "../services/ReadModels.ts";
 
 // ---------------------------------------------------------------------------
 // Plain logic
@@ -104,7 +118,7 @@ export const toRenderRequest = (
 };
 
 /** A failure with a reason that is already fit to show. */
-class CannotRender extends Schema.TaggedError<CannotRender>()("CannotRender", { reason: Schema.String }) {}
+export class CannotRender extends Schema.TaggedError<CannotRender>()("CannotRender", { reason: Schema.String }) {}
 
 const MAX_REASON = 300;
 
@@ -156,11 +170,36 @@ export const renderTimeLimit = (clipSeconds: number): Duration.Duration =>
 // Wiring
 // ---------------------------------------------------------------------------
 
-export interface ClipRenderingInProcessOptions {
-  /** How many clips encode at once; the rest wait their turn. Default 1, as on the current site. */
+/** Every track a clip reads from, each once (the game track is often both picture and sound). */
+export const tracksUsed = (chosen: ChosenTracks): ReadonlyArray<AssembledTrack> => [
+  ...new Map(
+    [...(chosen.game ? [chosen.game] : []), ...chosen.cams.map((cam) => cam.track), ...chosen.audio].map(
+      (track) => [track.trackId, track] as const,
+    ),
+  ).values(),
+];
+
+/** A clip whose turn has come: what to cut, from which tracks, and where the file goes. */
+export interface ClipToProduce {
+  readonly clip: ClipRecord;
+  readonly chosen: ChosenTracks;
+  /** The bucket key the finished MP4 must end up under. */
+  readonly key: string;
+}
+
+/**
+ * Turns a clip into a file in the bucket under `key`, and reports what the
+ * file is. It runs while the clip holds its turn, signs whatever links it
+ * needs then (they expire, and a clip can wait a long time in the queue), and
+ * sets its own time limit.
+ */
+export type ProduceClip = (
+  job: ClipToProduce,
+) => Effect.Effect<RenderResult, CannotRender | ClipRenderError | MediaStoreError>;
+
+export interface ClipRenderingOptions {
+  /** How many clips are produced at once; the rest wait their turn. Default 1, as on the current site. */
   readonly concurrency?: number;
-  /** Where temporary files go. Default: the system's temporary directory. */
-  readonly tempRoot?: string;
   /**
    * Read models trail the event log by a moment, and `start` is called right
    * after the request is recorded. So a clip that is not there yet is looked
@@ -170,27 +209,67 @@ export interface ClipRenderingInProcessOptions {
   readonly lookupDelay?: Duration.Input;
 }
 
+export interface ClipRenderingInProcessOptions extends ClipRenderingOptions {
+  /** Where temporary files go. Default: the system's temporary directory. */
+  readonly tempRoot?: string;
+}
+
 const system = (clipId: string, step: string): CommandContext => ({
   cause: { _tag: "System" },
   // A second render of the same clip must not record a second outcome.
   idempotencyKey: `clip-rendering:${clipId}:${step}`,
 });
 
-export const makeClipRenderingInProcess = (
-  options: ClipRenderingInProcessOptions = {},
-): Layer.Layer<ClipRendering, never, ReadModels | MediaStore | Clipper | ClipCommands> =>
-  Layer.effect(
-    ClipRendering,
+/**
+ * Produces a clip in this process: sign the originals' links, run ffmpeg into
+ * a temporary file, upload it. The temporary file goes whatever happens.
+ */
+export const produceInProcess =
+  (media: MediaStoreShape, clipper: ClipperShape, tempRoot: string = tmpdir()): ProduceClip =>
+  ({ clip, chosen, key }) =>
+    Effect.acquireUseRelease(
+      Effect.promise(() => mkdtemp(join(tempRoot, "clip-"))),
+      (directory) =>
+        Effect.gen(function* () {
+          const sources = new Map<string, string>();
+          for (const track of tracksUsed(chosen)) sources.set(track.trackId, yield* media.urlFor(track.original));
+          const outputPath = join(directory, "clip.mp4");
+          const request = toRenderRequest(clip, chosen, (track) => sources.get(track.trackId)!, outputPath);
+          const result = yield* clipper.render(request);
+          yield* media.putFile(key, outputPath, { contentType: "video/mp4" });
+          return result;
+        }),
+      (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
+    ).pipe(
+      Effect.timeoutOrElse({
+        duration: renderTimeLimit(clip.end - clip.start),
+        orElse: () => Effect.fail(new CannotRender({ reason: TOOK_TOO_LONG })),
+      }),
+    );
+
+/** The reason recorded when a render runs past `renderTimeLimit`. */
+export const TOOK_TOO_LONG = "rendering took too long and was stopped";
+
+/**
+ * Clip rendering around a `produce` step: find the clip, wait for a turn,
+ * produce the file, record the outcome. Must be run inside the layer that
+ * owns the renders (its scope is where their fibers live).
+ */
+export const makeClipRendering = (
+  parts: {
+    readonly readModels: ReadModelsShape;
+    readonly media: MediaStoreShape;
+    readonly commands: ClipCommandsShape;
+    readonly produce: ProduceClip;
+  },
+  options: ClipRenderingOptions = {},
+): Effect.Effect<ClipRenderingShape, never, Scope.Scope> =>
     Effect.gen(function* () {
-      const readModels = yield* ReadModels;
-      const media = yield* MediaStore;
-      const clipper = yield* Clipper;
-      const commands = yield* ClipCommands;
+      const { readModels, media, commands, produce } = parts;
       // Renders belong to the layer, not to the request that started them:
       // they outlive the request, and stop when the server shuts down.
       const scope = yield* Effect.scope;
       const slots = yield* Semaphore.make(Math.max(1, options.concurrency ?? 1));
-      const tempRoot = options.tempRoot ?? tmpdir();
       const lookupAttempts = Math.max(1, options.lookupAttempts ?? 20);
       const lookupDelay = options.lookupDelay ?? Duration.millis(100);
 
@@ -214,32 +293,9 @@ export const makeClipRenderingInProcess = (
           const chosen = chooseTracks(clip.layout, session.tracks);
           if (typeof chosen === "string") return yield* new CannotRender({ reason: chosen });
 
-          const used = new Set([...(chosen.game ? [chosen.game] : []), ...chosen.cams.map((cam) => cam.track), ...chosen.audio]);
-
           const key = mediaKeys.clip(clipId, fileNameFor(clip.title));
-          const rendered = yield* Effect.acquireUseRelease(
-            Effect.promise(() => mkdtemp(join(tempRoot, "clip-"))),
-            (directory) =>
-              Effect.gen(function* () {
-                // Links are made here, once it is this clip's turn: they
-                // expire, and a clip can wait a long time in the queue.
-                const sources = new Map<string, string>();
-                for (const track of used) sources.set(track.trackId, yield* media.urlFor(track.original));
-                const outputPath = join(directory, "clip.mp4");
-                const request = toRenderRequest(clip, chosen, (track) => sources.get(track.trackId)!, outputPath);
-                const result = yield* clipper.render(request);
-                yield* media.putFile(key, outputPath, { contentType: "video/mp4" });
-                return result;
-              }),
-            // Whatever happened, the temporary file goes.
-            (directory) => Effect.promise(() => rm(directory, { recursive: true, force: true })),
-          ).pipe(
-            Effect.timeoutOrElse({
-              duration: renderTimeLimit(clip.end - clip.start),
-              orElse: () => Effect.fail(new CannotRender({ reason: "rendering took too long and was stopped" })),
-            }),
-            Semaphore.withPermit(slots),
-          );
+          // Nothing is signed or started until it is this clip's turn.
+          const rendered = yield* Effect.suspend(() => produce({ clip, chosen, key })).pipe(Semaphore.withPermit(slots));
 
           yield* commands.complete(
             clipId,
@@ -274,7 +330,7 @@ export const makeClipRenderingInProcess = (
           Effect.annotateLogs({ clipId }),
         );
 
-      return {
+      const rendering: ClipRenderingShape = {
         // After a crash or a hard stop, clips whose render died with the
         // process are still "rendering". Render them again: the outcome is
         // recorded under the same key, so one that had in fact finished is
@@ -292,6 +348,23 @@ export const makeClipRenderingInProcess = (
             ? Effect.asVoid(Effect.forkIn(job(clipId), scope))
             : Effect.logError(`cannot render a clip with the malformed id ${JSON.stringify(clipId)}`),
       };
+      return rendering;
+    });
+
+export const makeClipRenderingInProcess = (
+  options: ClipRenderingInProcessOptions = {},
+): Layer.Layer<ClipRendering, never, ReadModels | MediaStore | Clipper | ClipCommands> =>
+  Layer.effect(
+    ClipRendering,
+    Effect.gen(function* () {
+      const readModels = yield* ReadModels;
+      const media = yield* MediaStore;
+      const clipper = yield* Clipper;
+      const commands = yield* ClipCommands;
+      return yield* makeClipRendering(
+        { readModels, media, commands, produce: produceInProcess(media, clipper, options.tempRoot) },
+        options,
+      );
     }),
   );
 

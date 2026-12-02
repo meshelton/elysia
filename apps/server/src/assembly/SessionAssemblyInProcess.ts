@@ -27,7 +27,7 @@ import * as Semaphore from "effect/Semaphore";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { redactLinks } from "../clipper/ClipperFfmpeg.ts";
+import { redactLinks } from "@smash-clips/clipper";
 import { MediaToolError } from "../seed/ffmpeg.ts";
 import { SessionCommands } from "../services/Commands.ts";
 import { MediaStore, mediaKeys } from "../services/MediaStore.ts";

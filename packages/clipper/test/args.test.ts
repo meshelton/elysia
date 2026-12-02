@@ -8,8 +8,8 @@ import {
   InvalidRenderRequest,
   outputSize,
   seekFor,
-} from "../src/clipper/args.ts";
-import type { RenderRequest } from "../src/services/Clipper.ts";
+} from "../src/args.ts";
+import type { RenderRequest } from "../src/request.ts";
 
 const game = { source: "game.mp4", offset: 0, width: 1920, height: 1080 };
 const base: RenderRequest = { start: 10, end: 25.5, game, cams: [], audio: [], outputPath: "out.mp4" };

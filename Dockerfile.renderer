@@ -1,0 +1,27 @@
+# The clip renderer: ffmpeg behind a small HTTP server, for a DigitalOcean
+# MicroVM (docs/DECISIONS.md D22, D33). Built from the repository root, like
+# the other images:
+#
+#   docker build -f Dockerfile.renderer -t renderer .
+#
+# The same base image as Dockerfile.server, so the renderer and the API's
+# in-process fallback run the same ffmpeg and make the same clip.
+FROM node:26-slim
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+# The renderer and the clipper package it shares with the API. Neither needs
+# anything but Node's standard library, so nothing is installed: the one
+# workspace link pnpm would make is made by hand. Node runs the TypeScript
+# sources directly.
+COPY packages/clipper/package.json packages/clipper/
+COPY packages/clipper/src packages/clipper/src
+COPY apps/renderer/package.json apps/renderer/
+COPY apps/renderer/src apps/renderer/src
+RUN mkdir -p apps/renderer/node_modules/@smash-clips \
+  && ln -s ../../../../packages/clipper apps/renderer/node_modules/@smash-clips/clipper
+ENV NODE_ENV=production PORT=8080
+EXPOSE 8080
+USER node
+CMD ["node", "apps/renderer/src/main.ts"]

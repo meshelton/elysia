@@ -13,7 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { AuthLive } from "../auth/index.ts";
-import { ClipperFfmpeg, ClipRenderingInProcess } from "../clipper/index.ts";
+import { ClipperFfmpeg, ClipRenderingInProcess, makeClipRenderingRemote } from "../clipper/index.ts";
 import { ClipCommandsDirect, MatchCommandsDirect, PlayerCommandsDirect, SessionCommandsDirect } from "../domain/index.ts";
 import { EventStoreMigrations, EventStorePostgres } from "../eventstore/index.ts";
 import { MediaStoreS3 } from "../media/MediaStoreS3.ts";
@@ -109,7 +109,11 @@ const resumeAssembly = Layer.effectDiscard(
 
 /** Every service the HTTP application needs. */
 export const services = (config: ServerConfig) => {
-  const rendering = ClipRenderingInProcess.pipe(Layer.provide(ClipperFfmpeg));
+  // With a renderer configured, clips go there and this process is the
+  // fallback (DECISIONS.md D33). Without one, they are rendered here.
+  const rendering = (config.renderer ? makeClipRenderingRemote(config.renderer) : ClipRenderingInProcess).pipe(
+    Layer.provide(ClipperFfmpeg),
+  );
   const auth = bootstrap(config).pipe(Layer.provideMerge(accounts(config)));
   return Layer.mergeAll(
     resume.pipe(Layer.provideMerge(rendering)),

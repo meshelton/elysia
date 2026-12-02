@@ -139,6 +139,28 @@ describe("links", () => {
     expect(await late.text()).not.toContain("short-lived");
   });
 
+  it("gives an upload link that takes one PUT of that object, with the signed content type only", async () => {
+    const key = mediaKeys.clip("uploaded", "clip");
+    const link = await run(store.uploadUrlFor(key, { contentType: "video/mp4", expiresInSeconds: 60 }));
+    expect(link.headers).toEqual({ "content-type": "video/mp4" });
+    // The secret key is nowhere in the link.
+    expect(link.url).not.toContain(secretKey);
+
+    const refused = await fetch(link.url, { method: "PUT", headers: { "content-type": "text/plain" }, body: "nope" });
+    expect(refused.status).toBe(403);
+    expect(await keysUnder(mediaKeys.clipFolder("uploaded"))).toEqual([]);
+
+    const taken = await fetch(link.url, { method: "PUT", headers: link.headers, body: "clip-bytes" });
+    expect(taken.status).toBe(200);
+    expect(await run(store.list(mediaKeys.clipFolder("uploaded")))).toEqual([{ key, sizeBytes: 10 }]);
+    expect(await (await fetch(await run(store.urlFor(key)))).text()).toBe("clip-bytes");
+
+    // It writes that object and nothing else, and it cannot be read with.
+    const elsewhere = link.url.replace("clip.mp4", "other.mp4");
+    expect((await fetch(elsewhere, { method: "PUT", headers: link.headers, body: "x" })).status).toBe(403);
+    expect((await fetch(link.url)).ok).toBe(false);
+  });
+
   it("makes the browser download the file under the given name", async () => {
     const key = mediaKeys.clip("c1", "clip");
     await run(store.putFile(key, fileWith("clip.bin", "clip-bytes")));

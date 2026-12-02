@@ -37,6 +37,9 @@ export const makeMediaStoreLocal = (root: string): MediaStoreShape => {
 
   return {
     urlFor: (key) => attempt(async () => (await stat(pathOf(key)), pathOf(key))),
+    // A directory takes no uploads over HTTP. Rendering that needs a link
+    // (the remote renderer) falls back to rendering in this process.
+    uploadUrlFor: (key) => Effect.fail(new MediaStoreError({ message: `no upload link for ${key}: the local store is a directory` })),
     putFile: (key, path) =>
       attempt(async () => {
         const target = pathOf(key);

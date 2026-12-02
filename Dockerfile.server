@@ -9,6 +9,7 @@ WORKDIR /app
 # Manifests first, so the install layer is reused until a dependency changes.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
 COPY packages/core/package.json packages/core/
+COPY packages/clipper/package.json packages/clipper/
 COPY packages/modules/stub/package.json packages/modules/stub/
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/

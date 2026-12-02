@@ -14,7 +14,7 @@
  */
 import * as Effect from "effect/Effect";
 import { execFile } from "node:child_process";
-import { NETWORK_READ_TIMEOUT_SECONDS } from "../clipper/args.ts";
+import { NETWORK_READ_TIMEOUT_SECONDS } from "@smash-clips/clipper";
 import { ffmpeg, MediaToolError, readProbe, type MediaInfo } from "../seed/ffmpeg.ts";
 import { CAMERA_PREVIEW_HEIGHT, GAME_PREVIEW_HEIGHT, PREVIEW_FPS, placeAudio } from "../seed/previews.ts";
 

@@ -124,6 +124,10 @@ importers:
         version: 5.1.2(@types/node@26.6.11)(jsdom@31.0.1(@noble/hashes@2.4.0))(vite@8.4.0(@types/node@26.6.11)(yaml@2.9.1))
 
   apps/renderer:
+    dependencies:
+      '@smash-clips/clipper':
+        specifier: workspace:*
+        version: link:../../packages/clipper
     devDependencies:
       '@types/node':
         specifier: 'catalog:'
@@ -146,6 +150,9 @@ importers:
       '@effect/sql-pg':
         specifier: 'catalog:'
         version: 4.1.7(effect@4.1.7)
+      '@smash-clips/clipper':
+        specifier: workspace:*
+        version: link:../../packages/clipper
       '@smash-clips/core':
         specifier: workspace:*
         version: link:../../packages/core
@@ -293,6 +300,15 @@ importers:
       vitest:
         specifier: 'catalog:'
         version: 5.1.2(@types/node@26.6.11)(jsdom@31.0.1(@noble/hashes@2.4.0))(vite@8.4.0(@types/node@26.6.11)(yaml@2.9.1))
+
+  packages/clipper:
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.11
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
 
   packages/core:
     dependencies:

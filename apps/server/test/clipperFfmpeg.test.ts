@@ -14,8 +14,9 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { lastLine, makeClipperFfmpeg, parseProbe } from "../src/clipper/ClipperFfmpeg.ts";
-import { fallbackCanvas } from "../src/clipper/args.ts";
+import { lastLine, parseProbe } from "@smash-clips/clipper";
+import { makeClipperFfmpeg } from "../src/clipper/ClipperFfmpeg.ts";
+import { fallbackCanvas } from "@smash-clips/clipper";
 import {
   frame,
   makeTone,
@@ -26,7 +27,7 @@ import {
   timelineColours,
   toneLevel,
   type Rgb,
-} from "../src/clipper/testing/media.ts";
+} from "@smash-clips/clipper/testing";
 import { ClipRenderError, type RenderRequest } from "../src/services/Clipper.ts";
 
 // ffmpeg is quick on these inputs, but the machine may be busy with other suites.

@@ -1,17 +1,33 @@
 /**
- * The renderer's HTTP server, for a DigitalOcean MicroVM.
+ * The renderer's HTTP server. In production it runs in a DigitalOcean MicroVM
+ * that pauses when idle (docs/DECISIONS.md D22, D33).
  *
  *   GET  /health   -> { ok, cpus, busy }
  *   POST /render   -> renders one clip, uploads it, answers with its facts
  *
- * The MicroVM's endpoint checks the caller's token before a request gets
- * here, so this server does no authentication of its own.
+ * The job and the answer are described in packages/clipper/src/job.ts.
  *
- * A caller that sends `Accept: application/x-ndjson` gets one line of JSON
- * every few seconds while the render runs (`{"progress": seconds}`) and a last
- * line with `{"result": ...}` or `{"error": ...}`. Without it the answer is
- * one JSON object at the end.
+ * Who may call: the MicroVM's endpoint checks the caller's token before a
+ * request gets here. Run anywhere else, the server checks a token itself when
+ * given one (`token`, from RENDER_TOKEN).
+ *
+ * A caller that sends `Accept: application/x-ndjson` gets a line of JSON
+ * every few seconds while the render runs, and a last line with the result
+ * or the error. The API always asks for this: the MicroVM's gateway cuts a
+ * request that has been silent for 125 seconds. Without the header the answer
+ * is one JSON object at the end.
  */
+import {
+  BadJob,
+  parseJob,
+  redactLinks,
+  type RenderAnswer,
+  type RenderFailureKind,
+  type RenderJob,
+  type RenderRequest,
+  type RenderResult,
+} from "@smash-clips/clipper";
+import { timingSafeEqual } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import * as http from "node:http";
@@ -19,120 +35,42 @@ import * as https from "node:https";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { LAVFI, render as renderWithFfmpeg, RenderFailed } from "./ffmpeg.ts";
-import type { RenderOptions, RenderRequest, RenderResult } from "./ffmpeg.ts";
+import { render as renderWithFfmpeg, RenderFailed } from "./ffmpeg.ts";
+import type { RenderOptions } from "./ffmpeg.ts";
 import { rewarm } from "./warm.ts";
 
-/** What `POST /render` takes. */
-export interface RenderCall {
-  /** The clip to cut: a `RenderRequest` without `outputPath`, which the server chooses. */
-  readonly request: Omit<RenderRequest, "outputPath">;
-  /** Where the MP4 goes: an HTTP PUT, normally to a presigned link. */
-  readonly upload: { readonly url: string; readonly headers?: Record<string, string> };
-  /** x264 preset, for measurements. */
-  readonly preset?: string;
-}
-
-/** What `POST /render` answers. */
-export interface RenderAnswer extends RenderResult {
-  readonly renderSeconds: number;
-  readonly uploadSeconds: number;
-}
-
 export interface ServerOptions {
-  /** Replaces the ffmpeg call. The real clipper goes here. */
+  /** Replaces the ffmpeg call, for tests. */
   readonly render?: (request: RenderRequest, options: RenderOptions) => Promise<RenderResult>;
   /**
-   * Also accept local paths and `lavfi:` test sources as inputs, and plain
-   * HTTP links. Off by default: inputs and the upload must be HTTPS links.
+   * When set, every request must carry `Authorization: Bearer <token>`.
+   * Unset in the MicroVM, whose endpoint has already checked the caller.
+   */
+  readonly token?: string;
+  /**
+   * Also accept plain HTTP links and local paths as inputs, and a plain HTTP
+   * upload link. Off by default: inputs and the upload must be HTTPS links.
    */
   readonly allowLocalSources?: boolean;
+  /** Renders running at once before a new one is turned away with 503. Default 1. */
+  readonly maxConcurrent?: number;
   /** Seconds between progress lines. */
   readonly progressEverySeconds?: number;
   readonly workDir?: string;
   /** A filler file to read again after each render (see warm.ts). */
   readonly warmFilePath?: string;
+  /** Where the one-line log of each render goes. Defaults to the console. */
+  readonly log?: (line: string) => void;
 }
 
-class BadRequest extends Error {}
 class UploadFailed extends Error {}
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value);
-
-const number = (value: unknown, name: string): number => {
-  if (typeof value !== "number" || !Number.isFinite(value)) throw new BadRequest(`${name} must be a number`);
-  return value;
-};
-
-/** Checks a request body and returns it typed, or throws `BadRequest`. */
-export const parseCall = (body: unknown, allowLocal: boolean): RenderCall => {
-  if (!isRecord(body) || !isRecord(body.request) || !isRecord(body.upload)) {
-    throw new BadRequest("Expected { request, upload }");
-  }
-  const link = (value: unknown, name: string): string => {
-    if (typeof value !== "string" || value === "") throw new BadRequest(`${name} must be a link`);
-    if (!allowLocal && !value.startsWith("https://")) throw new BadRequest(`${name} must be an https link`);
-    if (value.startsWith("-")) throw new BadRequest(`${name} must be a link`);
-    return value;
-  };
-  const input = (value: unknown, name: string) => {
-    if (!isRecord(value)) throw new BadRequest(`${name} must be an object`);
-    return { source: link(value.source, `${name}.source`), offset: number(value.offset, `${name}.offset`) };
-  };
-  const list = (value: unknown, name: string): unknown[] => {
-    if (!Array.isArray(value)) throw new BadRequest(`${name} must be a list`);
-    return value;
-  };
-
-  const r = body.request;
-  const start = number(r.start, "request.start");
-  const end = number(r.end, "request.end");
-  if (!(end > start)) throw new BadRequest("request.end must be after request.start");
-  const game = isRecord(r.game)
-    ? {
-        ...input(r.game, "request.game"),
-        width: number(r.game.width, "request.game.width"),
-        height: number(r.game.height, "request.game.height"),
-      }
-    : undefined;
-  const cams = list(r.cams, "request.cams").map((cam, i) => {
-    const name = `request.cams[${i}]`;
-    const base = input(cam, name);
-    const c = cam as Record<string, unknown>;
-    return { ...base, x: number(c.x, `${name}.x`), y: number(c.y, `${name}.y`), w: number(c.w, `${name}.w`) };
-  });
-  const audio = list(r.audio, "request.audio").map((a, i) => input(a, `request.audio[${i}]`));
-  if (!game && cams.length === 0) throw new BadRequest("A clip needs a game picture or a camera");
-
-  const uploadUrl = body.upload.url;
-  if (typeof uploadUrl !== "string" || !/^https?:\/\//.test(uploadUrl)) {
-    throw new BadRequest("upload.url must be a link");
-  }
-  if (!allowLocal && !uploadUrl.startsWith("https://")) throw new BadRequest("upload.url must be an https link");
-  const headers: Record<string, string> = {};
-  if (body.upload.headers !== undefined) {
-    if (!isRecord(body.upload.headers)) throw new BadRequest("upload.headers must be an object");
-    for (const [key, value] of Object.entries(body.upload.headers)) {
-      if (typeof value !== "string") throw new BadRequest("upload.headers values must be strings");
-      headers[key] = value;
-    }
-  }
-  if (body.preset !== undefined && (typeof body.preset !== "string" || !/^[a-z]+$/.test(body.preset))) {
-    throw new BadRequest("preset must be an x264 preset name");
-  }
-  return {
-    request: { start, end, ...(game ? { game } : {}), cams, audio },
-    upload: { url: uploadUrl, headers },
-    ...(typeof body.preset === "string" ? { preset: body.preset } : {}),
-  };
-};
+class Busy extends Error {}
 
 /**
  * Sends a file with one HTTP PUT and a Content-Length, which is what a
  * presigned S3 link accepts (it refuses a chunked body).
  */
-export const putFile = async (url: string, path: string, headers: Record<string, string> = {}): Promise<void> => {
+export const putFile = async (url: string, path: string, headers: Readonly<Record<string, string>> = {}): Promise<void> => {
   const { size } = await stat(path);
   const target = new URL(url);
   const request = (target.protocol === "https:" ? https : http).request(target, {
@@ -150,13 +88,13 @@ export const putFile = async (url: string, path: string, headers: Record<string,
     (error: Error) => error,
   );
   const answer = await response.catch((error: Error) => {
-    throw new UploadFailed(`The upload failed: ${(sendError ?? error).message}`);
+    throw new UploadFailed(`the upload failed: ${(sendError ?? error).message}`);
   });
   let text = "";
   for await (const chunk of answer.setEncoding("utf8")) text += chunk;
   const status = answer.statusCode ?? 0;
   if (status < 200 || status >= 300) {
-    throw new UploadFailed(`The upload was refused with ${status}: ${text.slice(0, 500)}`);
+    throw new UploadFailed(`the upload was refused with ${status}: ${text.slice(0, 500)}`);
   }
 };
 
@@ -164,48 +102,61 @@ const readJson = async (request: http.IncomingMessage, limit = 1024 * 1024): Pro
   let text = "";
   for await (const chunk of request.setEncoding("utf8")) {
     text += chunk;
-    if (text.length > limit) throw new BadRequest("The request is too large");
+    if (text.length > limit) throw new BadJob("the request is too large");
   }
   try {
     return JSON.parse(text);
   } catch {
-    throw new BadRequest("The request is not JSON");
+    throw new BadJob("the request is not JSON");
   }
 };
 
 const seconds = (from: number) => Math.round((performance.now() - from) / 10) / 100;
 
-/** Maps a failure to a status and a body. */
-const failure = (error: unknown): { status: number; body: { error: string; detail?: string } } => {
-  if (error instanceof BadRequest) return { status: 400, body: { error: error.message } };
-  if (error instanceof RenderFailed) return { status: 422, body: { error: error.message, detail: error.detail } };
-  if (error instanceof UploadFailed) return { status: 502, body: { error: error.message } };
-  return { status: 500, body: { error: error instanceof Error ? error.message : String(error) } };
+interface Failure {
+  readonly status: number;
+  readonly body: { readonly error: string; readonly kind?: RenderFailureKind; readonly detail?: string };
+}
+
+/**
+ * Maps a failure to a status and a body. Whatever is said passes through
+ * `redactLinks`: error texts can quote the job's signed links.
+ */
+export const failure = (error: unknown): Failure => {
+  const text = redactLinks(error instanceof Error ? error.message : String(error));
+  if (error instanceof BadJob) return { status: 400, body: { error: text } };
+  if (error instanceof Busy) return { status: 503, body: { error: text } };
+  if (error instanceof RenderFailed) {
+    return { status: 422, body: { error: text, kind: "render", detail: redactLinks(error.detail) } };
+  }
+  if (error instanceof UploadFailed) return { status: 502, body: { error: text, kind: "upload" } };
+  return { status: 500, body: { error: text, kind: "internal" } };
+};
+
+/** True when the request carries the wanted bearer token. Compared in constant time. */
+export const authorized = (header: string | undefined, token: string): boolean => {
+  const given = Buffer.from(header ?? "");
+  const wanted = Buffer.from(`Bearer ${token}`);
+  return given.length === wanted.length && timingSafeEqual(given, wanted);
 };
 
 export const makeServer = (options: ServerOptions = {}): http.Server => {
   const render = options.render ?? renderWithFfmpeg;
   const allowLocal = options.allowLocalSources ?? false;
+  const maxConcurrent = Math.max(1, options.maxConcurrent ?? 1);
   const progressEvery = (options.progressEverySeconds ?? 5) * 1000;
+  const log = options.log ?? ((line: string) => console.log(line));
   let busy = 0;
 
-  const work = async (call: RenderCall, onProgress: (s: number) => void, signal: AbortSignal): Promise<RenderAnswer> => {
-    if (!allowLocal) {
-      const sources = [call.request.game, ...call.request.cams, ...call.request.audio];
-      if (sources.some((s) => s?.source.startsWith(LAVFI))) throw new BadRequest("Test sources are not allowed");
-    }
+  const work = async (job: RenderJob, onProgress: (s: number) => void, signal: AbortSignal): Promise<RenderAnswer> => {
     const dir = await mkdtemp(join(options.workDir ?? tmpdir(), "render-"));
     try {
       const outputPath = join(dir, "clip.mp4");
       const renderStart = performance.now();
-      const result = await render({ ...call.request, outputPath }, {
-        onProgress,
-        signal,
-        ...(call.preset ? { preset: call.preset } : {}),
-      });
+      const result = await render({ ...job.request, outputPath }, { onProgress, signal });
       const renderSeconds = seconds(renderStart);
       const uploadStart = performance.now();
-      await putFile(call.upload.url, outputPath, call.upload.headers);
+      await putFile(job.upload.url, outputPath, job.upload.headers);
       return { ...result, renderSeconds, uploadSeconds: seconds(uploadStart) };
     } finally {
       await rm(dir, { recursive: true, force: true });
@@ -220,11 +171,14 @@ export const makeServer = (options: ServerOptions = {}): http.Server => {
 
   return http.createServer((request, response) => {
     const path = new URL(request.url ?? "/", "http://renderer").pathname;
+    if (options.token !== undefined && !authorized(request.headers.authorization, options.token)) {
+      return json(response, 401, { error: "a valid token is required" });
+    }
     if (request.method === "GET" && path === "/health") {
       return json(response, 200, { ok: true, cpus: availableParallelism(), busy });
     }
     if (request.method !== "POST" || path !== "/render") {
-      return json(response, 404, { error: "Not found" });
+      return json(response, 404, { error: "not found" });
     }
 
     const streaming = (request.headers.accept ?? "").includes("application/x-ndjson");
@@ -236,27 +190,41 @@ export const makeServer = (options: ServerOptions = {}): http.Server => {
 
     void (async () => {
       let timer: NodeJS.Timeout | undefined;
-      busy++;
+      let name = "a clip";
+      let counted = false;
       try {
-        const call = parseCall(await readJson(request), allowLocal);
+        const job = parseJob(await readJson(request), { allowLocal });
+        if (job.clipId) name = `clip ${job.clipId}`;
+        if (busy >= maxConcurrent) throw new Busy("busy with another render");
+        busy++;
+        counted = true;
+        log(`render of ${name} started`);
         let progress = 0;
         if (streaming) {
           response.writeHead(200, { "content-type": "application/x-ndjson", "cache-control": "no-store" });
           response.write(JSON.stringify({ progress }) + "\n");
           timer = setInterval(() => response.write(JSON.stringify({ progress }) + "\n"), progressEvery);
         }
-        const result = await work(call, (s) => (progress = s), abort.signal);
+        const result = await work(job, (s) => (progress = s), abort.signal);
         clearInterval(timer);
+        log(
+          `render of ${name} done: ${result.duration.toFixed(2)} s of ${result.width}x${result.height}, ` +
+            `${result.sizeBytes} bytes, rendered in ${result.renderSeconds} s, uploaded in ${result.uploadSeconds} s`,
+        );
         if (streaming) response.end(JSON.stringify({ result }) + "\n");
         else json(response, 200, result);
       } catch (error) {
         clearInterval(timer);
-        if (abort.signal.aborted) return void response.destroy();
+        if (abort.signal.aborted) {
+          log(`render of ${name} stopped: the caller went away`);
+          return void response.destroy();
+        }
         const { status, body } = failure(error);
+        if (counted) log(`render of ${name} failed (${body.kind ?? "refused"}): ${body.error}`);
         if (response.headersSent) response.end(JSON.stringify(body) + "\n");
         else json(response, status, body);
       } finally {
-        busy--;
+        if (counted) busy--;
       }
     })();
   });

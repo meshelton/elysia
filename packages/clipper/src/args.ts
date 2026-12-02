@@ -14,7 +14,7 @@
  * Everything here is pure: no ffmpeg is run and no file is touched, so the
  * layout and timing maths can be tested on their own.
  */
-import type { RenderRequest } from "../services/Clipper.ts";
+import type { RenderRequest } from "./request.ts";
 
 export interface EncodeSettings {
   /** x264 speed preset. Faster presets make bigger files at the same quality. */

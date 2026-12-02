@@ -343,6 +343,7 @@ const linkTo = (key: string, downloadAs?: string) =>
 
 const mediaFake: MediaStoreShape = {
   urlFor: (key, options) => Effect.succeed(linkTo(key, options?.downloadAs)),
+  uploadUrlFor: () => Effect.fail(new MediaStoreError({ message: "not used" })),
   putFile: () => Effect.fail(new MediaStoreError({ message: "not used" })),
   list: (prefix) =>
     Effect.sync(() =>

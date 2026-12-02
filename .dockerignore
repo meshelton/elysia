@@ -8,3 +8,7 @@
 docs
 # The desktop app is not part of either image, and its build output is gigabytes.
 companion
+# Rust build output, wherever a crate lives.
+**/target
+# Not part of any image.
+.github

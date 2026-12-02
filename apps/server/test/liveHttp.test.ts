@@ -265,6 +265,7 @@ const readModelsFake: ReadModelsShape = {
 
 const mediaFake: MediaStoreShape = {
   urlFor: (key) => Effect.succeed(`https://media.test/${key}`),
+  uploadUrlFor: () => Effect.fail(new MediaStoreError({ message: "not used" })),
   putFile: () => Effect.fail(new MediaStoreError({ message: "not used" })),
   list: () => Effect.succeed([]),
   deletePrefix: () => Effect.void,

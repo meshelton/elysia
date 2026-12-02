@@ -27,6 +27,17 @@ export interface ServerConfig {
     /** What browsers connect to, e.g. `wss://live.example.com`. */
     readonly publicUrl?: string;
   };
+  /**
+   * Optional: the clip renderer (apps/renderer; in production a MicroVM).
+   * With it, clips are rendered there and this process is the fallback.
+   * Without it, clips are rendered in this process.
+   */
+  readonly renderer?: {
+    /** Its address, e.g. `https://<id>.mkc1.microvm.ondigitalocean.com`. */
+    readonly url: string;
+    /** Sent as `Authorization: Bearer <token>` with every job. */
+    readonly token: string;
+  };
   /** Optional: creates the first admin when there are no users at all. */
   readonly bootstrapAdmin?: { readonly email: string; readonly password: string; readonly name: string };
 }
@@ -62,6 +73,14 @@ export const readConfig = (env: Record<string, string | undefined> = process.env
   if (env.LIVEKIT_HOST !== undefined && liveKey === undefined) {
     throw new ConfigError("LIVEKIT_HOST needs LIVEKIT_API_KEY and LIVEKIT_API_SECRET");
   }
+  const rendererUrl = env.RENDERER_URL;
+  const rendererToken = env.RENDERER_TOKEN;
+  if (Boolean(rendererUrl) !== Boolean(rendererToken)) {
+    throw new ConfigError("set both RENDERER_URL and RENDERER_TOKEN, or neither");
+  }
+  if (rendererUrl && !/^https?:\/\/[^/?#\s]+\/?$/i.test(rendererUrl)) {
+    throw new ConfigError("RENDERER_URL must be an http(s) address with no path");
+  }
   return {
     port,
     databaseUrl: need("DATABASE_URL"),
@@ -83,6 +102,7 @@ export const readConfig = (env: Record<string, string | undefined> = process.env
           },
         }
       : {}),
+    ...(rendererUrl && rendererToken ? { renderer: { url: rendererUrl.replace(/\/$/, ""), token: rendererToken } } : {}),
     ...(email && password ? { bootstrapAdmin: { email, password, name: env.BOOTSTRAP_ADMIN_NAME ?? "Admin" } } : {}),
   };
 };

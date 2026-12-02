@@ -10,6 +10,9 @@
     "typecheck": "tsc --noEmit",
     "start": "node src/main.ts"
   },
+  "dependencies": {
+    "@smash-clips/clipper": "workspace:*"
+  },
   "devDependencies": {
     "@types/node": "catalog:",
     "typescript": "catalog:"

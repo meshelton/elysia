@@ -5,12 +5,17 @@
  * and a stand-in where only the bookkeeping is under test.
  */
 import { layoutPresets, newId, type AssembledTrack, type Id } from "@smash-clips/core";
+import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import * as Logger from "effect/Logger";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import * as http from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { inspect } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   renderTimeLimit,
@@ -19,9 +24,13 @@ import {
   makeClipRenderingInProcess,
   toRenderRequest,
 } from "../src/clipper/ClipRenderingInProcess.ts";
-import { buildFfmpegArgs } from "../src/clipper/args.ts";
-import { makeClipperFfmpeg, redactLinks } from "../src/clipper/ClipperFfmpeg.ts";
-import { frame, makeVideo, probe, timelineColours, type Rgb } from "../src/clipper/testing/media.ts";
+import { buildFfmpegArgs } from "@smash-clips/clipper";
+import { JOB_VERSION, redactLinks, type RenderJob } from "@smash-clips/clipper";
+import { makeServer as makeRendererServer } from "../../renderer/src/index.ts";
+import { callRenderer } from "../src/clipper/rendererClient.ts";
+import { linkSecondsFor, makeClipRenderingRemote, nextStep, toRenderJob, type RendererConfig } from "../src/clipper/ClipRenderingRemote.ts";
+import { makeClipperFfmpeg } from "../src/clipper/ClipperFfmpeg.ts";
+import { frame, makeVideo, probe, timelineColours, type Rgb } from "@smash-clips/clipper/testing";
 import { Clipper, ClipRenderError, ClipRendering, type ClipperShape, type RenderRequest } from "../src/services/Clipper.ts";
 import { ClipCommands, NotFound, type ClipCommandsShape, type CommandContext } from "../src/services/Commands.ts";
 import { MediaStore, MediaStoreError, mediaKeys, type MediaStoreShape } from "../src/services/MediaStore.ts";
@@ -153,6 +162,10 @@ interface Parts {
   readonly commands: ClipCommandsShape;
   readonly clipper: ClipperShape;
   readonly media?: MediaStoreShape;
+  /** With a renderer, clips go to it first and `clipper` is the in-process fallback. */
+  readonly renderer?: RendererConfig;
+  /** Collects everything rendering logs, as text. */
+  readonly logs?: Array<string>;
 }
 
 /**
@@ -164,7 +177,9 @@ const withRendering = <A>(
   body: (start: (clipId: string) => Promise<void>, tempRoot: string, resume: () => Promise<void>) => Promise<A>,
 ) => {
   const tempRoot = mkdtempSync(join(dir, "tmp-"));
-  const layer = makeClipRenderingInProcess({ tempRoot, lookupAttempts: 3, lookupDelay: "5 millis" }).pipe(
+  const options = { tempRoot, lookupAttempts: 3, lookupDelay: "5 millis" } as const;
+  const logs = parts.logs;
+  const layer = (parts.renderer ? makeClipRenderingRemote(parts.renderer, options) : makeClipRenderingInProcess(options)).pipe(
     Layer.provide(
       Layer.mergeAll(
         Layer.succeed(ReadModels, parts.readModels),
@@ -174,14 +189,23 @@ const withRendering = <A>(
       ),
     ),
   );
+  // Renders run in fibers forked from whoever calls `start`, so that is where the logger goes.
+  const logged = <A>(effect: Effect.Effect<A>) =>
+    logs === undefined
+      ? effect
+      : effect.pipe(
+          Effect.provide(
+            Logger.layer([Logger.make((entry) => void logs.push(`${inspect(entry.message, { depth: 8 })} ${Cause.pretty(entry.cause)}`))]),
+          ),
+        );
   return Effect.runPromise(
     Effect.gen(function* () {
       const rendering = yield* ClipRendering;
       return yield* Effect.promise(() =>
         body(
-          (clipId) => Effect.runPromise(rendering.start(clipId)),
+          (clipId) => Effect.runPromise(logged(rendering.start(clipId))),
           tempRoot,
-          () => Effect.runPromise(rendering.resumeUnfinished),
+          () => Effect.runPromise(logged(rendering.resumeUnfinished)),
         ),
       );
     }).pipe(Effect.provide(layer)),
@@ -566,5 +590,485 @@ describe("multi-feed layouts (phase 5)", () => {
     expect(colours[1]![2]).toBeGreaterThan(180);
     expect(colours[1]![0]).toBeLessThan(80);
     expect(Math.max(...colours[2]!)).toBeLessThan(40);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The remote renderer (D33): a small HTTP server stands in for it, and in one
+// test the real one (apps/renderer) with real ffmpeg.
+// ---------------------------------------------------------------------------
+
+const TOKEN = "renderer-token-not-for-logs";
+const servers: Array<http.Server> = [];
+const listen = (server: http.Server) =>
+  new Promise<string>((resolve) => {
+    servers.push(server);
+    server.listen(0, "127.0.0.1", () => resolve(`http://127.0.0.1:${(server.address() as AddressInfo).port}`));
+  });
+afterAll(() => {
+  for (const server of servers) {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+/** The bucket's HTTP side: takes the PUT an upload link points at and writes it into the local store. */
+let sinkUrl: string;
+beforeAll(async () => {
+  sinkUrl = await listen(
+    http.createServer(async (request, response) => {
+      const chunks: Array<Buffer> = [];
+      for await (const chunk of request) chunks.push(chunk as Buffer);
+      const path = join(dir, "bucket", decodeURIComponent(new URL(request.url!, "http://sink").pathname));
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, Buffer.concat(chunks));
+      response.writeHead(200).end();
+    }),
+  );
+});
+
+/** The local store with upload links. `signed` makes the read links look like signed ones (for a renderer that never opens them). */
+const mediaWithUploads = (options: { readonly signed?: boolean; readonly made?: Array<string> } = {}): MediaStoreShape => ({
+  ...store,
+  urlFor: (key, linkOptions) =>
+    Effect.sync(() => void options.made?.push(key)).pipe(
+      Effect.andThen(store.urlFor(key, linkOptions)),
+      Effect.map((path) => (options.signed ? `https://bucket.test/${key}?X-Amz-Signature=readsecret` : path)),
+    ),
+  uploadUrlFor: (key) =>
+    Effect.succeed({ url: `${sinkUrl}/${key}?X-Amz-Signature=writesecret`, headers: { "content-type": "video/mp4" } }),
+});
+
+interface Seen {
+  readonly job: RenderJob;
+  readonly authorization: string | undefined;
+  readonly accept: string | undefined;
+  /** Set when the caller hung up before the answer was finished. */
+  callerLeft: boolean;
+}
+type Handler = (job: RenderJob, response: http.ServerResponse, nth: number) => unknown;
+
+/** A renderer that does whatever the test says with each job. */
+const fakeRenderer = async (handler: Handler, patience: Partial<RendererConfig> = {}) => {
+  const seen: Array<Seen> = [];
+  const url = await listen(
+    http.createServer(async (request, response) => {
+      let body = "";
+      for await (const chunk of request.setEncoding("utf8")) body += chunk;
+      const entry: Seen = {
+        job: JSON.parse(body) as RenderJob,
+        authorization: request.headers.authorization,
+        accept: request.headers.accept,
+        callerLeft: false,
+      };
+      response.on("close", () => {
+        if (!response.writableFinished) entry.callerLeft = true;
+      });
+      seen.push(entry);
+      await handler(entry.job, response, seen.length);
+    }),
+  );
+  const config: RendererConfig = { url, token: TOKEN, retryDelayMs: 5, connectTimeoutMs: 2000, stallTimeoutMs: 2000, ...patience };
+  return { config, seen };
+};
+
+/** What a renderer does: start the stream, upload the clip, report it. */
+const begin = (response: http.ServerResponse) => {
+  response.writeHead(200, { "content-type": "application/x-ndjson" });
+  response.write('{"progress":0}\n');
+};
+const upload = async (job: RenderJob, bytes = "clip") => {
+  await fetch(job.upload.url, { method: "PUT", headers: job.upload.headers, body: bytes });
+};
+const report = (response: http.ServerResponse, sizeBytes = 4) =>
+  response.end(JSON.stringify({ result: { duration: 1, width: 320, height: 180, sizeBytes, renderSeconds: 0.2, uploadSeconds: 0.1 } }) + "\n");
+const answer = (response: http.ServerResponse, status: number, body: unknown) =>
+  response.writeHead(status, { "content-type": "application/json" }).end(typeof body === "string" ? body : JSON.stringify(body));
+const wellBehaved: Handler = async (job, response) => {
+  begin(response);
+  await upload(job);
+  report(response);
+};
+
+const stored = (clipId: string) => Effect.runPromise(store.list(mediaKeys.clipFolder(clipId)));
+const SECRETS = /readsecret|writesecret|renderer-token-not-for-logs/;
+
+describe("ClipRenderingRemote: the job and the decisions", () => {
+  const chosen = chooseTracks(clipOf().layout, session.tracks);
+  if (typeof chosen === "string") throw new Error(chosen);
+
+  it("builds a job with a link per track and the upload link, and no path or command", () => {
+    const clip = clipOf();
+    const job = toRenderJob(clip, chosen, (t) => `https://b/${t.trackId}?sig`, { url: "https://b/out?sig", headers: { "content-type": "video/mp4" } });
+    expect(job).toEqual({
+      version: JOB_VERSION,
+      clipId: clip.id,
+      request: {
+        start: 0.5,
+        end: 1.5,
+        game: { source: `https://b/${gameTrack.trackId}?sig`, offset: 0, width: 320, height: 180 },
+        cams: [{ source: `https://b/${camTrack.trackId}?sig`, offset: 0.5, x: 0, y: 0, w: 0.25 }],
+        audio: [{ source: `https://b/${gameTrack.trackId}?sig`, offset: 0 }],
+      },
+      upload: { url: "https://b/out?sig", headers: { "content-type": "video/mp4" } },
+    });
+  });
+
+  it("makes links that last as long as the render may, and a minute more", () => {
+    expect(linkSecondsFor(5)).toBe(360);
+    expect(linkSecondsFor(60)).toBe(1860);
+  });
+
+  it("decides what each answer means for the clip", () => {
+    const result = { duration: 1, width: 2, height: 2, sizeBytes: 4, renderSeconds: 1, uploadSeconds: 1 };
+    expect(nextStep({ _tag: "Rendered", result })).toEqual({ _tag: "Check", result });
+    expect(nextStep({ _tag: "ClipFailed", message: "ffmpeg failed", detail: "tail" })).toEqual({ _tag: "Fail", message: "ffmpeg failed", detail: "tail" });
+    expect(nextStep({ _tag: "Unavailable", stage: "before", reason: "could not connect" })).toEqual({
+      _tag: "RenderHere",
+      why: "the renderer did not take the clip: could not connect",
+    });
+    expect(nextStep({ _tag: "Unavailable", stage: "during", reason: "the connection dropped" })._tag).toBe("RenderHere");
+  });
+});
+
+describe("ClipRenderingRemote", () => {
+  it("sends the renderer one authenticated job and records what it reports, without rendering here", async () => {
+    const renderer = await fakeRenderer(wellBehaved);
+    const clipper = clipperFake();
+    const logs: Array<string> = [];
+    const clip = clipOf();
+    const { outcome, outcomes } = await renderOne(clip, {
+      clipper: clipper.service,
+      media: mediaWithUploads({ signed: true }),
+      renderer: renderer.config,
+      logs,
+    });
+
+    const key = `clips/${clip.id}/big-win-3.mp4`;
+    expect(outcomes).toHaveLength(1);
+    expect(outcome).toMatchObject({ kind: "complete", clipId: clip.id, input: { file: key, duration: 1, sizeBytes: 4, width: 320, height: 180 } });
+    expect(await stored(clip.id)).toEqual([{ key, sizeBytes: 4 }]);
+    expect(clipper.requests).toEqual([]);
+
+    expect(renderer.seen).toHaveLength(1);
+    const { job, authorization, accept } = renderer.seen[0]!;
+    expect(authorization).toBe(`Bearer ${TOKEN}`);
+    // A streamed answer, so the gateway does not cut a long render.
+    expect(accept).toBe("application/x-ndjson");
+    expect(job).toMatchObject({
+      version: JOB_VERSION,
+      clipId: clip.id,
+      request: { start: 0.5, end: 1.5, game: { offset: 0, width: 320, height: 180 }, cams: [{ offset: 0.5, x: 0, y: 0, w: 0.25 }] },
+      upload: { headers: { "content-type": "video/mp4" } },
+    });
+    expect(job.request.game!.source).toBe(`https://bucket.test/${gameTrack.original}?X-Amz-Signature=readsecret`);
+    expect(job.upload.url).toContain(`/${key}?`);
+    // Structured data only: nothing that names a file on the renderer or an ffmpeg option.
+    expect(Object.keys(job).sort()).toEqual(["clipId", "request", "upload", "version"]);
+    expect(JSON.stringify(job)).not.toMatch(/outputPath|-i |filter_complex/);
+
+    expect(logs.join("\n")).toContain("clip rendered by the renderer in 0.2 s");
+    expect(logs.join("\n")).not.toMatch(SECRETS);
+  });
+
+  it("makes the same clip through the real renderer and real ffmpeg", async () => {
+    const rendererLog: Array<string> = [];
+    const url = await listen(makeRendererServer({ allowLocalSources: true, workDir: dir, token: TOKEN, log: (line) => rendererLog.push(line) }));
+    const clipper = clipperFake();
+    const clip = clipOf();
+    const { outcome } = await renderOne(clip, { clipper: clipper.service, media: mediaWithUploads(), renderer: { url, token: TOKEN } });
+
+    const key = `clips/${clip.id}/big-win-3.mp4`;
+    const uploaded = await Effect.runPromise(store.urlFor(key));
+    const probed = await probe(uploaded);
+    const video = probed.streams.find((stream) => stream.codec_type === "video")!;
+    expect(outcome).toMatchObject({
+      kind: "complete",
+      input: { file: key, duration: probed.duration, sizeBytes: statSync(uploaded).size, width: 320, height: 180 },
+    });
+    expect({ width: video.width, height: video.height }).toEqual({ width: 320, height: 180 });
+    expect(Math.abs(probed.duration - 1)).toBeLessThanOrEqual(1 / 30);
+    expect(probed.streams.map((stream) => stream.codec_name).sort()).toEqual(["aac", "h264"]);
+    // The camera is in the top left corner, over the game: the same picture the in-process render gives.
+    const local = await renderOne(clipOf(), { clipper: makeClipperFfmpeg() });
+    const localFile = await Effect.runPromise(store.urlFor((local.outcome.input as { file: string }).file));
+    const [remote, here] = await Promise.all([frame(uploaded, 20, { width: 320, height: 180 }), frame(localFile, 20, { width: 320, height: 180 })]);
+    for (const [x, y] of [[20, 15], [200, 100], [300, 170]] as const) {
+      expect(remote.at(x, y)).toEqual(here.at(x, y));
+    }
+    // It was the renderer that made it, not this process.
+    expect(clipper.requests).toEqual([]);
+    expect(rendererLog).toEqual([`render of clip ${clip.id} started`, expect.stringMatching(/^render of clip .* done: 1\.0\d s of 320x180/)]);
+  });
+
+  it("renders here when the renderer cannot be reached", async () => {
+    // A port nothing listens on.
+    const closed = http.createServer();
+    const url = await listen(closed);
+    await new Promise((resolve) => closed.close(resolve));
+    const clipper = clipperFake();
+    const logs: Array<string> = [];
+    const clip = clipOf();
+    const { outcome } = await renderOne(clip, {
+      clipper: clipper.service,
+      media: mediaWithUploads({ signed: false }),
+      renderer: { url, token: TOKEN, retryDelayMs: 5 },
+      logs,
+    });
+    expect(outcome).toMatchObject({ kind: "complete", input: { file: `clips/${clip.id}/big-win-3.mp4`, sizeBytes: 4 } });
+    expect(clipper.requests).toHaveLength(1);
+    expect(logs.join("\n")).toMatch(/the renderer did not take the clip: could not connect: .*ECONNREFUSED.*Rendering in this process instead/);
+    expect(logs.join("\n")).not.toMatch(SECRETS);
+  });
+
+  const notTheClipsFault: ReadonlyArray<readonly [string, Handler, RegExp]> = [
+    ["answers 500", (_job, response) => answer(response, 500, { error: "boom" }), /answered 500: boom/],
+    ["refuses the token", (_job, response) => answer(response, 401, { error: "a valid token is required" }), /answered 401/],
+    ["does not understand the job", (_job, response) => answer(response, 400, { error: "version must be 2" }), /answered 400: version must be 2/],
+    ["is busy", (_job, response) => answer(response, 503, { error: "busy with another render" }), /answered 503/],
+    ["is cut off by the gateway", (_job, response) => answer(response, 524, "<html>A timeout occurred</html>"), /answered 524/],
+    [
+      "made the clip but could not upload it",
+      (_job, response) => (begin(response), void response.end('{"error":"the upload was refused with 403: SignatureDoesNotMatch","kind":"upload"}\n')),
+      /the renderer failed \(upload\)/,
+    ],
+    ["breaks", (_job, response) => (begin(response), void response.end('{"error":"spawn ffmpeg ENOENT","kind":"internal"}\n')), /the renderer failed \(internal\)/],
+    ["ends its answer without a result", (_job, response) => (begin(response), void response.end()), /the answer ended without a result/],
+    ["drops the connection part-way", (_job, response) => (begin(response), void setTimeout(() => response.destroy(), 20)), /the connection dropped/],
+    ["says it uploaded a clip that is not there", (_job, response) => (begin(response), void report(response)), /reported a clip of 4 bytes, but the bucket has none/],
+    [
+      "reports another size than the bucket holds",
+      async (job, response) => (begin(response), await upload(job, "half"), void report(response, 9)),
+      /reported a clip of 9 bytes, but the bucket has one of 4/,
+    ],
+  ];
+  it.each(notTheClipsFault)("renders here when the renderer %s", async (_name, handler, logged) => {
+    const renderer = await fakeRenderer(handler);
+    const clipper = clipperFake();
+    const logs: Array<string> = [];
+    const clip = clipOf();
+    const { outcome, outcomes } = await renderOne(clip, {
+      clipper: clipper.service,
+      media: mediaWithUploads({ signed: true }),
+      renderer: renderer.config,
+      logs,
+    });
+    expect(outcomes).toHaveLength(1);
+    expect(outcome).toMatchObject({ kind: "complete", input: { file: `clips/${clip.id}/big-win-3.mp4`, sizeBytes: 4 } });
+    // The in-process render made the file that is there now.
+    expect(clipper.requests).toHaveLength(1);
+    expect(await stored(clip.id)).toEqual([{ key: `clips/${clip.id}/big-win-3.mp4`, sizeBytes: 4 }]);
+    expect(logs.join("\n")).toMatch(logged);
+    expect(logs.join("\n")).not.toMatch(SECRETS);
+  });
+
+  it("renders here when the renderer goes quiet, and hangs up on it", async () => {
+    const renderer = await fakeRenderer((_job, response) => begin(response), { stallTimeoutMs: 80 });
+    const clipper = clipperFake();
+    const logs: Array<string> = [];
+    const { outcome } = await renderOne(clipOf(), { clipper: clipper.service, media: mediaWithUploads(), renderer: renderer.config, logs });
+    expect(outcome.kind).toBe("complete");
+    expect(clipper.requests).toHaveLength(1);
+    expect(logs.join("\n")).toMatch(/the renderer's answer was lost: the renderer went quiet/);
+    // The real renderer stops its ffmpeg when its caller goes away.
+    await expect.poll(() => renderer.seen[0]!.callerLeft).toBe(true);
+  });
+
+  it("asks a renderer that is not ready once more before rendering here", async () => {
+    const renderer = await fakeRenderer((job, response, nth) => (nth === 1 ? answer(response, 503, { error: "starting" }) : wellBehaved(job, response, nth)));
+    const clipper = clipperFake();
+    const { outcome } = await renderOne(clipOf(), { clipper: clipper.service, media: mediaWithUploads(), renderer: renderer.config });
+    expect(outcome.kind).toBe("complete");
+    expect(renderer.seen).toHaveLength(2);
+    expect(clipper.requests).toEqual([]);
+  });
+
+  it("renders here when the store cannot make an upload link", async () => {
+    const renderer = await fakeRenderer(wellBehaved);
+    const clipper = clipperFake();
+    // The plain local store has no upload links.
+    const { outcome } = await renderOne(clipOf(), { clipper: clipper.service, media: store, renderer: renderer.config });
+    expect(outcome.kind).toBe("complete");
+    expect(renderer.seen).toEqual([]);
+    expect(clipper.requests).toHaveLength(1);
+  });
+
+  it("fails the clip, without rendering here, when ffmpeg fails on it in the renderer", async () => {
+    const renderer = await fakeRenderer((job, response) => {
+      begin(response);
+      // The renderer removes signatures itself; this one does not, to show the API does too.
+      response.end(JSON.stringify({ error: `ffmpeg failed: ${job.request.game!.source} : Invalid data found`, kind: "render", detail: `tail ${job.request.game!.source}` }) + "\n");
+    });
+    const clipper = clipperFake();
+    const logs: Array<string> = [];
+    const clip = clipOf();
+    const { outcome, outcomes } = await renderOne(clip, {
+      clipper: clipper.service,
+      media: mediaWithUploads({ signed: true }),
+      renderer: renderer.config,
+      logs,
+    });
+    expect(outcomes).toHaveLength(1);
+    // The same generic reason an in-process ffmpeg failure records.
+    expect(outcome).toMatchObject({ kind: "fail", clipId: clip.id, input: { reason: "the video could not be encoded" } });
+    expect(clipper.requests).toEqual([]);
+    expect(renderer.seen).toHaveLength(1);
+    expect(await stored(clip.id)).toEqual([]);
+    // The detail is in the log, without the links' signatures.
+    expect(logs.join("\n")).toContain("Invalid data found");
+    expect(logs.join("\n")).not.toMatch(SECRETS);
+  });
+
+  it("leaves no file behind when the renderer uploaded, its answer was lost, and rendering here failed too", async () => {
+    const renderer = await fakeRenderer(async (job, response) => {
+      begin(response);
+      await upload(job);
+      response.destroy();
+    });
+    const clipper = clipperFake({ before: Effect.fail(new ClipRenderError({ message: "ffmpeg failed: here too" })) });
+    const clip = clipOf();
+    const { outcome } = await renderOne(clip, { clipper: clipper.service, media: mediaWithUploads(), renderer: renderer.config });
+    expect(outcome).toMatchObject({ kind: "fail", input: { reason: "the video could not be encoded" } });
+    expect(clipper.requests).toHaveLength(1);
+    expect(await stored(clip.id)).toEqual([]);
+  });
+
+  it("removes the uploaded file when the clip was deleted while the renderer worked", async () => {
+    const renderer = await fakeRenderer(wellBehaved);
+    const clip = clipOf();
+    const commands = commandsFake({ failToRecord: true });
+    const outcome = await withRendering(
+      { readModels: readModelsOf([clip]).service, commands: commands.service, clipper: clipperFake().service, media: mediaWithUploads(), renderer: renderer.config },
+      async (start) => (await start(clip.id), commands.first),
+    );
+    expect(outcome).toMatchObject({ kind: "fail", input: { reason: "the clip was deleted while it was rendering" } });
+    expect(await stored(clip.id)).toEqual([]);
+  });
+
+  it("sends one clip at a time, and makes a clip's links only when its turn comes", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const renderer = await fakeRenderer(async (job, response, nth) => {
+      begin(response);
+      if (nth === 1) await held;
+      await upload(job);
+      report(response);
+    });
+    const made: Array<string> = [];
+    const first = clipOf();
+    const second = clipOf({ layout: { gameTrackId: gameTrack.trackId, cams: [], audioTrackIds: [] } });
+    const commands = commandsFake();
+    await withRendering(
+      { readModels: readModelsOf([first, second]).service, commands: commands.service, clipper: clipperFake().service, media: mediaWithUploads({ made }), renderer: renderer.config },
+      async (start) => {
+        await start(first.id);
+        await start(second.id);
+        await expect.poll(() => renderer.seen.length).toBe(1);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        // The second clip waits: no job sent, no link made (the first clip needed two).
+        expect(renderer.seen).toHaveLength(1);
+        expect(made).toHaveLength(2);
+        release();
+        await expect.poll(() => commands.outcomes.length).toBe(2);
+      },
+    );
+    expect(commands.outcomes.map((outcome) => outcome.kind)).toEqual(["complete", "complete"]);
+    expect(renderer.seen.map((entry) => entry.job.clipId)).toEqual([first.id, second.id]);
+    expect(made).toHaveLength(3);
+  });
+
+  it("records a render cut short by shutdown as failed, and hangs up on the renderer", async () => {
+    const renderer = await fakeRenderer((_job, response) => begin(response));
+    const commands = commandsFake();
+    const clip = clipOf();
+    await withRendering(
+      { readModels: readModelsOf([clip]).service, commands: commands.service, clipper: clipperFake().service, media: mediaWithUploads(), renderer: renderer.config },
+      async (start) => {
+        await start(clip.id);
+        await expect.poll(() => renderer.seen.length).toBe(1);
+        // Leaving here closes the layer while the renderer is still working.
+      },
+    );
+    expect(commands.outcomes).toMatchObject([{ kind: "fail", clipId: clip.id, input: { reason: "rendering was interrupted" } }]);
+    await expect.poll(() => renderer.seen[0]!.callerLeft).toBe(true);
+  });
+
+  it("sends again, at start-up, every clip a crash left rendering", async () => {
+    const renderer = await fakeRenderer(wellBehaved);
+    const stuck = clipOf({ status: "rendering" });
+    const done = clipOf({ status: "ready" });
+    const commands = commandsFake();
+    await withRendering(
+      { readModels: readModelsOf([stuck, done]).service, commands: commands.service, clipper: clipperFake().service, media: mediaWithUploads(), renderer: renderer.config },
+      async (_start, _tempRoot, resume) => {
+        await resume();
+        await commands.first;
+      },
+    );
+    expect(commands.outcomes.map((outcome) => `${outcome.kind} ${outcome.clipId}`)).toEqual([`complete ${stuck.id}`]);
+    expect(renderer.seen.map((entry) => entry.job.clipId)).toEqual([stuck.id]);
+  });
+});
+
+describe("the renderer client", () => {
+  const job: RenderJob = {
+    version: JOB_VERSION,
+    request: { start: 0, end: 1, game: { source: "https://b/g.mp4?X-Amz-Signature=readsecret", offset: 0, width: 2, height: 2 }, cams: [], audio: [] },
+    upload: { url: "https://b/out.mp4?X-Amz-Signature=writesecret", headers: {} },
+  };
+
+  it("reports progress and the result", async () => {
+    const renderer = await fakeRenderer((_job, response) => {
+      begin(response);
+      response.write('{"progress":0.5}\n');
+      report(response, 7);
+    });
+    const progress: Array<number> = [];
+    const outcome = await callRenderer({ ...renderer.config, job, onProgress: (seconds) => progress.push(seconds) });
+    expect(outcome).toEqual({ _tag: "Rendered", result: { duration: 1, width: 320, height: 180, sizeBytes: 7, renderSeconds: 0.2, uploadSeconds: 0.1 } });
+    expect(progress).toEqual([0, 0.5]);
+    expect(renderer.seen[0]!.job).toEqual(job);
+  });
+
+  it("does not ask again when the answer is a plain no", async () => {
+    const renderer = await fakeRenderer((_job, response) => answer(response, 401, { error: "a valid token is required" }));
+    const outcome = await callRenderer({ ...renderer.config, job });
+    expect(outcome).toEqual({ _tag: "Unavailable", stage: "before", reason: "the renderer answered 401: a valid token is required" });
+    expect(renderer.seen).toHaveLength(1);
+  });
+
+  it("asks at most twice when the renderer is not ready", async () => {
+    const renderer = await fakeRenderer((_job, response) => answer(response, 404, "not here yet"));
+    const outcome = await callRenderer({ ...renderer.config, job });
+    expect(outcome).toEqual({ _tag: "Unavailable", stage: "before", reason: "the renderer answered 404" });
+    expect(renderer.seen).toHaveLength(2);
+  });
+
+  it("gives up on a renderer that never starts answering", async () => {
+    const renderer = await fakeRenderer(() => undefined, { connectTimeoutMs: 60, attempts: 1 });
+    const outcome = await callRenderer({ ...renderer.config, job });
+    expect(outcome).toEqual({ _tag: "Unavailable", stage: "before", reason: "no answer in 0 s" });
+  });
+
+  it("reads an unstreamed 422 as the clip's failure, and never repeats a signature", async () => {
+    const renderer = await fakeRenderer((sent, response) =>
+      answer(response, 422, { error: `ffmpeg failed: ${sent.request.game!.source} : 403`, kind: "render", detail: sent.upload.url }),
+    );
+    const outcome = await callRenderer({ ...renderer.config, job });
+    expect(outcome).toEqual({
+      _tag: "ClipFailed",
+      message: "ffmpeg failed: https://b/g.mp4?<redacted> : 403",
+      detail: "https://b/out.mp4?<redacted>",
+    });
+  });
+
+  it("stops when its caller stops, and the renderer sees the caller leave", async () => {
+    const renderer = await fakeRenderer((_job, response) => begin(response));
+    const caller = new AbortController();
+    const call = callRenderer({ ...renderer.config, job, signal: caller.signal });
+    await expect.poll(() => renderer.seen.length).toBe(1);
+    caller.abort();
+    await expect(call).rejects.toThrow();
+    await expect.poll(() => renderer.seen[0]!.callerLeft).toBe(true);
   });
 });

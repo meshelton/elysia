@@ -13,6 +13,7 @@
     "@alchemy.run/effect-cluster": "catalog:",
     "@effect/platform-node": "catalog:",
     "@effect/sql-pg": "catalog:",
+    "@smash-clips/clipper": "workspace:*",
     "@smash-clips/core": "workspace:*",
     "alchemy": "catalog:",
     "effect": "catalog:",

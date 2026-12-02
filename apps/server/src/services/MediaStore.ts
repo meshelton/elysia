@@ -12,6 +12,12 @@ export interface MediaObject {
   readonly sizeBytes: number;
 }
 
+export interface UploadLink {
+  readonly url: string;
+  /** Lower-case header names. The signature covers them, so they must be sent as given. */
+  readonly headers: Readonly<Record<string, string>>;
+}
+
 export interface MediaStoreShape {
   /**
    * A link that reads the object for `expiresInSeconds` (default one hour).
@@ -22,6 +28,16 @@ export interface MediaStoreShape {
     key: string,
     options?: { readonly expiresInSeconds?: number; readonly downloadAs?: string },
   ) => Effect.Effect<string, MediaStoreError>;
+  /**
+   * A link that takes one HTTP PUT of the object's bytes for
+   * `expiresInSeconds` (default one hour), and the headers the PUT must
+   * carry. The clip renderer uploads its result through it, so it never
+   * holds the bucket's keys.
+   */
+  readonly uploadUrlFor: (
+    key: string,
+    options?: { readonly expiresInSeconds?: number; readonly contentType?: string },
+  ) => Effect.Effect<UploadLink, MediaStoreError>;
   /** Upload a local file. */
   readonly putFile: (
     key: string,
