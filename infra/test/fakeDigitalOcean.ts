@@ -26,6 +26,10 @@ export interface FakeDigitalOcean {
   readonly vpcs: Map<string, Json>;
   readonly firewalls: Map<string, Json>;
   readonly droplets: Map<number, Json>;
+  /** Droplet snapshots, by id. */
+  readonly snapshots: Map<number, Json>;
+  /** Snapshots made from now on end in "errored". */
+  failSnapshots: boolean;
   readonly records: Map<number, Json>;
   readonly microvms: Map<string, Json>;
   /** MicroVM id -> its live access tokens. */
@@ -55,12 +59,15 @@ export const makeFakeDigitalOcean = (options: { pollsUntilActive?: number } = {}
   const vpcs = new Map<string, Json>();
   const firewalls = new Map<string, Json>();
   const droplets = new Map<number, Json>();
+  const snapshots = new Map<number, Json>();
+  /** Action id -> the snapshot it makes and the GETs left before it completes. */
+  const actions = new Map<number, { left: number; snapshot: Json; failed: boolean }>();
   const records = new Map<number, Json>();
   const tags = new Set<string>();
   const registries = new Map<string, Json>();
   const microvms = new Map<string, Json>();
   const microvmTokens = new Map<string, Json[]>();
-  const flags = { refuseMicrovmUpdates: false, failMicrovms: false };
+  const flags = { refuseMicrovmUpdates: false, failMicrovms: false, failSnapshots: false };
   /** MicroVM id -> GETs left before it leaves "creating". */
   const microvmPending = new Map<string, number>();
   /** Deleted MicroVM ids that still answer one GET with "terminating". */
@@ -78,11 +85,24 @@ export const makeFakeDigitalOcean = (options: { pollsUntilActive?: number } = {}
     return { status: 200, body: { [name]: items, links: {}, meta: { total: items.length } } };
   };
 
+  const action = (id: number, dropletId: number, status: string): Json => ({
+    id,
+    status,
+    type: "snapshot",
+    started_at: "2026-12-01T00:00:00Z",
+    completed_at: status === "completed" ? "2026-12-01T00:01:00Z" : null,
+    resource_id: dropletId,
+    resource_type: "droplet",
+    region: { name: "New York 3", slug: "nyc3", features: [], available: true, sizes: [] },
+    region_slug: "nyc3",
+  });
+
   const dropletView = (d: Json): Json => {
     const active = (pending.get(d.id) ?? 0) <= 0;
     return {
       ...d,
-      status: active ? "active" : "new",
+      // A server whose cloud-init ends in a power-off (an image build) goes "off" once set up.
+      status: !active ? "new" : String(d._user_data ?? "").includes("mode: poweroff") ? "off" : "active",
       networks: active ? d.networks : { v4: [], v6: [] },
     };
   };
@@ -216,6 +236,35 @@ export const makeFakeDigitalOcean = (options: { pollsUntilActive?: number } = {}
         if (droplet.vpc_uuid) lingering.set(droplet.vpc_uuid, 2);
         return { status: 204, body: undefined };
       }
+    }
+
+    // Droplet actions and snapshots
+    if ((m = path.match(/^\/v2\/droplets\/(\d+)\/actions$/)) && method === "POST") {
+      const droplet = droplets.get(Number(m[1]));
+      if (!droplet) return NOT_FOUND;
+      const id = nextId++;
+      actions.set(id, {
+        left: 2,
+        failed: flags.failSnapshots,
+        snapshot: { id: String(nextId++), name: body.name, regions: ["nyc3"], created_at: "2026-12-01T00:00:00Z", resource_id: String(droplet.id), resource_type: "droplet", min_disk_size: 80, size_gigabytes: 6.5, tags: [] },
+      });
+      return { status: 201, body: { action: action(id, droplet.id, "in-progress") } };
+    }
+    if ((m = path.match(/^\/v2\/droplets\/(\d+)\/actions\/(\d+)$/)) && method === "GET") {
+      const pendingAction = actions.get(Number(m[2]));
+      if (!pendingAction) return NOT_FOUND;
+      pendingAction.left -= 1;
+      if (pendingAction.left > 0) return { status: 200, body: { action: action(Number(m[2]), Number(m[1]), "in-progress") } };
+      if (pendingAction.failed) return { status: 200, body: { action: action(Number(m[2]), Number(m[1]), "errored") } };
+      snapshots.set(Number(pendingAction.snapshot.id), pendingAction.snapshot);
+      return { status: 200, body: { action: action(Number(m[2]), Number(m[1]), "completed") } };
+    }
+    if (path === "/v2/snapshots" && method === "GET") return list("snapshots", snapshots.values());
+    if ((m = path.match(/^\/v2\/snapshots\/(\d+)$/))) {
+      const snapshot = snapshots.get(Number(m[1]));
+      if (!snapshot) return NOT_FOUND;
+      if (method === "GET") return { status: 200, body: { snapshot } };
+      if (method === "DELETE") return snapshots.delete(Number(m[1])), { status: 204, body: undefined };
     }
 
     // Tags
@@ -420,6 +469,13 @@ export const makeFakeDigitalOcean = (options: { pollsUntilActive?: number } = {}
     vpcs,
     firewalls,
     droplets,
+    snapshots,
+    get failSnapshots() {
+      return flags.failSnapshots;
+    },
+    set failSnapshots(value: boolean) {
+      flags.failSnapshots = value;
+    },
     records,
     tags,
     registries,

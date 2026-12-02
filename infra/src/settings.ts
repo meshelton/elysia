@@ -33,6 +33,8 @@ export interface Settings {
   appSize: string;
   mediaSize: string;
   mediaFallbackSizes: string[];
+  /** Start the media server from a prebuilt snapshot instead of installing everything each time. */
+  mediaImage: boolean;
   /**
    * The media server only exists while this is true. Deploying with
    * `SC_MEDIA=off` destroys it (Droplet, firewall, DNS record, LiveKit) and
@@ -75,6 +77,7 @@ export const settings = (): Settings => ({
   // media server takes the first of these it can get.
   mediaSize: env("SC_MEDIA_SIZE", "s-4vcpu-8gb-amd"),
   mediaFallbackSizes: env("SC_MEDIA_FALLBACK_SIZES", "s-4vcpu-8gb-intel,s-4vcpu-8gb").split(",").filter(Boolean),
+  mediaImage: env("SC_MEDIA_IMAGE", "on") !== "off",
   media: env("SC_MEDIA", "on") !== "off",
   renderer: env("SC_RENDERER", "on") !== "off",
   rendererRegion: env("SC_RENDERER_REGION", "mkc1"),

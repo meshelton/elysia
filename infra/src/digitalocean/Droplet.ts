@@ -16,8 +16,8 @@ export interface DropletProps {
    * moment. Only looked at when the Droplet is created.
    */
   fallbackSizes?: string[];
-  /** Image slug, e.g. `ubuntu-24-04-x64`. */
-  image: string;
+  /** Image slug, e.g. `ubuntu-24-04-x64`, or the id of a snapshot (see `MachineImage`). */
+  image: string | number;
   /** DigitalOcean SSH key ids installed for root. */
   sshKeyIds: number[];
   vpcId: string;

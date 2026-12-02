@@ -28,3 +28,33 @@ export const cloudInit = (role: "app" | "media"): string =>
     "  - curl -fsSL https://get.docker.com | sh",
     "",
   ].join("\n");
+
+/**
+ * Builds the media server's machine image (`DigitalOcean.MachineImage`):
+ * everything `cloudInit("media")` does, plus the container images already
+ * downloaded, and then the server powers itself off so it can be snapshotted.
+ *
+ * A game night then starts from the snapshot: nothing is installed and
+ * nothing large is downloaded, and the start no longer depends on package
+ * servers or Docker Hub being reachable.
+ */
+export const mediaImageCloudInit = (images: ReadonlyArray<string>): string =>
+  [
+    cloudInit("media").trimEnd(),
+    ...images.map((image) => `  - docker pull ${image}`),
+    // Each server made from the snapshot must get an identity of its own.
+    "  - truncate -s 0 /etc/machine-id",
+    "  - rm -f /var/lib/dbus/machine-id",
+    "power_state:",
+    "  mode: poweroff",
+    "  timeout: 1800",
+    "  condition: true",
+    "",
+  ].join("\n");
+
+/**
+ * First-boot setup for a media server made from the machine image. All the
+ * work is already in the image; cloud-init itself still gives the new server
+ * its own SSH host keys.
+ */
+export const fromImageCloudInit = (): string => ["#cloud-config", "runcmd:", "  - sysctl --system", ""].join("\n");

@@ -463,3 +463,16 @@ Members see only the fixed phrases of D25. What the renderer said goes to the se
 - The endpoint's own answers to a stale token or a MicroVM that is being replaced. The client treats anything that is not a stream as "render here".
 
 **D33, deployed 2026-12-01.** The registry, image push and MicroVM were created by one `stack:media-off` in under two minutes, with no changes needed. Three clips of a 1080p60 OBS feed made on `clips.elysia.game` were all rendered by the MicroVM (the API's log says "rendered by the renderer"): a 10 s clip ready 11 s after asking, a 25 s clip in 11 s, and the same 25 s clip in 28 s after the MicroVM had been left 150 s to pause. Not tried on the deployed stack: the fallback when the MicroVM is unreachable, two clips at once, and replacing the MicroVM with a new image.
+
+## D37. The media server starts from a prebuilt snapshot (asked for by the user, 2026-12-01)
+
+The media server is created for every game night (D6). Measured on 2026-12-01, a start took 2 min 52 s: 26 s for DigitalOcean to create the server, 1 min 30 s for the bare Ubuntu image to install Docker, and about 40 s to download and start LiveKit, Redis, Caddy, Ingress and Egress. (The "about ten minutes" said earlier came from first deploys that also built the app, and was never re-measured.)
+
+`DigitalOcean.MachineImage` (`infra/src/digitalocean/MachineImage.ts`) builds a Droplet snapshot once: a short-lived build server runs the media server's own cloud-init plus a `docker pull` of every image in `infra/src/media/config.ts`, powers itself off, is snapshotted and deleted. The media server is then created from the snapshot.
+
+- The snapshot's name carries a hash of the recipe, so changing an image version or the setup builds a new snapshot and deletes the old one. A media server that is already running is left on its old image; the next one created uses the new one.
+- The snapshot is declared whether or not the media server is on, so `stack:media-off` keeps it. `stack:down` deletes it. `SC_MEDIA_IMAGE=off` goes back to installing everything at each start.
+- Nothing connects to the build server: powering off is the signal that it is done. A build that fails part-way still powers off and is snapshotted; the server made from it then downloads whatever is missing, so the cost of a bad build is a slow start, not a broken night.
+- Snapshots cost $0.06 per GB a month.
+
+Not yet deployed or timed: switching the running media server to the snapshot replaces it, so this waits until the user has finished testing on it.

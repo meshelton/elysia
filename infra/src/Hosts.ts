@@ -11,10 +11,12 @@ import { Stack } from "alchemy/Stack";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { cloudInit } from "./cloudInit.ts";
+import { cloudInit, fromImageCloudInit, mediaImageCloudInit } from "./cloudInit.ts";
 import * as DO from "./digitalocean/index.ts";
 import { inboundRules } from "./firewallRules.ts";
+import { IMAGES } from "./media/config.ts";
 import * as Host from "./host/index.ts";
 import { settings, type Settings } from "./settings.ts";
 
@@ -76,17 +78,24 @@ export const HostsLive = Layer.effect(
       description: "Smash Clips 2.0",
     });
 
-    const server = Effect.fn(function* (id: "App" | "Media", role: "app" | "media", size: string, host: string) {
+    const server = Effect.fn(function* (
+      id: "App" | "Media",
+      role: "app" | "media",
+      size: string,
+      host: string,
+      /** A prebuilt image to start from, and the first-boot setup that goes with it. */
+      from?: { image: Output.Output<number>; userData: string },
+    ) {
       const droplet = yield* DO.Droplet(`${id}Droplet`, {
         name: `${prefix}-${role}`,
         region: config.region,
         size,
         ...(role === "media" ? { fallbackSizes: config.mediaFallbackSizes } : {}),
-        image: config.image,
+        image: from ? (from.image as unknown as number) : config.image,
         sshKeyIds: [key.id],
         vpcId: vpc.id,
         ownerTag: prefix,
-        userData: cloudInit(role),
+        userData: from ? from.userData : cloudInit(role),
       });
       yield* DO.Firewall(`${id}Firewall`, {
         name: `${prefix}-${role}`,
@@ -141,9 +150,30 @@ export const HostsLive = Layer.effect(
       replicas: 1,
     });
 
+    // The media server is created for every game night, so it starts from
+    // a snapshot with Docker and LiveKit's images already in it. The
+    // snapshot is built once per recipe and outlives the server
+    // (docs/DECISIONS.md, D37), which is why it is declared
+    // whether or not the media server is on.
+    let from: { image: Output.Output<number>; userData: string } | undefined;
+    if (config.mediaImage) {
+      const recipe = mediaImageCloudInit(Object.values(IMAGES));
+      const hash = createHash("sha256").update(`${config.image}\n${recipe}`).digest("hex").slice(0, 10);
+      const image = yield* DO.MachineImage("MediaImage", {
+        name: `${prefix}-media-${hash}`,
+        region: config.region,
+        baseImage: config.image,
+        buildSize: config.appSize,
+        sshKeyIds: [key.id],
+        userData: recipe,
+        ownerTag: `${prefix}-image-build`,
+      });
+      from = { image: image.id, userData: fromImageCloudInit() };
+    }
+
     let media: Server | undefined;
     if (config.media) {
-      const node = yield* server("Media", "media", config.mediaSize, config.liveHost);
+      const node = yield* server("Media", "media", config.mediaSize, config.liveHost, from);
       const worker = yield* Host.SwarmWorker("MediaWorker", {
         managerHost: app.ready.host,
         managerAddr: app.droplet.privateIp,

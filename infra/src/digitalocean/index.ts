@@ -4,6 +4,7 @@ export { CredentialsLive } from "./Credentials.ts";
 export { DnsRecord, DnsRecordConflict, type DnsRecordProps } from "./DnsRecord.ts";
 export { Droplet, type DropletProps } from "./Droplet.ts";
 export { ALLOW_ALL_OUTBOUND, Firewall, type FirewallProps, type FirewallRule } from "./Firewall.ts";
+export { MachineImage, MachineImageBuildFailed, type MachineImageProps } from "./MachineImage.ts";
 export { MicroVm, type MicroVmProps } from "./MicroVm.ts";
 export { Providers, providers, type ProvidersOptions } from "./Providers.ts";
 export { RegistryImage, registryRef, type DockerRunner, type RegistryImageProps } from "./RegistryImage.ts";
