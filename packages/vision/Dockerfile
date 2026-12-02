@@ -12,6 +12,8 @@
 # so it loads in node:26-slim (Debian 13, glibc 2.41) and would also load in
 # the renderer's bookworm image.
 FROM rust:1.94.0-slim-bookworm AS addon
+# A name for this stage's leftover image, so scripts/spike-image.sh can remove it.
+LABEL sc-vision.stage=addon
 WORKDIR /build
 COPY crates/vision crates/vision
 # --locked: exactly the versions in Cargo.lock.

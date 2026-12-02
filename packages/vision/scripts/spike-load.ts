@@ -115,10 +115,11 @@ const WANTS = {
 
 const recording = (width: number, height: number, seconds: number) =>
   cached(
-    `load-${height}p-${seconds}s.mp4`,
+    `load-${height}p-${seconds}s-veryfast.mp4`,
     { duration: seconds, video: { width, height, rate: 30, markerEveryFrames: 30, background: "busy" }, audio: { tones: [[1, 2], [30, 31]], noise: true } },
-    // About what OBS and LiveKit send for these sizes.
-    { videoBitrate: height >= 1080 ? "8M" : "4M" },
+    // About what OBS sends for these sizes: x264 "veryfast", no B-frames
+    // (WHIP does not carry them), 4 and 8 Mbit/s.
+    { videoBitrate: height >= 1080 ? "8M" : "4M", h264Preset: "veryfast" },
   );
 
 const offline = async () => {

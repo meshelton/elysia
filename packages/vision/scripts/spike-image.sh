@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the vision image locally, runs its self-check in a container, shows
-# the image's size and removes both again. Nothing leaves this machine.
+# the image's size and removes both again. Nothing leaves this machine. The
+# base images it pulled (rust:1.94.0-slim-bookworm, node:26-slim) are kept.
 #
 #   pnpm --filter @smash-clips/vision spike:image
 #
@@ -11,7 +12,12 @@ image=sc-vision-spike
 docker="docker --context default"
 cpus="${1:-}"
 
-cleanup() { $docker rm -f sc-vision-spike-run >/dev/null 2>&1 || true; $docker rmi -f "$image" >/dev/null 2>&1 || true; }
+cleanup() {
+  $docker rm -f sc-vision-spike-run >/dev/null 2>&1 || true
+  $docker rmi -f "$image" >/dev/null 2>&1 || true
+  # The Rust build stage's image, which has no name of its own.
+  $docker image prune -f --filter label=sc-vision.stage=addon >/dev/null 2>&1 || true
+}
 trap cleanup EXIT
 
 $docker build -f "$root/packages/vision/Dockerfile" -t "$image" "$root"

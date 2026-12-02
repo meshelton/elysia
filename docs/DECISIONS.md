@@ -551,3 +551,34 @@ Phase 6 minus everything that needs footage: the events, the rules that turn a d
 - After a fix the session page's suggested clips and timeline marks are from before the fix until the page is reloaded.
 - The answer to a fix is read back from the projection, so it relies on the read side catching up within two seconds.
 - Known nicknames are read from the read side once per batch; one linked in the same instant can be missed by the detector's own matching (the pages match names again anyway).
+
+## D35. Vision groundwork: a Rust library behind Neon, run in a supervised child process (decided alone, 2026-12-01; to confirm)
+
+Phase 6 opens with two spikes. This is the one that needs no Smash footage: "test async Neon exports under load plus a deliberate native crash". The measurements, with the scripts that repeat them, are in `docs/spikes/vision-neon.md`. No detector for any game exists yet; `packages/modules/smash` is another piece of work.
+
+**What exists**
+
+- `crates/vision`: the detector interface, a registry keyed by module id, the Neon binding, and one game-agnostic detector, `test-pattern`, which reads a marker burned into generated video and hears a tone in generated sound.
+- `packages/vision`: the typed wrapper (`createDetector`), the offline pass over a recording with ffmpeg (`analyzeRecording`), and a supervised worker process that runs it (`startVisionWorker`).
+- `packages/vision/Dockerfile`: an image that builds the addon and runs the worker.
+
+**Decisions**
+
+- **A detector takes picture, sound or both, and says which.** DESIGN.md's interface is "frames from a feed in, observations out". The group's current site finds a game's start and end by sound, so sound is in the interface from the start: `wants()` returns the video a detector asks for (rate, size, pixel format, a region of the picture as fractions) and the sound (mono, a sample rate). Whoever feeds it converts the feed to that.
+- **Observations are `{ kind, at, data }`**, `at` in seconds on the feed's own timeline, `kind` and `data` the module's own. They cross to Node as JSON text.
+- **Neon 1.1.2, pinned, with `Cargo.lock` committed.** Every export returns a promise; each feed has its own Rust thread and a bounded queue, and a push beyond the queue is refused, not kept. A Rust panic is caught and fails that detector only.
+- **Frames are lent to Rust, not copied, where the caller can promise to leave them alone** (the offline pass can); otherwise they are copied once. Sound is always copied: it is 32 kB a second.
+- **The addon is built by a script, not by `pnpm install`.** `pnpm check` passes without Rust; the vision tests then show as skipped, with the reason. The addon is not committed.
+- **Vision runs in a child process that a supervisor watches** (divergence from DESIGN.md, which relies on a separate cluster runner pool; D23 deferred the pools). An abort or a segfault in native code kills only the child: the caller gets an error naming the feed and the signal, a new child is started, and the next job runs. A detector that stops answering is killed after a timeout. A worker *thread* does not give this: the same crashes there killed the whole process. When the cluster pools arrive, the child process still earns its place inside a vision runner, because it turns a crash into one failed job instead of a restarted runner.
+- **The child reads the recording itself**, with ffmpeg, so no frame ever crosses between processes; only observations do.
+- **The offline pass uses one ffmpeg for the picture and one for the sound.** LiveKit records sound to its own file anyway, and a detector that wants only sound then never decodes a picture: an hour of sound takes about two seconds.
+- **Detectors should ask for `gray8` and a small size or region unless they need colour.** ffmpeg's conversion to full-size `rgb24` is the slowest step of the offline pass, slower than decoding.
+
+**Where it should run** (recommendation; nothing is deployed)
+
+- **Offline pass: in the MicroVM, next to the clip renderer (D22)**, from the same kind of image (Node, ffmpeg, plus the addon), behind an interface so the app server can run it instead. It has the same shape as a render: links to the originals in, a streamed answer out, per-second billing, nothing left running. A sound-only detector is cheap enough for the 2-vCPU app server, in the supervised child; that is the fallback and the way to start.
+- **Live pass: on the media server**, which exists on game nights and is where LiveKit is, as DESIGN.md says.
+
+**Not built:** the live pass (`@livekit/rtc-node`). The spike report says how it plugs into the same detector interface and what it still needs: a way to cut and scale live frames to what the detector asked for, and a mapping from live time to the recording's time.
+
+**To confirm:** sound in the interface; the child process as the stand-in for the vision pool; the MicroVM for the offline pass (it needs cloud resources, so it waits for the user, as the renderer does).

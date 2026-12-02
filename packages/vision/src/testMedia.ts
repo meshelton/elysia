@@ -105,6 +105,12 @@ export interface TestMediaEncoding {
   readonly audio?: "aac" | "opus" | "pcm";
   /** Target video bitrate, e.g. `8M`. Defaults to a quality setting instead. */
   readonly videoBitrate?: string;
+  /**
+   * The x264 preset. Defaults to `ultrafast`, which is quick to make and to
+   * decode; `veryfast` (OBS's default) costs a decoder about what a real
+   * feed does, and is what the load measurements use.
+   */
+  readonly h264Preset?: string;
   readonly ffmpegPath?: string;
 }
 
@@ -122,7 +128,7 @@ export const makeTestMedia = (path: string, media: TestMedia, encoding: TestMedi
     args.push(
       ...(codec === "vp8"
         ? ["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", ...(bitrate ? ["-b:v", bitrate] : ["-crf", "10", "-b:v", "20M"])]
-        : ["-c:v", "libx264", "-preset", "ultrafast", ...(bitrate ? ["-b:v", bitrate] : ["-crf", "18"])]),
+        : ["-c:v", "libx264", "-preset", encoding.h264Preset ?? "ultrafast", "-bf", "0", ...(bitrate ? ["-b:v", bitrate] : ["-crf", "18"])]),
       "-pix_fmt", "yuv420p", "-g", String(media.video.rate * 2),
     );
   }

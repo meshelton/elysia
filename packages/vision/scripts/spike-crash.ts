@@ -65,11 +65,11 @@ const main = async () => {
   console.log(table(threadRows));
 
   console.log("\n## 2. The addon in a supervised child process (startVisionWorker)\n");
-  const recording = await cached("crash-720p.mkv", {
-    duration: 20,
-    video: { width: 1280, height: 720, rate: 30, markerEveryFrames: 30, background: "busy" },
-    audio: { tones: [[1, 2]] },
-  });
+  const recording = await cached(
+    "crash-720p-veryfast.mp4",
+    { duration: 20, video: { width: 1280, height: 720, rate: 30, markerEveryFrames: 30, background: "busy" }, audio: { tones: [[1, 2]], noise: true } },
+    { videoBitrate: "4M", h264Preset: "veryfast" },
+  );
   const job = (detectorOptions: Record<string, unknown>) => ({
     source: recording,
     moduleId: "test-pattern",
