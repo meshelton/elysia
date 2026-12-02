@@ -33,6 +33,12 @@ export interface MicroVmProps {
   ownerTag: string;
   /** Name of the access token made for callers. Defaults to `app`. */
   tokenName?: string;
+  /**
+   * Never sent to DigitalOcean and never compared. Passing another
+   * resource's output here makes the MicroVM wait for that resource: the
+   * image has to be in the registry before a MicroVM can be created from it.
+   */
+  after?: unknown;
 }
 
 export interface MicroVmAttributes {

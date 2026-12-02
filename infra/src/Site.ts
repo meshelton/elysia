@@ -15,6 +15,7 @@ import * as Redacted from "effect/Redacted";
 import type { HostsShape, Server } from "./Hosts.ts";
 import { appCaddyfile, CADDY_COMMAND, PORTS, type LiveKitKeys } from "./media/config.ts";
 import type { RecordingsShape } from "./Recordings.ts";
+import type { RendererShape } from "./Renderer.ts";
 
 export const API_PORT = 3000;
 
@@ -31,6 +32,8 @@ export const deploySite = Effect.fn(function* (
   liveKit: Output.Output<LiveKitKeys>,
   /** The media server, while it is up. Without it the live room reports itself off. */
   media: Server | undefined,
+  /** The clip renderer, while it exists. Without it the API renders clips itself. */
+  renderer: RendererShape | undefined,
 ) {
   const authSecret = yield* Random("AuthSecret", { bytes: 32 });
   const adminPassword = yield* Random("BootstrapAdminPassword", { bytes: 16 });
@@ -73,6 +76,14 @@ export const deploySite = Effect.fn(function* (
             // The API talks to LiveKit over the private network; browsers use the public address.
             LIVEKIT_HOST: media.privateIp.pipe(Output.map((ip) => `http://${ip}:${PORTS.livekit}`)),
             LIVEKIT_URL: `wss://${media.hostname}`,
+          }),
+      ...(renderer === undefined
+        ? {}
+        : {
+            // Clips are rendered in the MicroVM. A replaced MicroVM has a new
+            // address and token, and the service rolls to pick them up.
+            RENDERER_URL: renderer.url,
+            RENDERER_TOKEN: renderer.token,
           }),
       // The tag never changes, so this is what rolls the service to a new build.
       IMAGE_ID: serverImage.imageId,

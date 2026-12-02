@@ -12,6 +12,7 @@ import * as Host from "./src/host/index.ts";
 import { Hosts, HostsLive } from "./src/Hosts.ts";
 import { deployMedia, liveKitKeys } from "./src/media/Media.ts";
 import { Recordings, RecordingsLive } from "./src/Recordings.ts";
+import { deployRenderer } from "./src/Renderer.ts";
 import { deploySite } from "./src/Site.ts";
 
 export default Alchemy.Stack(
@@ -29,13 +30,16 @@ export default Alchemy.Stack(
     }
     // The keys outlive the media server: the API signs room tokens with them.
     const keys = yield* liveKitKeys;
-    const site = yield* deploySite(hosts, database, database.network.name as string, recordings, keys, hosts.media);
+    // The clip renderer: a MicroVM that costs nothing while paused (D22, D33).
+    const renderer = hosts.settings.renderer ? yield* deployRenderer(hosts) : undefined;
+    const site = yield* deploySite(hosts, database, database.network.name as string, recordings, keys, hosts.media, renderer);
     const media = hosts.media ? yield* deployMedia(hosts, hosts.media, keys) : undefined;
     return {
       siteUrl: site.url,
       appIp: hosts.app.publicIp,
       liveKitUrl: media?.url,
       mediaIp: hosts.media?.publicIp,
+      rendererUrl: renderer?.url,
     };
   }).pipe(Effect.provide(Layer.mergeAll(HostsLive, Database, RecordingsLive, ProbeLive, CrossPoolCheckLive))),
 );

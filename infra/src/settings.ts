@@ -7,6 +7,20 @@ import { join } from "node:path";
 
 const env = (name: string, fallback: string): string => process.env[name] || fallback;
 
+/**
+ * An idle timeout for the renderer, checked. The API accepts anything, but
+ * the proof showed timeouts under a minute pausing the MicroVM in the middle
+ * of a render (docs/spikes/microvm-renderer.md), so those are refused here.
+ */
+export const idleTimeout = (value: string): string => {
+  const match = value.match(/^(\d+)([smh])$/);
+  const seconds = match ? Number(match[1]) * { s: 1, m: 60, h: 3600 }[match[2] as "s" | "m" | "h"] : Number.NaN;
+  if (!(seconds >= 60 && seconds <= 7200)) {
+    throw new Error(`SC_RENDERER_IDLE must be between 1m and 2h, written like 90s, 1m or 2h (got ${value})`);
+  }
+  return value;
+};
+
 export interface Settings {
   /** A domain hosted on DigitalOcean DNS. */
   domain: string;
@@ -25,6 +39,20 @@ export interface Settings {
    * leaves the app server running. See docs/DECISIONS.md (D6).
    */
   media: boolean;
+  /**
+   * The clip renderer (a container registry and a MicroVM) only exists while
+   * this is true. Deploying with `SC_RENDERER=off` destroys both, and the API
+   * renders clips itself. See docs/DECISIONS.md (D33).
+   */
+  renderer: boolean;
+  /** Where the MicroVM and its registry live. MicroVMs exist only in `mkc1`. */
+  rendererRegion: string;
+  /** vCPUs of the MicroVM: 1, 2, 4, 8 or 16. Memory follows at 2 GiB each. */
+  rendererCpus: number;
+  /** How long the MicroVM stays up after its last request. Under a minute breaks renders. */
+  rendererIdleTimeout: string;
+  /** Megabytes of memory the renderer keeps warm. The proof used 1500 on 4 vCPUs. */
+  rendererWarmMegabytes: number;
   /** Public key installed for root on both servers. */
   sshPublicKeyPath: string;
   /** Who may reach port 22. Deploys run Docker over SSH. */
@@ -48,6 +76,11 @@ export const settings = (): Settings => ({
   mediaSize: env("SC_MEDIA_SIZE", "s-4vcpu-8gb-amd"),
   mediaFallbackSizes: env("SC_MEDIA_FALLBACK_SIZES", "s-4vcpu-8gb-intel,s-4vcpu-8gb").split(",").filter(Boolean),
   media: env("SC_MEDIA", "on") !== "off",
+  renderer: env("SC_RENDERER", "on") !== "off",
+  rendererRegion: env("SC_RENDERER_REGION", "mkc1"),
+  rendererCpus: Number(env("SC_RENDERER_CPUS", "4")),
+  rendererIdleTimeout: idleTimeout(env("SC_RENDERER_IDLE", "1m")),
+  rendererWarmMegabytes: Number(env("SC_RENDERER_WARM_MB", "1500")),
   sshPublicKeyPath: env("SC_SSH_PUBLIC_KEY", join(homedir(), ".ssh", "id_ed25519.pub")),
   sshFrom: env("SC_SSH_FROM", "0.0.0.0/0,::/0").split(","),
   factorio: env("SC_FACTORIO", "off") === "on",

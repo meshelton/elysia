@@ -37,6 +37,8 @@ export interface FakeDigitalOcean {
   refuseMicrovmUpdates: boolean;
   /** MicroVMs created from now on end up "failed" instead of "running". */
   failMicrovms: boolean;
+  /** Container registries, by name. */
+  readonly registries: Map<string, Json>;
   /** Tags, which the real API creates when a Droplet is created with one. */
   readonly tags: Set<string>;
   /** Every request so far, as "METHOD /path". */
@@ -55,6 +57,7 @@ export const makeFakeDigitalOcean = (options: { pollsUntilActive?: number } = {}
   const droplets = new Map<number, Json>();
   const records = new Map<number, Json>();
   const tags = new Set<string>();
+  const registries = new Map<string, Json>();
   const microvms = new Map<string, Json>();
   const microvmTokens = new Map<string, Json[]>();
   const flags = { refuseMicrovmUpdates: false, failMicrovms: false };
@@ -368,6 +371,27 @@ export const makeFakeDigitalOcean = (options: { pollsUntilActive?: number } = {}
       return { status: 204, body: undefined };
     }
 
+    // Container registries
+    if (path === "/v2/registries" && method === "POST") {
+      if (registries.has(body.name)) {
+        return { status: 409, body: { id: "conflict", message: "name already exists" } };
+      }
+      const registry = {
+        name: body.name,
+        region: body.region,
+        created_at: "2026-12-01T00:00:00Z",
+        _tier: body.subscription_tier_slug,
+      };
+      registries.set(registry.name, registry);
+      return { status: 201, body: { registry } };
+    }
+    if ((m = path.match(/^\/v2\/registries\/([^/]+)$/))) {
+      const registry = registries.get(m[1]!);
+      if (!registry) return NOT_FOUND;
+      if (method === "GET") return { status: 200, body: { registry } };
+      if (method === "DELETE") return registries.delete(registry.name), { status: 204, body: undefined };
+    }
+
     return { status: 501, body: { id: "not_implemented", message: `fake API has no ${method} ${path}` } };
   };
 
@@ -398,6 +422,7 @@ export const makeFakeDigitalOcean = (options: { pollsUntilActive?: number } = {}
     droplets,
     records,
     tags,
+    registries,
     microvms,
     microvmTokens,
     get refuseMicrovmUpdates() {
