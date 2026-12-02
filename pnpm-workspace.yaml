@@ -43,6 +43,8 @@ catalog:
   mediasoup: 3.32.2
   "mediasoup-client": 3.26.0
   esbuild: 0.28.2
+  ws: 8.23.1
+  "@types/ws": 8.18.2
 
 # mediasoup's install script downloads its prebuilt worker binary (D38).
 # Nothing else may run an install script.
