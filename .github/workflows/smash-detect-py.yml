@@ -8,6 +8,8 @@ name: smash-detect (Python wheels)
 on:
   workflow_dispatch:
   push:
+    # With only tags listed, branch pushes would not trigger it at all.
+    branches: ["**"]
     tags: ["smash-detect-py-v*"]
     # Path filters are not applied to tag pushes; they are to branch pushes.
     paths:
