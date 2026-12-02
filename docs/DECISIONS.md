@@ -175,7 +175,7 @@ Options considered and set aside: starting the media server on demand from the a
 
 The image comes from a DigitalOcean container registry (Starter tier, free). The API has a trap: the documented update call answers 405, so a MicroVM cannot be changed in place, only replaced.
 
-**Not wired in yet.** The proof's renderer (`apps/renderer`) and the `MicroVm` resource are in the repository, but the site still renders clips in the API process (5.8 seconds for a short clip on the 2-vCPU app server). Left to do: give the renderer the real clipper's ffmpeg arguments, write the `ClipRendering` implementation that calls it, and deploy the registry and MicroVM. That needs cloud resources, so it waits for the user.
+**Wired in since D33.** The site sends clips to the renderer when one is configured, and the stack declares the registry and the MicroVM. Until the stack is deployed with them, the site still renders clips in the API process (5.8 seconds for a short clip on the 2-vCPU app server).
 
 ## D23. The API writes to the event log directly; cluster entities for commands are deferred (divergence, to confirm)
 
@@ -399,3 +399,65 @@ Whole-system sound is never recorded. `pulse_output_capture` with no device reco
 - Capturing the browser that has the room in it would send the room's voices, as it would on Windows. The companion does not stop that.
 
 **What a Linux player needs installed:** OBS 30 or newer with WHIP (the Flatpak, or Arch's package), PipeWire with pipewire-pulse or PulseAudio, `pactl`, and ideally `xprop`. The plugin is optional.
+
+## D33. The MicroVM renderer, wired in (decided alone, 2026-12-01; to confirm)
+
+D22 decided where clips render and the proof measured it. This is the wiring. It has run on a development machine, as a process and as the Docker image. **It has not been deployed**: nothing in the cloud was created for it.
+
+**What was built**
+
+- **One clipper, two homes.** `packages/clipper` holds the ffmpeg argument builder (moved from `apps/server/src/clipper/args.ts`), the reading of ffprobe's answer, `redactLinks`, and the job format. The API and `apps/renderer` both import it, so a clip is the same wherever it is made: on one machine the two gave files of the same size to the byte. The proof's own ffmpeg command is gone.
+- **The job** (`packages/clipper/src/job.ts`). `POST /render` with `Authorization: Bearer <token>` and `Accept: application/x-ndjson`. The body is `{ version: 1, clipId, request, upload }`: `request` is the in and out points, the layout and a short-lived read link for each original; `upload` is a short-lived presigned PUT link and the headers it must carry. There is no command line in it, and the renderer drops any field it does not know. The answer is a line of JSON every 5 seconds (`{"progress": seconds}`), ending in `{"result": …}` or `{"error", "kind": "render" | "upload" | "internal", "detail"}`. A job that is not taken gets a plain status: 400, 401, or 503 when a render is already running.
+- **`ClipRenderingRemote`** (`apps/server/src/clipper/`). The queue, the turn-taking, the recording of every ending and the pick-up after a restart are one function, `makeClipRendering`, shared with the in-process renderer; the two differ only in the step that turns a clip into a file in the bucket. The HTTP client (`rendererClient.ts`) is plain promises.
+- **`MediaStore.uploadUrlFor`**: a presigned PUT for one key. The renderer never holds the bucket's keys.
+- **Configuration.** `RENDERER_URL` and `RENDERER_TOKEN`, both or neither. Without them clips render in the API process, as before.
+- **The stack** (`infra/src/Renderer.ts`), behind `SC_RENDERER` (default on): a container registry (Starter tier) in MKC1, the image built on the deploying machine from `Dockerfile.renderer` and pushed, and a MicroVM with 4 vCPUs, a one-minute idle timeout and `RENDER_WARM_MB=1500`. Its address and access token go to the API service as the two settings above. `SC_RENDERER=off` removes the registry and the MicroVM and the API renders clips itself. `SC_RENDERER_CPUS`, `SC_RENDERER_IDLE` (refused under one minute) and `SC_RENDERER_WARM_MB` change the rest.
+
+**What happens when the renderer does not simply succeed**
+
+| What happened | What the clip does |
+| --- | --- |
+| It cannot be reached, or answers 401, 403, 5xx or anything else that is not a stream | Rendered in the API process instead. A connection failure and a 404, 502, 503 or 504 are tried once more after 2 seconds first: a MicroVM that has just resumed can answer 404 for a moment |
+| It does not start answering within 60 seconds | The same |
+| The links for the job cannot be made | The same; the in-process renderer then reports what is wrong with the store |
+| ffmpeg fails on the clip there (`kind: "render"`) | The clip fails, with the same fixed phrase as in-process. Rendering it again here would fail the same way |
+| The answer stops part-way: the connection drops, or no line arrives for 60 seconds | Rendered in the API process instead. A lost answer says nothing about the clip, and the caller has only a spinner to look at, so the clip should still arrive. The API hangs up first, and the renderer stops its ffmpeg when its caller goes away, so two renders do not normally run at once |
+| It made the clip but could not upload it, or reports a file the bucket does not have at that size | The same |
+| It is still working when the time limit runs out (thirty times the clip's length, at least five minutes) | The clip fails as "took too long". A renderer that is alive and slow is not helped by starting over on a slower machine |
+
+Members see only the fixed phrases of D25. What the renderer said goes to the server log with signatures removed; the token is only ever put in a request header. A clip that ends up failed has its folder in the bucket emptied, in case the renderer uploaded before its answer was lost.
+
+**Where this differs from D22 and the proof**
+
+- **The image is built from the repository root** (`Dockerfile.renderer`), because it needs `packages/clipper` as well as `apps/renderer`. It installs nothing: both are standard-library code, and the one workspace link is made by hand.
+- **The image's base is `node:26-slim`, as the API's is**, so both run the same ffmpeg (7.1 from Debian 13 today). The proof measured Debian 12's ffmpeg 5.1; the timings in D22 were not measured again. The image is about 258 MB compressed, inside the Starter tier's 500 MiB.
+- **The image's tag is a hash of its sources.** A MicroVM is replaced when its image reference changes, and that has to be known while the deploy is planned.
+- **The registry's name is the stack's prefix and six characters made from the domain**, not a random value, for the same reason.
+- **The push is a small resource of its own** (`RegistryImage`), not `Docker.Image`'s `registry` option: that would put the DigitalOcean API token in the stack's state as the registry password. The token is read when the push runs and given to Docker in a throwaway configuration directory.
+- **The renderer checks a token itself when given one** (`RENDER_TOKEN`), for running outside a MicroVM. In the MicroVM it is unset: the endpoint checks the caller first, as the proof found.
+- **Inputs and the upload must be HTTPS links** unless `RENDER_ALLOW_LOCAL=1`, which local development and the tests set.
+- **One render at a time in the renderer** (503 otherwise), matching the API's queue of one. Two at once on one MicroVM is still unmeasured.
+
+**Known limits**
+
+- When the renderer is down, each clip waits about 2 seconds (one more try) before it renders in-process; a renderer that accepts connections and never answers costs 60 seconds a clip.
+- A fallback gets its own full time limit, so the worst case for one clip is about twice the limit.
+- If a connection drops and the renderer does not notice, it may finish and upload over the in-process file a little later. The picture is the same; the recorded size could be off by a little, and a clip that had meanwhile failed would get a file nobody points at. The upload link stops working a minute after the time limit.
+- Replacing the MicroVM (any change to the renderer's sources or settings) gives it a new address and token. Between the old one going and the API service restarting, clips render in-process.
+
+**Tested**
+
+- `packages/clipper/test`: the argument builder's tests, moved with it, and the job format (what is accepted, what is refused, that unknown fields are dropped).
+- `apps/renderer/test`: the server with a stand-in for ffmpeg (stream, each failure kind, token, busy, a caller that leaves), and with real ffmpeg on generated media: picture in picture from HTTP inputs, two feeds on a canvas, a missing input.
+- `apps/server/test/clipperRendering.test.ts`: the client and `ClipRenderingRemote` against small HTTP servers for every row of the table, the queue, shutdown and restart, and one clip through the real renderer code and real ffmpeg.
+- `infra/test/renderer.test.ts`: registry, push and MicroVM through Alchemy's plan and apply against the in-memory API and a stand-in Docker: the order, a no-op redeploy, a new tag replacing the MicroVM, a failed push stopping the deploy, an adopted registry.
+- By hand on a development machine: the API with `RENDERER_URL` set, the renderer as a process and then as the Docker image (host networking, so it reached the local bucket), the site walked with `apps/web/e2e/site.mjs` and clips made through the API: game only, game with two cameras and every sound, and cameras only. All decoded end to end. With the renderer stopped, the next clips were rendered in-process and matched the renderer's byte for byte.
+- `Dockerfile.server` builds with the new package and the image loads it.
+
+**Not tested until deployed**
+
+- The registry calls against the live API (`createRegistry`, `getRegistry`, `deleteRegistry` exist in the pinned SDK and type-check; only the MicroVM calls were run live, in the proof), a Starter registry in MKC1 created through the API, and what happens if the account already has a registry.
+- `docker push` to the registry signed in with the API token from a configuration file, and the build on a machine whose Docker has no buildx.
+- The whole stack through `alchemy deploy`: the MicroVM created from the pushed image, and the API service picking up the address and token.
+- A real clip from Spaces through the MicroVM with the real arguments: time from paused, cost, and whether the one-minute timeout and the warm memory hold with ffmpeg 7.1.
+- The endpoint's own answers to a stale token or a MicroVM that is being replaced. The client treats anything that is not a stream as "render here".

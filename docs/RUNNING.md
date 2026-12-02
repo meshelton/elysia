@@ -31,6 +31,15 @@ ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=30 -f lavfi -i sine=sample_ra
   -f whip -authorization <streamKey> <whipUrl>
 ```
 
+**The clip renderer** (D33). Locally clips are rendered in the API process. To send them through the renderer instead, run it and point the API at it before starting the API:
+
+```sh
+PORT=8097 RENDER_TOKEN=dev-token RENDER_ALLOW_LOCAL=1 node apps/renderer/src/main.ts
+export RENDERER_URL=http://127.0.0.1:8097 RENDERER_TOKEN=dev-token
+```
+
+The renderer prints a line when each render starts and ends, and the API logs `clip rendered by the renderer`. Stop the renderer and the next clip is rendered in the API process, with a warning in the API's log. The same from its image: `docker build -f Dockerfile.renderer -t renderer .`, then `docker run --rm --network host -e PORT=8097 -e RENDER_TOKEN=dev-token -e RENDER_ALLOW_LOCAL=1 renderer` (host networking so it can reach the local bucket).
+
 `pnpm check` runs the pin check, the typecheck and every test. It needs Docker for one throwaway Postgres.
 
 ## A game night on the real site
@@ -42,6 +51,8 @@ The stack is in `infra/`. It costs money while it is up, so nothing here runs by
 3. Everyone opens the Live page and joins. Recording starts with the first camera, microphone or game feed. A PC game goes in with **Go live with OBS**, which needs the desktop companion (`companion/`) installed on that PC.
 4. An admin presses **Stop for the night**. The session appears in the list a few minutes later.
 5. `pnpm stack:media-off` removes the media server and keeps the site. `pnpm stack:down` removes everything, including the recordings bucket (D17).
+
+Clips are rendered in a MicroVM that the same deploy creates and that costs nothing while paused (D22, D33). `SC_RENDERER=off` in front of any of the deploy commands removes it, and the site renders clips itself. In the API's log, `clip rendered by the renderer` is a clip made there and `Rendering in this process instead` is one that fell back.
 
 Wait for the session to show as ready before step 5: the sweep (D27) finishes a night whose media server has gone, but only from recordings that were already uploaded.
 
