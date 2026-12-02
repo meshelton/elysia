@@ -9,6 +9,7 @@
  */
 import { loadAddon } from "./native.ts";
 import { analyzeRecording } from "./offline.ts";
+import type { AnalyzeProgress } from "./offline.ts";
 import type { FromWorker, ToWorker } from "./protocol.ts";
 
 if (!process.send) {
@@ -29,6 +30,7 @@ const analyze = async (id: string, job: Extract<ToWorker, { type: "analyze" }>["
   const abort = new AbortController();
   running.set(id, abort);
   let lastBeat = 0;
+  let latest: AnalyzeProgress | undefined;
   try {
     const observations = analyzeRecording({
       ...job,
@@ -36,6 +38,7 @@ const analyze = async (id: string, job: Extract<ToWorker, { type: "analyze" }>["
       // The heartbeat is tied to the detector answering, so a detector that
       // hangs goes quiet and the supervisor notices.
       onProgress: (progress) => {
+        latest = progress;
         const now = Date.now();
         if (now - lastBeat >= HEARTBEAT_MS) {
           lastBeat = now;
@@ -44,6 +47,8 @@ const analyze = async (id: string, job: Extract<ToWorker, { type: "analyze" }>["
       },
     });
     for await (const observation of observations) await send({ type: "observation", id, observation });
+    // The last word on how far it got, whenever the last heartbeat was.
+    if (latest) await send({ type: "progress", id, progress: latest });
     await send({ type: "done", id });
   } catch (error) {
     const e = error instanceof Error ? error : new Error(String(error));

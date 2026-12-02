@@ -58,6 +58,27 @@ Clips are rendered in a MicroVM that the same deploy creates and that costs noth
 
 Wait for the session to show as ready before step 5: the sweep (D27) finishes a night whose media server has gone, but only from recordings that were already uploaded.
 
+## The vision library
+
+Detectors (the code that will find a game's start, end and events in a feed's picture and sound) are Rust, in `crates/vision`, loaded into Node as a native addon by `packages/vision` (D35). The addon is **not** built by `pnpm install`: everything else, `pnpm check` included, works without Rust, and the vision tests then show as skipped with the reason in their names.
+
+```sh
+pnpm --filter @smash-clips/vision build:native   # needs Rust 1.94 or newer; writes packages/vision/native/
+(cd crates/vision && cargo test)                 # the Rust side alone
+pnpm check                                       # now runs the vision tests too (they also need ffmpeg)
+```
+
+Run the build again after changing anything in `crates/vision`. The measurements behind D35 can be repeated; each prints tables to paste into `docs/spikes/vision-neon.md`:
+
+```sh
+pnpm --filter @smash-clips/vision spike:crash      # native crashes, and what the caller sees
+pnpm --filter @smash-clips/vision spike:boundary   # what handing over a frame costs
+pnpm --filter @smash-clips/vision spike:load       # several feeds at once; memory; add `hour` for an hour of recording
+pnpm --filter @smash-clips/vision spike:image      # builds the worker's Docker image, checks it, removes it
+```
+
+The load script keeps its generated recordings (several GB with `hour`) in `packages/vision/.spike`; delete that folder when done.
+
 ## The capture companion
 
 The desktop app that puts a game on air through OBS (D30) is in `companion/`. It is Rust, built with cargo, and separate from the pnpm workspace. Building the window needs Rust 1.92 or newer and, on Linux, `webkit2gtk-4.1`.
