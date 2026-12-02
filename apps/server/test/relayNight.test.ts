@@ -59,7 +59,7 @@ import { makeMediaStoreLocal } from "../src/testing/MediaStoreLocal.ts";
 import { freshDatabase } from "../src/testing/postgres.ts";
 import { everythingStored, queryRows, testPostgres } from "../src/testing/workflows.ts";
 import { workflowEngine } from "../src/workflows/engine.ts";
-import { relayRoomCloseTrigger, sessionEndedTrigger, workflows } from "../src/workflows/installed.ts";
+import { everyWorkflow, relayRoomCloseTrigger, sessionEndedTrigger } from "../src/workflows/installed.ts";
 import { workflowRuns } from "../src/workflows/runs.ts";
 import { workflowTriggers } from "../src/workflows/triggers.ts";
 
@@ -166,7 +166,7 @@ const startApi = async (world: World, options: { readonly internalUrl?: string; 
   const durable = Layer.mergeAll(
     // The log starts assembly, and sees an ended night's room through to closed.
     workflowTriggers([sessionEndedTrigger, relayRoomCloseTrigger], { pollInterval: "20 millis" }),
-    workflowRuns(workflows),
+    workflowRuns(everyWorkflow),
     lookAtRelayAtStart,
   ).pipe(
     Layer.provideMerge(
@@ -199,7 +199,7 @@ const startApi = async (world: World, options: { readonly internalUrl?: string; 
     Layer.provideMerge(readModelsPostgres({ pollInterval: "20 millis" })),
     Layer.provideMerge(EventStorePostgres),
     Layer.provideMerge(EventStoreMigrations),
-    Layer.provideMerge(testPostgres(world.databaseUrl)),
+    Layer.provideMerge(testPostgres(world.databaseUrl, { maxConnections: 6 })),
   );
   const runtime = ManagedRuntime.make(layer);
   const address = await runtime.runPromise(
@@ -497,6 +497,10 @@ describe("a night on the relay, story by story", () => {
     expect((await call(api, "mel", "GET", "/api/live")).json).toEqual({ available: true });
     const next = await joinAs(api, "mel");
     expect(next.room).not.toBe(mel.room);
+    // The admin's list of durable work shows the close, seen through, beside the assembly.
+    const runs = (await call(api, "admin", "GET", "/api/admin/workflows")).json as { runs: Array<{ workflow: string; status: string; outcome?: string }> };
+    expect(runs.runs.find((run) => run.workflow === "RelayRoomClose")).toMatchObject({ status: "done" });
+    expect(runs.runs.find((run) => run.workflow === "SessionAssembly")).toMatchObject({ status: "done" });
     // Nothing secret went into the workflow engine's tables.
     const stored = await everythingStored(world.databaseUrl);
     expect(stored).not.toContain(SECRET);

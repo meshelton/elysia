@@ -92,7 +92,7 @@ const startServer = (options: { readonly livePieces: boolean }) => {
     Layer.provideMerge(readModelsPostgres({ pollInterval: "20 millis" })),
     Layer.provideMerge(EventStorePostgres),
     Layer.provideMerge(EventStoreMigrations),
-    Layer.provideMerge(testPostgres(databaseUrl)),
+    Layer.provideMerge(testPostgres(databaseUrl, { maxConnections: 6 })),
   );
   const runtime = ManagedRuntime.make(layer);
   servers.push(() => runtime.dispose());

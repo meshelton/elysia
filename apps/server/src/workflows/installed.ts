@@ -29,10 +29,19 @@ export const workflows = [
   ClipRenderWorkflow,
   SessionAssemblyWorkflow,
   MatchWatchableWorkflow,
-  RelayEmptyRoomWorkflow,
-  RelayRoomCloseWorkflow,
   // Effect's "any workflow" type does not accept a concrete one's `execute` (4.1.7), hence the cast.
 ] as unknown as ReadonlyArray<Workflow.AnyWithProps>;
+
+/**
+ * The two waits of a night on the relay (`relay/RoomWorkflows.ts`, D43).
+ * Listed apart because only a server with the relay chosen registers them;
+ * the admin's list knows them either way (`everyWorkflow`), so a run left
+ * over from a night on the relay can still be looked at.
+ */
+export const relayWorkflows = [RelayEmptyRoomWorkflow, RelayRoomCloseWorkflow] as unknown as ReadonlyArray<Workflow.AnyWithProps>;
+
+/** What the admin's view of durable work is given: every workflow there is. */
+export const everyWorkflow: ReadonlyArray<Workflow.AnyWithProps> = [...workflows, ...relayWorkflows];
 
 /** The id of the stream an event is on, when it is a stream of this kind. */
 const subjectOf = (event: StoredEvent, kind: StreamKind): Id | undefined => {

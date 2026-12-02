@@ -14,7 +14,15 @@ import { ENGINE_TABLE_PREFIX, workflowEngine, type WorkflowEngineOptions } from 
 import { RunActionRefused, WorkflowRuns } from "../workflows/runs.ts";
 import { WorkflowTriggers } from "../workflows/triggers.ts";
 
-export const testPostgres = (url: string) => PgClient.layer({ url: Redacted.make(url) });
+/**
+ * `maxConnections` keeps a test file with many servers within the one test
+ * Postgres's hundred connections, which every file running at once shares.
+ */
+export const testPostgres = (url: string, options: { readonly maxConnections?: number } = {}) =>
+  PgClient.layer({
+    url: Redacted.make(url),
+    ...(options.maxConnections === undefined ? {} : { maxConnections: options.maxConnections }),
+  });
 
 export const testWorkflowEngine = (url: string, options: WorkflowEngineOptions = {}) =>
   workflowEngine({ pollInterval: "100 millis", shutdownGrace: "50 millis", ...options }).pipe(

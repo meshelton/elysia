@@ -27,6 +27,9 @@ export const startPostgres = (): { adminUrl: string; stop: () => void } => {
     "-p", "127.0.0.1::5432",
     // Tests do not need durability, and this makes them several times faster.
     IMAGE, "-c", "fsync=off", "-c", "synchronous_commit=off", "-c", "full_page_writes=off",
+    // Every test file runs at once, and each server in each of them holds a
+    // handful of connections. The default hundred is not enough for them all.
+    "-c", "max_connections=400",
   );
   const stop = () => {
     try {

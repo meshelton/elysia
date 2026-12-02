@@ -15,10 +15,10 @@ import { lookAtRelayAtStart, relayNights } from "../relay/RoomWorkflows.ts";
 import { WorkflowEngineLive } from "../workflows/engine.ts";
 import {
   clipRequestedTrigger,
+  everyWorkflow,
   matchEndedTrigger,
   relayRoomCloseTrigger,
   sessionEndedTrigger,
-  workflows,
 } from "../workflows/installed.ts";
 import { workflowRuns } from "../workflows/runs.ts";
 import { workflowTriggers } from "../workflows/triggers.ts";
@@ -133,7 +133,7 @@ const durableWork = (config: ServerConfig) => {
     ...(onRelay ? [relayRoomCloseTrigger] : []),
   ]);
   // The workflows are registered before the triggers start them.
-  return Layer.mergeAll(triggers, workflowRuns(workflows)).pipe(Layer.provideMerge(registered));
+  return Layer.mergeAll(triggers, workflowRuns(everyWorkflow)).pipe(Layer.provideMerge(registered));
 };
 
 /** What stands under everything else: the modules, LiveKit, the workflow engine, the read side, the bucket, the log. */
