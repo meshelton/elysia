@@ -22,8 +22,8 @@ In the media bucket, as `relayKeys` in the contract names them:
 
 - `raw/<room>/pcap/<run>/000001.pcap`, ...: **the packet log, the record of the night.** Every RTP packet of every track as it arrived, a complete pcap file every two seconds. A relay that is killed loses what it had not yet uploaded, under two seconds.
 - `raw/<room>/tracks/<track>.json`: what the log's ports mean, rewritten every 30 seconds.
-- `live/<room>/<track>/<part>/00000.m4s`, ... and `index.json`: **the live pieces**, for reading a time range while the night goes on. Each piece plays by itself. They start a second or two into a track and have a hole of a few seconds if the recorder dies.
-- `raw/<room>/files/<track>.mp4`: each track as one fragmented MP4, made from the packet log when the API closes the room. It starts at timestamp zero and carries an index of its fragments (`sidx`) in front of the first, so a reader can seek in it over HTTP without fetching it all.
+- `live/<room>/<track>/<part>/00000.m4s`, ... and `index/<ms>.json`: **the live pieces**, for reading a time range while the night goes on, and their index in files of at most 150 pieces (five minutes), each named after the time its first piece starts at. Only the newest index file is rewritten, so what is written every two seconds stays the same size however long the night (D45). Each piece plays by itself. They start a second or two into a track and have a hole of a few seconds if the recorder dies.
+- `raw/<room>/files/<track>.mp4`: each track as one fragmented MP4, made from the packet log when the API closes the room. It starts at timestamp zero and carries an index of its fragments (`sidx`) in front of the first, so a reader can seek in it over HTTP without fetching it all. A pause in the track (a mute, a camera off, media that stalled) is a gap of the same length in the file. A camera sent in two sizes is recorded from the moment its full size arrives, a second or so in, so the file opens at the full size.
 - `raw/<room>/recorded.json`: the body of `room-closed`, written last.
 
 ## How it is put together
@@ -67,6 +67,8 @@ Exactly the contract's (`RELAY_ENV`):
 | `RELAY_S3_ENDPOINT`, `RELAY_S3_REGION`, `RELAY_S3_BUCKET`, `RELAY_S3_ACCESS_KEY`, `RELAY_S3_SECRET_KEY` | the media bucket, the one the API reads |
 
 The relay refuses to start, saying everything that is wrong, when one is missing or bad. Beyond the contract, for tests and tuning only: `RELAY_SPOOL_DIR` (where live pieces wait, `/var/spool/relay` in the image), `RELAY_RECORDER=off` (no live recorder; health says `off`), `RELAY_RECORDER_BASE_PORT` (47000; the local UDP ports the recorder listens on), `RELAY_RECORDER_CMD`, `RELAY_DEBUG=1` (serves a signed `GET /v1/debug/stats` for the test scripts).
+
+A close of a room first ends any upload in parts that an earlier close of the same room left unfinished (the relay died while making the files): such parts are stored, and paid for, without belonging to any object. A room that is never closed again keeps them; a lifecycle rule on the bucket that aborts incomplete multipart uploads after a day covers that case and is worth setting on the real bucket.
 
 On SIGTERM it stops taking requests, writes every track's manifest, lets the recorder finish its pieces, flushes the packet log and exits. The night is not closed by that: the API closes it, and the next relay makes the files.
 
@@ -112,7 +114,7 @@ apps/relay/scripts/assets.sh                         # test media, into apps/rel
 pnpm --filter @smash-clips/relay bundle-page
 cd apps/relay
 scripts/test-env.sh scripts/dev.sh up
-scripts/test-env.sh node scripts/stories.ts all      # or one of: night reload replace feed recorder-kill relay-restart sigterm api-down
+scripts/test-env.sh node scripts/stories.ts all      # or one of: night reload replace feed pause recorder-kill relay-restart sigterm api-down
 scripts/test-env.sh node scripts/stories.ts seek     # four minutes: a long file, read by seeking over HTTP
 scripts/test-env.sh node scripts/stories.ts obs      # a real OBS driven by the companion (needs its image and binaries)
 scripts/test-env.sh node scripts/measure.ts          # CPU and memory of a five-person night

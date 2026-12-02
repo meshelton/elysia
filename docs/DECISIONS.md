@@ -1045,3 +1045,114 @@ The spike in `apps/relay` (D38) is now the relay service, built to the contract 
 - A removed feed's id, a closed room's resume keys and waiting callbacks live in memory and are lost with the process (D41 says what covers for them).
 - The relay does not limit how many rooms, peers or tracks it takes.
 - A capture card and pausing were exercised through the test page; a real screen share was not.
+
+## D45. The relay, the API and the room page joined up (decided alone, 2026-12-02; to confirm)
+
+The three pieces of D42, D43 and D44 were built against stand-ins of each other. Here they were run together for the first time, on one machine: the relay from its image (`scripts/dev-services.sh relay` now starts it with the API's secret, address and bucket), the API with `LIVE_BACKEND=relay`, the site, real Chromium, ffmpeg and a real OBS. **A whole night works end to end on the relay**: join, cameras and microphones, capture card, screen share, OBS through the companion, markers and matches, stop, files, assembly, playback, clips. Nothing is deployed, and LiveKit is untouched and still the default.
+
+Most of it fitted at the first try: all four walkthroughs' pages, tokens, signalling, presence, callbacks, the close and assembly needed no change. What did not fit is below, with what was done about each.
+
+**What was wrong, and the fix**
+
+1. *ffmpeg's WHIP output was refused* (`obs-feed.mjs`, 400 from `POST /v1/whip`). It declares x264's baseline as plain baseline (`42001f`); the router knew constrained baseline, main and high. The router has a fourth H.264 profile. OBS, which declares constrained baseline, was never affected. Test: `relay.test.ts`, a real mediasoup worker taking ffmpeg's offer at five profiles.
+2. *Every camera was recorded as 320x180.* A camera goes up in two sizes; the small one reaches the relay first, and the packet log took the track from its first packet, so each camera's file opened with a second of 320x180 before the 1280x720. The site reads a track's size from the file's header. The packet log now waits for the full size (mediasoup says when its copy has switched; four seconds at most, then it takes what there is and asks for a keyframe). A camera's file therefore begins about a second and a half after the camera was published. Tests: `FullSizeGate` in `room.test.ts`; the story `night` checks the file's header.
+3. *A pause folded a track's file onto its start.* The converter's jitter buffer (`mode=none`) starts a track's time over when the RTP timestamps jump, and a browser's timestamps jump by the length of every mute, every camera off and on, every stall. Seen on a night of 39 s with a 25 s stall: files of 7 s, the second half written over the first. It is `mode=synced` now, which takes the time after a jump from the pcap stream, where the `Retimer` put it. This would have broken the sync of every night in which anyone muted. Tests: the new story `pause` (30 s mute and camera off: the file is as long as the track, with one gap of 30 s, time never backwards); the pipeline's text in `convert.test.ts`.
+4. *One lost packet could wreck the rest of a track's file.* Found by the first night of half an hour. GStreamer's jitter buffer answers a missing sequence number by holding everything after it until the missing packet's time has come on the wall clock; in a conversion, where a night goes by in seconds, that is never. It queued the rest of the track, and once 65536 packets had piled up (22 minutes of sound, one of a 1080p60 picture) it lost its place: it threw half of what it held away and moved the rest. On that night a sound track that had lost two packets three minutes in came out 15 minutes too long with 56% of its packets gone, and the main game picture was missing 170 MB of 1.9 GB while its length looked right. Sound has no retransmission, so on a real network every microphone loses packets. The converter now writes sequence numbers without gaps; a lost packet still shows as the gap its absence leaves in the RTP timestamps, and the `PacketOrderer` still counts it. Nothing shorter than a few minutes could have shown this, and D42's longest file was four. Tests: `convert.test.ts` (lost packets across the 16-bit wrap); the same night's files made again from its packet log.
+5. *Switching camera froze the person's own tile.* Everyone else got the new camera; the page's own elements went on showing the old device's track, which had been stopped. `relayRoom.ts` now moves them. Test: `relayRoom.test.ts`. (LiveKit's client does this itself.)
+6. *The live index grew without bound* (D42's open point). One `index.json` per track, rewritten whole every two seconds. **Contract change:** the index is now `live/<room>/<track>/index/<ms>.json`, files of at most 150 pieces (five minutes), each named after the time its first piece starts at; only the newest is rewritten. `liveIndexFilesFor` picks the two or three files a time range needs out of one listing, and `joinLiveIndexes` puts their pieces in order. The relay's book, the API's reader (`readLiveIndex`), both test helpers and the stories follow. `RelayTrackStorage.liveIndex` is now that prefix. The protocol version stays 1: nothing had been run with the single file outside tests. Tests: three hours of pieces in `convert.test.ts` (no write over 30 kB, no file written after its successor exists, a range in the middle needs at most three files); `relay.test.ts` in core; `relayMedia.test.ts` reads an index kept in three files.
+7. *Unfinished uploads were left behind* by a relay that died while making a room's files (D42's open point). A close now ends them first, per file, before converting. Seen working against MinIO (an upload planted during a night: "cleared 1 unfinished upload left by an earlier close"). A room that is never closed again keeps its leftovers; a lifecycle rule on the real bucket should cover that. Tests: `convert.test.ts`.
+8. *Markers and matches were placed with the API's clock against a zero on the relay's* (D43's open point). The API now measures the difference from the relay's health answer (`nowMs`; an answer that took over half a second is not used) and places markers, matches and the night's end with the relay's clock (`LiveRoom.mediaNow`). On one machine the difference is under a millisecond; the test runs a relay whose clock is 90 s behind. The API's fake relay did not send `nowMs`, as the real one does; it does now.
+9. *A test of D43's raced*: story 5 looked for the close run as `done` at once, and it is `done` a moment after assembly when the machine is quick. It waits for it now.
+
+Also added: `RELAY_EMPTY_ROOM_SECONDS` on the API, to try the empty-room rule without waiting five minutes; `SC_COMPANION_NETWORK=host` for `companion/docker/run.sh site`, so the companion's container reaches a site on this machine; a step in `obs-feed.mjs` (relay only) that stops a second feed from the companion and finds its key refused.
+
+Things that looked wrong and were not: ffmpeg over WHIP sends its first half second in a burst unless told not to (`-readrate_initial_burst 0.01`), which puts a feed's first frame before the moment it was published (D42 says so); the API places such a track at zero, 0.4 s late. Chromium's second fake camera delivers a depth format that produces no picture when switched to; the third does. `mc ls --incomplete` did not show the planted upload that the relay's own listing found.
+
+**What was run, and what it showed**
+
+All on this machine (i9-10850K, 20 threads, other work running at a load of 2 to 6), the relay in Docker from this checkout's sources, MinIO and Postgres in Docker, headless Chromium 158.
+
+- *The walkthroughs, against the real site on the relay*: `relay-media.mjs` (the baseline against its stand-in, 12 steps), `live-two.mjs --backend relay` (7), `live.mjs --backend relay --feeds 2` (12), `obs-feed.mjs --backend relay` (11, with the new step), `site.mjs` (14) and `smash.mjs` (12): all pass. The `--backend` check saw `backend: "relay"`, protocol 1, and the page's socket at `/v1/signal`.
+- *A real OBS through the unchanged companion* (`companion/docker/run.sh site`, a link from `POST /api/live/obs-feeds`): 40 s live at 8.2 Mbit/s with no dropped frames; the room page decoded it at 1920x1080 (D38 and D44 doubted this Chromium could); the session holds picture (1920x1080, 60 fps, H.264 High) and sound starting 14 ms apart; the sound has the 440 Hz game tone at -6 dBFS and the 1000 Hz "room voices" tone at -116 dBFS, which is silence.
+- *Each assembled night was checked against `recorded.json` and the files*: every track in the session with its kind, owner and label; offsets equal to first frame minus the session's zero; lengths from ffprobe equal to last frame minus first within 40 ms (the "56 years" do not occur: the relay's files start at zero); previews made for every picture.
+- *A clip through the real clipper from the relay's files* (the sync pattern: a white flash and a 3 kHz beep at the same instant every second): sound 5 ms ahead of the picture, the same at every flash.
+- *A match during the night* (`MATCH_WORKFLOW=on`): "New match" and "End match" on the page, 40 s apart; the workflow's cut was in the bucket 129 s after "End match" (its second look, two minutes after the first) while the night was still being recorded; 40.10 s long, 1280x720 at 30 fps with one sound track; sound 11 ms after the picture at all 40 flashes. After the night the same run made the match's clip from the assembled files.
+
+**A night of 32 minutes**
+
+Two people in two Chromiums, each with a camera in two sizes and a microphone, each watching the other and one game feed on the stage; two game feeds over WHIP from ffmpeg: the real night's recording (`game-preview.mp4`, read only) re-encoded as OBS would send it, 1920x1080 at 60 fps and 8 Mbit/s with Opus, and the sync pattern at 1280x720. Eight tracks, seven browser consumers, 2.9 million packets (1500 a second, 9.9 Mbit/s) into the log. A match of two minutes in the middle, three markers, one microphone muted for a minute.
+
+Measured every 10 s from `/proc/<pid>/stat` (user plus system time over the interval, as a share of one core) and `VmRSS`:
+
+| | CPU, mean | Memory |
+| --- | --- | --- |
+| The relay's Node process | 9.7% | 259 MB at minute 1, 291 at 20, 292 at 30 |
+| mediasoup's worker | 4.9% | 21 MB |
+| The live recorder (42 threads) | 5.3% | 69 to 74 MB |
+| **The relay in all** | **20% of one core** (largest 10 s sample 25%) | **377 MB**, 389 at the end |
+| The API | 0.7% | 195 to 212 MB |
+
+The same machine was running the two browsers (one decoding 1080p60), both ffmpeg encoders, MinIO, Postgres, the site's dev server and other people's work: 24% of its 20 threads were busy and the load was 5 to 7. Node's memory had been through earlier nights' closes before this one began (it starts near 170 MB) and stopped rising after twenty minutes. Still not measured on two vCPUs.
+
+- Nothing failed during the night: 961 pieces of the packet log (2.30 GB) and 8200 live pieces (2.11 GB) uploaded, none retried away, no callback left waiting, the recorder never restarted. Each track's index was seven files, none over 27 kB.
+- The match was cut from the live pieces while the night went on (120.0 s, in the bucket within three minutes of "End match"), from an index that was by then in three files.
+- The stop: the relay made the eight files (2.10 GB) and reported the room closed 23 s later, with at most 640 MB of memory in all while it did. Assembly took another 5 min 44 s, nearly all of it encoding five half-hour previews.
+- The files, after fix 4: each as long as its track (1922.25 to 1923.82 s, within 40 ms of last frame minus first), the muted minute a gap of 60.02 s in its file. Reading 5 s from near the end of the 1.9 GB picture over a signed link took ffmpeg 0.12 s, 2 requests and 29 MB (1.5% of the file).
+- Picture against sound in the sync feed's two files: sound 2.0 ms after the picture at the start, 2.5 ms in the middle. At the end it is between 1 ms after and 59 ms before, in the two seconds after each of three lost sound packets: the file has no samples for a packet that never came, so until the next fragment the sound sits early by what was lost.
+- Clips from those files through the real clipper took 1.0 s each (the bucket sent 13 MB and 8 MB for them, of 55 MB): sound 11 ms after the picture in the middle of the night; 7 to 47 ms before it near the end, for the same reason. A clip with the game, both cameras and every sound looks right.
+- The site showed this night as 46.8 minutes long, because it was assembled before fix 4 from the file that was 15 minutes too long. The files were made again from the packet log (a second close, after removing `recorded.json`), which took 23 s.
+
+**The lists of D42, D43 and D44, item by item**
+
+| From | Item | Result |
+| --- | --- | --- |
+| D44 | Everything through the real relay and the real join | Done: the walkthroughs above. No misreading of the contract was found in the page, its fake relay or its media tool. |
+| D44 | ICE restart with real media | Done. The relay's processes were frozen for about 20 s (`docker pause`): both pages showed "Reconnecting", sent `restartIce` twice each, and the same four tracks carried on 6 s after the thaw; nobody was dropped. This is also what found fix 3. |
+| D44 | Switching camera or microphone with real devices | Done with Chromium's three fake cameras and two fake microphones: the same published tracks carry on, no message to the relay, the other person keeps decoding. Found fix 5. Real hardware: not here. |
+| D44 | A feed from OBS on the page | Done: real OBS decoded on the stage at 1920x1080. A feed that *declares* H.264 High (ffmpeg with `-profile:v high`) is not shown by this Chromium; OBS declares constrained baseline. |
+| D44 | The grace time and the 20 seconds on a real network; NAT | Not here: one machine, no TURN. The logic was run for real: a socket closed and blocked for longer than the grace time is `lost` on the page 20 s after the drop, and the relay drops the peer at the same moment. |
+| D44 | Firefox and Safari | Not here. |
+| D44 | Whether the recorder takes the webcam's full-size copy | It does, and it also took the first second of the small one: fix 2. |
+| D44 | The `--backend` check in the walkthroughs | Done. |
+| D44 | A resume for a closed room answers `no-room` | Done: the night stopped while one page's socket was down; back on a socket, its resume was answered `no-room` and the page said the night was over. |
+| D43 | The real relay's answers, callback retries, files, clock, `recorded.json` | Done. Retries: the API was killed for 10 s mid-night; a track published meanwhile reached it 5 s after it came back. Clock: fix 8. |
+| D43 | The page joining with a `RelayJoin`; OBS and the companion against a relay `whipUrl` | Done. |
+| D43 | A real night's files through assembly and the clipper over signed links; a night-long file | Done: above and the long run. ffmpeg finds the length of the relay's files and seeks in them over HTTP from the `sidx`. |
+| D43 | The live cut on GStreamer's pieces | Done, twice (40 s and two minutes, the second on a night whose index was in several files). A change of resolution inside a game feed: not tried; nothing here makes a game feed change size. |
+| D43 | Deployed | Not done, by instruction. |
+| D42 | A real network, Firefox, Safari, Spaces or R2, the real server's CPU | Not here. |
+| D42 | Anything longer than four minutes | Done: the long run, which found fix 4. The converter's memory did not grow with the night once that was fixed. |
+| D42 | `index.json` rewritten whole | Fixed: 6. |
+| D42 | The recorder's abort on header extensions | Not seen: no recorder restart in any run here, the long one included. Killing it by hand: health said `restarting` then `running`, every track's live pieces resumed as part 2, and the night's files had no hole. |
+| D42 | Unfinished multipart uploads | Fixed: 7. |
+| D42 | A real screen share | Done with what headless Chromium offers as a screen: 1920x1080 with sound, labelled "Admin's screen" and "Admin's screen audio", watched by the other person and recorded. |
+| D42 | Anchoring on a track's first five seconds; state kept in memory; no limits | Unchanged. |
+| asked | A page reload mid-night | The same room and session; the relay replaced the peer; one person, two recorded tracks per source. |
+| asked | A second tab | The first tab was told `elsewhere` and said so; the second took its place. |
+| asked | Everyone leaving without stopping | With `RELAY_EMPTY_ROOM_SECONDS=20`: the API ended the night 21 s after the last person left and it was assembled. |
+| asked | The relay killed and restarted mid-night | `relay-started` reached the API, which opened the room again 3.9 s after the kill; both pages said the connection was lost and joined again into the same session; the night's nine tracks (five before, four after) were all made into files, the first run's ending 0.4 s before the kill. |
+| asked | The API killed and restarted mid-night | Media carried on between the two people; a capture card added meanwhile was in the session at the end. |
+| asked | A member who is not an admin cannot stop the night | No button, and 403 from the API (`live-two.mjs`). |
+| asked | An OBS feed stopped from the companion, and its key then refused | 403, while the other feed stayed live (`obs-feed.mjs`). |
+
+**A match shown on the site** is still not built (D43). It needs: an event in `packages/core` (say `MatchCutMade`, version 1: `matchId`, `sessionId`, the file's key, the range on the session's timeline, when it was made), written by the workflow's `encode-live` step through `MatchCommands` under the idempotency key of the run; the match's read model and `MatchView` carrying the key, and the API handing out a signed link as it does for previews; a place on the room page and the session page to play it; and the session's deletion already covers the file (`sessions/<id>/`).
+
+**Still not verified**
+
+- A real network: NAT, packet loss, no TURN, TCP fallback; the grace time and ICE restart when a real path changes.
+- Firefox and Safari; real cameras, microphones and capture cards; a phone.
+- The real server (2 vCPUs): every measurement here is from a 20-thread desktop.
+- DigitalOcean Spaces or R2 as the bucket, including the listing of unfinished uploads by key.
+- The clip renderer service on the relay's files (clips were rendered in the API's process).
+- A night of several hours; more than two people with more than two feeds for longer than the measurement of D42.
+- A game feed that changes resolution during a match cut from the live pieces.
+- Two machines with different clocks (fix 8 is tested with a fake relay only).
+
+**Open**
+
+- A sound packet that never came leaves the sound up to its length early for up to two seconds (above). Writing an empty Opus frame in its place would keep the time exact.
+- The real OBS in the companion's Docker test sends a black picture (every sampled frame of the recording is at level 0, and the room page showed black live), with the right size, rate and sound. The same picture goes through a relay that only forwards packets, so this is OBS's window capture under Xvfb; it was not chased.
+
+- A camera's first second and a half is not recorded (fix 2). Recording the small size for that moment and marking the file's size from its largest would keep it; nothing asked for it.
+- A sender that bursts at its start is placed up to the burst too late when it is the night's first track (the clamp at zero).
+- The match workflow looks every two minutes, so a cut appears two to four minutes after "End match". A shorter wait while the night is on would make that seconds.

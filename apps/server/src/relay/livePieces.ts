@@ -5,7 +5,8 @@
  *
  * A track's live recording is short fragmented-MP4 pieces,
  * `live/<room>/<track>/<part>/00001.m4s` onwards, each the part's init
- * boxes followed by one fragment, and `index.json` beside them listing each
+ * boxes followed by one fragment, and an index beside them
+ * (`live/<room>/<track>/index/<ms>.json`, files of five minutes) listing each
  * piece with the Unix time it starts at. The timestamps inside are Unix time
  * too, so pieces of different tracks line up without arithmetic.
  *

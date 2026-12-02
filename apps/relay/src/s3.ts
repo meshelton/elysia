@@ -91,8 +91,9 @@ export const listObjects = async (config: S3Config, prefix: string): Promise<{ k
 /**
  * An upload in parts, for a file that is produced as a stream and may be
  * gigabytes. Nothing appears at the key until `complete`; an upload that is
- * abandoned leaves no object behind (its parts linger until the bucket's
- * lifecycle rule, or `abort`, removes them).
+ * abandoned leaves no object behind (its parts linger until `abort`, the
+ * next close of the room (`abortMultipartUploads`) or the bucket's lifecycle
+ * rule removes them).
  */
 export type MultipartUpload = {
   /** Uploads part `number` (from 1). Parts may be sent in any order; the file is their bodies in number order. */

@@ -126,6 +126,8 @@ export class TrackConversion {
   private packets = 0;
   private failed: string | undefined;
   private lastArrivalMicros = 0;
+  /** The sequence number the next packet is written with: the first packet's own, then one more each time. */
+  private nextSequence: number | undefined;
 
   readonly manifest: RelayTrackManifest;
   private readonly openSink: (manifest: RelayTrackManifest) => FileSink;
@@ -179,6 +181,16 @@ export class TrackConversion {
     writeRecord(record, 0, Math.round(placed.timeMicros), this.manifest.logPort, bytes);
     // The RTP timestamp sits four bytes into the packet, which follows the record's own headers.
     record.writeUInt32BE(placed.rtpTimestamp, RECORD_OVERHEAD + 4);
+    // The sequence number, two bytes in, is written without gaps. GStreamer's jitter buffer answers a missing
+    // sequence number by holding everything that follows until the missing packet's time has come on the
+    // wall clock, which in a conversion (a night in seconds) is never: it queued the rest of the track, and
+    // once 65536 packets had piled up (22 minutes of sound) it lost its place, threw half of them away and
+    // moved the rest by 22 minutes. Seen on the first night of half an hour (D45): one microphone-like track
+    // that had lost two packets three minutes in. A packet that never came still shows in the file, as the
+    // gap its absence leaves in the RTP timestamps; and what was lost is counted by the `PacketOrderer`.
+    this.nextSequence ??= packet.sequence & 0xffff;
+    record.writeUInt16BE(this.nextSequence, RECORD_OVERHEAD + 2);
+    this.nextSequence = (this.nextSequence + 1) & 0xffff;
     this.out.push(record);
     this.outBytes += record.length;
     this.packets++;

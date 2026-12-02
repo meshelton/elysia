@@ -44,16 +44,37 @@ The renderer prints a line when each render starts and ends, and the API logs `c
 
 **The match workflow** (D39). `export MATCH_WORKFLOW=on` before starting the API, and every match that ends from then on gets a clip of the whole match and one of each of its first five highlights, made by the system. `node apps/server/src/app/seed-smash.ts` with the API running shows it: seven runs and nineteen clips in about half a minute.
 
-**The live room on the relay** (D40, D41, D43). LiveKit runs the live room unless the API is told otherwise. To run it on the media relay (`apps/relay`) instead, skip the `live` step and write the API's settings for a relay at an address:
+**The live room on the relay** (D40 to D45). LiveKit runs the live room unless the API is told otherwise. A whole night on the media relay (`apps/relay`) instead, on this machine:
 
 ```sh
 scripts/dev-services.sh up
-scripts/dev-services.sh relay http://127.0.0.1:8787   # the address is the relay's HTTP port; this is the default
+scripts/dev-services.sh relay        # instead of "live": the API's settings, and the relay itself from its image
 set -a; source .env.dev; set +a
-node apps/server/src/app/main.ts
+node apps/server/src/app/main.ts     # the API, port 3000
+pnpm --filter @smash-clips/web dev   # the site, http://localhost:5173
 ```
 
-That adds four settings to `.env.dev` and starts nothing:
+The first `relay` builds the relay's image, which takes about five minutes. It starts the relay (container `sc-relay-dev`, HTTP on 8787, media on UDP and TCP 44444) with the API's secret, the API's address for its callbacks and the API's own bucket; `apps/relay/scripts/dev.sh logs` follows its log, and `scripts/dev-services.sh down` stops it with everything else. Sign in, open the Live page in two browsers, join, add a game feed, press **Stop for the night**; the session is in the list about twenty seconds later. The walkthroughs do the same, and fail unless the site really runs on the relay:
+
+```sh
+node apps/web/e2e/live-two.mjs --backend relay           # two people
+node apps/web/e2e/live.mjs --backend relay --feeds 2     # a whole night, to a clip from the recordings
+node apps/web/e2e/obs-feed.mjs --backend relay           # "Go live with OBS", with ffmpeg as OBS
+node apps/web/e2e/relay-hard.mjs                         # what a quiet night never meets; about ten minutes
+```
+
+`relay-hard.mjs` runs eleven nights that go wrong on purpose: a dropped socket, a reload, a second tab, everyone leaving, the night stopped while someone's socket is down, the relay killed, the recorder killed, media stalling for twenty seconds, a change of camera, a screen share. It kills, freezes and restarts the relay's container, and wants two settings more: `RELAY_DEBUG=1` in front of `scripts/dev-services.sh relay`, and `RELAY_EMPTY_ROOM_SECONDS=20` in front of the API. Its header lists the scenarios; name some to run only those.
+
+A real OBS, driven by the companion in Docker (D30), into the same night. The link is what **Go live with OBS** hands out; from a terminal, signed in as in "Durable work" below:
+
+```sh
+curl -s -b jar -H 'content-type: application/json' -H "origin: $BASE_URL" -d '{"label":"Test Game"}' $BASE_URL/api/live/obs-feeds   # {"link":"smashclips://feed?…"}
+SC_COMPANION_NETWORK=host companion/docker/run.sh site '<link>' 40
+```
+
+`SC_COMPANION_NETWORK=host` puts the container on this machine's network, where the local site and relay listen. The feed's recording must hold the 440 Hz game tone and not the 1000 Hz "room voices" tone.
+
+The API's settings, which `relay` writes into `.env.dev`:
 
 | Setting | What it is |
 | --- | --- |
@@ -61,23 +82,26 @@ That adds four settings to `.env.dev` and starts nothing:
 | `RELAY_PUBLIC_URL` | The relay as browsers and OBS reach it, an origin with no path. The room page is sent to `ws(s)://…/v1/signal`, OBS to `…/v1/whip`. |
 | `RELAY_INTERNAL_URL` | The relay as the API reaches it for commands. The public address when unset. |
 | `RELAY_SECRET` | Shared with the relay, 32 characters or more. The API refuses to start without it when the relay is chosen. |
+| `RELAY_EMPTY_ROOM_SECONDS` | Not written; for trying things out. How long a room may stay empty before its night is ended. Unset, five minutes. |
 
-The relay is started separately, with the same `RELAY_SECRET`, `RELAY_API_URL` set to the API's own address (`http://127.0.0.1:3000`; its callbacks go to `/api/webhooks/relay` there) and the bucket of `.env.dev` in its `RELAY_S3_*` settings. The `relay` step of `scripts/dev-services.sh` has a marked place where that start command goes once the relay's `apps/relay/scripts/dev.sh` is in.
-
-What to expect: `GET /api/live` says `available` once the relay's `/v1/health` answers. The API starts whether or not the relay is up, and looks at the relay's rooms when either of them starts. If joining answers 503 while the relay is up, the API's log says which command the relay refused; a 401 there means the two secrets differ. Three more kinds of durable run show under `/api/admin/workflows` (below): `RelayEmptyRoom` (a room that emptied is closed after five minutes), `RelayRoomClose` (a close is asked for again every minute until the relay has reported the room's files) and, as before, `SessionAssembly`, which on the relay waits for that report. With `MATCH_WORKFLOW=on`, a match that ends during the night is also cut from the relay's live pieces to `sessions/<session>/matches/<match>.mp4` in the bucket.
+- `scripts/dev-services.sh relay http://127.0.0.1:8788` runs the relay on another port. `RELAY_START=0` in front writes the settings only, for a relay that is run some other way; it then needs the same `RELAY_SECRET`, `RELAY_API_URL=http://127.0.0.1:3000` and the bucket of `.env.dev` in its `RELAY_S3_*` settings. `RELAY_MEDIA_PORT`, `RELAY_DEV_MOUNT=1` (run this checkout's sources in the image, no rebuild after an edit) and `RELAY_DEBUG=1` in front are passed on to `apps/relay/scripts/dev.sh`.
+- `GET /api/live` says `available` once the relay's `/v1/health` answers. The API starts whether or not the relay is up, and looks at the relay's rooms when either of them starts. If joining answers 503 while the relay is up, the API's log says which command the relay refused; a 401 there means the two secrets differ.
+- Three more kinds of durable run show under `/api/admin/workflows` (below): `RelayEmptyRoom` (a room that emptied is closed after the wait), `RelayRoomClose` (a close is asked for again every minute until the relay has reported the room's files) and, as before, `SessionAssembly`, which on the relay waits for that report.
+- With `MATCH_WORKFLOW=on`, a match ended with **End match** during the night is cut from the relay's live pieces about two minutes later, while the night goes on, to `sessions/<session>/matches/<match>.mp4` in the bucket (nothing on the site shows it yet, D45), and gets its clip as before once the night is assembled.
+- What a night leaves in the bucket: `raw/<session>/` (the packet log, the manifests, and after the stop `files/<track>.mp4` and `recorded.json`), `live/<session>/` (the live pieces and their index) and, once assembled, `sessions/<session>/`.
 
 `pnpm check` runs the pin check, the typecheck and every test. It needs Docker for one throwaway Postgres.
 
-### The relay (D42)
+### The relay by itself (D42)
 
-The mediasoup relay that is to replace LiveKit runs beside all of this, from its production image. LiveKit stays the default; the API uses the relay when `LIVE_BACKEND=relay`.
+The relay also runs without the site, from the same image, with a MinIO of its own:
 
 ```sh
-apps/relay/scripts/dev.sh up      # the relay (port 8787, media on 44444) and a MinIO of its own (9100); the first run builds the image
+apps/relay/scripts/dev.sh up      # the relay (port 8787, media on 44444) and its MinIO (9100); the first run builds the image
 apps/relay/scripts/dev.sh down
 ```
 
-`up` prints the four settings the API needs (`LIVE_BACKEND`, `RELAY_PUBLIC_URL`, `RELAY_INTERNAL_URL`, `RELAY_SECRET`) and the bucket it writes to. To make it use the API's bucket, secret and address, give them in the environment (`RELAY_S3_ENDPOINT`, `RELAY_S3_BUCKET`, `RELAY_S3_ACCESS_KEY`, `RELAY_S3_SECRET_KEY`, `RELAY_SECRET`, `RELAY_API_URL`); `apps/relay/README.md` has the list. It refuses to start on a port that is taken.
+`up` prints the four settings the API needs and the bucket it writes to; `apps/relay/README.md` has every variable. It refuses to start on a port that is taken. After changing anything under `apps/relay` or `packages/core`, `apps/relay/scripts/dev.sh build` makes the image again.
 
 The relay's own real-run tests need no API: `cd apps/relay`, then `scripts/assets.sh`, `pnpm bundle-page`, `scripts/test-env.sh scripts/dev.sh up` and `scripts/test-env.sh node scripts/stories.ts all`. They use their own ports and container names (`sc-relay-test`), so they can run beside the stack above.
 

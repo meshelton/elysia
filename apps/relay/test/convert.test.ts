@@ -152,6 +152,28 @@ describe("one track's conversion", () => {
     expect("recorded" in outcome && outcome.recorded.lastFrameAtMs - outcome.recorded.firstFrameAtMs).toBeGreaterThan(79_000);
   });
 
+  // The first half-hour night (D45): two packets of a sound track never came, three minutes in. GStreamer's
+  // jitter buffer waits for a missing sequence number by the wall clock, so in a conversion it held the rest of
+  // the track, and 65536 packets later lost its place: half the track thrown away, the rest moved by 22 minutes.
+  it("writes sequence numbers without gaps, and leaves a lost packet's gap in the timestamps alone", async () => {
+    const sink = collecting();
+    const conversion = new TrackConversion(manifest(1, { audio: true }), sink.openSink);
+    // Ten seconds of sound from sequence number 65400, so the numbers also wrap; packets 100, 101 and 300 never arrive.
+    const lost = new Set([100, 101, 300]);
+    for (const record of steady(5002, 1_000_000_000, 10, 1, 65_400).filter((_, n) => !lost.has(n))) conversion.push(record);
+    const outcome = await conversion.finish();
+    const written = sink.records(id(1));
+    expect(written).toHaveLength(497);
+    // No gap for a jitter buffer to wait at: each number follows the one before, through the wrap.
+    expect(written.map((r) => r.payload.readUInt16BE(2))).toEqual(Array.from({ length: 497 }, (_, n) => (65_400 + n) & 0xffff));
+    // The loss is still there to hear: 60 ms and 40 ms between the packets on either side, in time and in the RTP timestamps.
+    const steps = written.slice(1).map((r, i) => r.timeMicros - written[i]!.timeMicros);
+    expect(steps.filter((step) => step !== 20_000)).toEqual([60_000, 40_000]);
+    const ticks = written.slice(1).map((r, i) => r.payload.readUInt32BE(4) - written[i]!.payload.readUInt32BE(4));
+    expect(ticks.filter((tick) => tick !== 960)).toEqual([2880, 1920]);
+    expect(outcome).toMatchObject({ counts: { packets: 497, missing: 3 }, recorded: { firstFrameAtMs: 1_000_000, lastFrameAtMs: 1_009_980 } });
+  });
+
   it("says why there is no file: nothing arrived, or the conversion failed", async () => {
     const silent = new TrackConversion(manifest(1), collecting().openSink);
     expect(await silent.finish()).toEqual({ unrecorded: "no media arrived" });
