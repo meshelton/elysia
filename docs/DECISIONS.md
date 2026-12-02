@@ -777,3 +777,23 @@ Asked for by the user, 2026-12-02. A spike only: nothing here is deployed and no
 - This machine's Chromium cannot watch a publisher that declares H.264 High; OBS declares baseline while sending High, which was recorded but not watched in a browser.
 
 **If adopted**, it replaces `apps/server/src/livekit/`, `apps/web/src/features/live/livekitRoom.ts` (the page's `LiveRoom` interface stays), the media half of `infra/`, and the raw-recording contract assembly reads (pieces instead of one file per track). The companion and its contract are unchanged. Roughly two to three months of work; the report lists it.
+
+## D40. Building the relay out (decided alone while the user slept, 2026-12-02; to confirm)
+
+The user asked, before going to sleep: "If the gstreamer and relay setup seems viable could you build that out?" I had said I would judge the spike (D38) on four things, each measured:
+
+| Test | Result |
+| --- | --- |
+| OBS and browsers publish and watch through it | Yes: browsers with simulcast, ffmpeg and real OBS over WHIP, the companion unchanged |
+| Recordings are correct, also under packet loss and when a publisher drops | Yes for the packet log (bit-identical to what was sent); the live pieces have known gaps |
+| A relay or recorder crash loses seconds, not the night | Yes: 1.7 s of the packet log |
+| It fits beside the site on the small server | Memory yes. CPU unmeasured on the real size: half to three-quarters of one desktop core for a five-person night with both recorders |
+
+Three of four are met and the fourth is open, so I am building it, and not deploying it. Choices made alone:
+
+- **The packet log is the record of a night.** It had no gaps in any test. When a night ends, each track's file is made from it, and assembly carries on from those files as it does today.
+- **The live pieces are kept as well,** for reading a time range while the night is still going (per-game processing, D39's `MatchWatchable`). Their gaps do not matter for that.
+- **Both recorders run,** which is the dearer row of the spike's table. If the real server cannot carry both, the live pieces are the one to drop.
+- **The recorder is driven by GStreamer's own Python bindings** for now (200 lines). A Rust one is the alternative once the detector reads from GStreamer too.
+- **LiveKit stays** in the repository and stays the default. The relay is a second way to run the room, chosen by a setting, until the user has seen it work and says to remove LiveKit.
+- **Nothing is deployed.** The first run on the real server is also the measurement of whether it fits; that waits for the user.
