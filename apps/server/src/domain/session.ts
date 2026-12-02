@@ -11,6 +11,7 @@ import {
   SessionAssembled,
   SessionDeleted,
   SessionEnded,
+  SessionModuleSet,
   SessionRenamed,
   SessionStarted,
   TrackRecorded,
@@ -38,6 +39,8 @@ export type SessionState =
       readonly feeds: ReadonlyMap<Id, PublishedFeed>;
       /** Set once assembled. */
       readonly duration?: number;
+      /** The game module, when the session has one. */
+      readonly moduleId?: string;
     };
 
 /** The part of a published feed that its recording inherits. */
@@ -76,6 +79,8 @@ export type SessionCommand =
   | { readonly type: "end"; readonly endedAt: Date }
   | { readonly type: "assemble"; readonly duration: number; readonly referenceTrackId: Id; readonly tracks: ReadonlyArray<AssembledTrack> }
   | { readonly type: "rename"; readonly title: string }
+  /** The night turned out to be a night of this game: its detector has reported in. */
+  | { readonly type: "setModule"; readonly moduleId: string }
   | { readonly type: "delete" };
 
 export const initial: SessionState = { status: "absent" };
@@ -86,7 +91,14 @@ export const evolve = (state: SessionState, event: Fact): SessionState => {
   if (event.type === "SessionStarted") {
     // A second SessionStarted cannot be written by `decide`; ignore it rather than reset.
     if (state.status !== "absent") return state;
-    return { status: "recording", title: event.payload.title, startedAt: event.payload.startedAt, trackFiles: new Map(), feeds: new Map() };
+    return {
+      status: "recording",
+      title: event.payload.title,
+      startedAt: event.payload.startedAt,
+      trackFiles: new Map(),
+      feeds: new Map(),
+      ...(event.payload.moduleId === undefined ? {} : { moduleId: event.payload.moduleId }),
+    };
   }
   if (state.status === "absent") return state;
   switch (event.type) {
@@ -105,6 +117,8 @@ export const evolve = (state: SessionState, event: Fact): SessionState => {
       return { ...state, status: "assembled", duration: event.payload.duration };
     case "SessionRenamed":
       return { ...state, title: event.payload.title };
+    case "SessionModuleSet":
+      return { ...state, moduleId: event.payload.moduleId };
     case "SessionDeleted":
       return { status: "deleted" };
     default:
@@ -219,6 +233,11 @@ export const decide = (state: SessionState, command: SessionCommand): Decision =
     }
     case "rename":
       return command.title === state.title ? nothingToDo : accept(draft(SessionRenamed, { title: command.title }));
+    case "setModule":
+      if (state.moduleId === command.moduleId) return nothingToDo;
+      // One night, one game. A second game's detector reporting on the same night is a mistake somewhere.
+      if (state.moduleId !== undefined) return reject(`the session already belongs to the module "${state.moduleId}"`);
+      return accept(draft(SessionModuleSet, { moduleId: command.moduleId }));
     case "delete":
       return accept(draft(SessionDeleted, {}));
   }

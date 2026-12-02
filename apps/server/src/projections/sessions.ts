@@ -87,6 +87,13 @@ export const sessionsProjection = defineProjection(coreEvents, {
         yield* sql`update read_sessions set title = ${event.payload.title} where id = ${sessionId}`;
       }),
 
+    SessionModuleSet: (event) =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient;
+        const sessionId = yield* entityId(event, "session");
+        yield* sql`update read_sessions set module_id = ${event.payload.moduleId} where id = ${sessionId}`;
+      }),
+
     SessionDeleted: (event) =>
       Effect.gen(function* () {
         const sql = yield* SqlClient;

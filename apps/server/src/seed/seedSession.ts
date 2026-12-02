@@ -26,6 +26,8 @@ export interface SeedOptions {
   readonly duration?: number;
   /** One camera per label. Default two. */
   readonly cameras?: ReadonlyArray<string>;
+  /** Whose camera each one is, in the order of `cameras`: user ids, or undefined for nobody's. Default nobody's. */
+  readonly cameraOwners?: ReadonlyArray<string | undefined>;
   /** One mic per label. Default two. */
   readonly mics?: ReadonlyArray<string>;
   /** When the night began. Default: `duration` seconds ago. */
@@ -70,6 +72,7 @@ interface SeedTrack {
   readonly info: MediaInfo;
   /** The local preview file, for tracks that get one. */
   readonly previewPath?: string;
+  readonly ownerUserId?: string;
 }
 
 /**
@@ -79,11 +82,15 @@ interface SeedTrack {
  */
 export const assembledTrack = (
   sessionId: Id,
-  track: Pick<SeedTrack, "trackId" | "kind" | "label" | "extension" | "info"> & { readonly previewPath?: string },
+  track: Pick<SeedTrack, "trackId" | "kind" | "label" | "extension" | "info"> & {
+    readonly previewPath?: string;
+    readonly ownerUserId?: string;
+  },
 ): AssembledTrack => ({
   trackId: track.trackId,
   kind: track.kind,
   label: track.label,
+  ...(track.ownerUserId === undefined ? {} : { ownerUserId: track.ownerUserId }),
   // Generated tracks all start at the same instant.
   offset: 0,
   original: mediaKeys.original(sessionId, track.trackId, track.extension),
@@ -130,7 +137,7 @@ const seedIn = (directory: string, options: SeedOptions) =>
       return Effect.as(makeCameraPreview({ camera: camera.path, output }), output);
     });
 
-    const describe = (kind: TrackKind, name: string, label: string, path: string, previewPath?: string) =>
+    const describe = (kind: TrackKind, name: string, label: string, path: string, previewPath?: string, ownerUserId?: string) =>
       Effect.map(
         probe(path),
         (info): SeedTrack => ({
@@ -141,13 +148,14 @@ const seedIn = (directory: string, options: SeedOptions) =>
           extension: extname(path).slice(1),
           info,
           ...(previewPath === undefined ? {} : { previewPath }),
+          ...(ownerUserId === undefined ? {} : { ownerUserId }),
         }),
       );
     const game = yield* describe("game", "game", "Game", media.game.path, gamePreview);
     const tracks: ReadonlyArray<SeedTrack> = [
       game,
       ...(yield* Effect.forEach(media.cameras, (camera, index) =>
-        describe("camera", `camera-${index}`, camera.label, camera.path, cameraPreviews[index]),
+        describe("camera", `camera-${index}`, camera.label, camera.path, cameraPreviews[index], options.cameraOwners?.[index]),
       )),
       ...(yield* Effect.forEach(media.mics, (mic, index) => describe("mic", `mic-${index}`, mic.label, mic.path))),
     ];
@@ -191,6 +199,7 @@ const seedIn = (directory: string, options: SeedOptions) =>
           trackId: track.trackId,
           kind: track.kind,
           label: track.label,
+          ...(track.ownerUserId === undefined ? {} : { ownerUserId: track.ownerUserId }),
           startedAt,
           endedAt: new Date(startedAt.getTime() + track.info.duration * 1000),
           file: mediaKeys.original(sessionId, track.trackId, track.extension),

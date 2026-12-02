@@ -16,6 +16,7 @@ import {
   type ClipLayout,
   type ClipRequest,
   type ClipSummary,
+  type Highlight,
   type PublicClip,
   type Id,
   type SessionDetail,
@@ -103,6 +104,8 @@ export const sessionDetail = <E>(
   record: SessionDetailRecord,
   clips: ReadonlyArray<ClipRecord>,
   link: Link<E>,
+  /** From the session's game module (`Highlights`). */
+  highlights: ReadonlyArray<Highlight> = [],
 ): Effect.Effect<SessionDetail, E> =>
   Effect.gen(function* () {
     const tracks = yield* Effect.forEach(record.tracks, (track) => trackView(track, link), { concurrency: 8 });
@@ -124,6 +127,10 @@ export const sessionDetail = <E>(
         source: marker.source,
       })),
       clips: clipViews,
+      highlights: highlights
+        // A highlight the session's timeline cannot hold (a negative time out of bad data) is left out.
+        .filter((highlight) => Number.isFinite(highlight.at) && highlight.at >= 0)
+        .map((highlight) => ({ at: highlight.at, label: highlight.label, trackIds: [...highlight.trackIds] })),
     };
   });
 

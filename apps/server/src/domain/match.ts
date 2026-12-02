@@ -1,11 +1,13 @@
 /**
- * The rules of a match's stream.
+ * The rules of a match's stream, as far as a person's commands go.
  *
- * A match is started and then ended, once each. Its times are seconds on its
- * session's timeline. For now a person starts and ends matches by hand; the
- * detectors that will also write here arrive with the game modules.
+ * A match is started and then ended, once each, and can be corrected at any
+ * time after it exists. Its times are seconds on its session's timeline.
+ *
+ * A detector writes to the same streams by another road: a game module's
+ * rules decide its events (`apps/server/src/detection`), not this file.
  */
-import { MatchEnded, MatchStarted, type Id } from "@smash-clips/core";
+import { MatchCorrected, MatchEnded, MatchStarted, type Id } from "@smash-clips/core";
 import { accept, draft, notFound, reject, type Decision, type Fact, type Logic } from "./decision.ts";
 
 export type MatchState =
@@ -15,7 +17,9 @@ export type MatchState =
 
 export type MatchCommand =
   | { readonly type: "start"; readonly matchId: Id; readonly sessionId: Id; readonly startedAt: number; readonly mode?: string | undefined }
-  | { readonly type: "end"; readonly endedAt: number };
+  | { readonly type: "end"; readonly endedAt: number }
+  /** "Fix this match". `fields` are checked by whoever knows what they mean: the core's by `matchRuns.ts`, a module's by the module. */
+  | { readonly type: "correct"; readonly correctedByUserId: string; readonly fields: Readonly<Record<string, unknown>> };
 
 export const initial: MatchState = { status: "absent" };
 
@@ -47,6 +51,10 @@ export const decide = (state: MatchState, command: MatchCommand): Decision => {
   }
 
   if (state.status === "absent") return notFound;
+  if (command.type === "correct") {
+    if (Object.keys(command.fields).length === 0) return reject("the correction changes nothing");
+    return accept({ definition: MatchCorrected, payload: { correctedByUserId: command.correctedByUserId, fields: command.fields } });
+  }
   if (state.status === "ended") return reject("the match has already ended");
   // Written so that a NaN is rejected too.
   if (!(command.endedAt > state.startedAt)) return reject("the match must end after it starts");

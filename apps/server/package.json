@@ -15,6 +15,7 @@
     "@effect/sql-pg": "catalog:",
     "@smash-clips/clipper": "workspace:*",
     "@smash-clips/core": "workspace:*",
+    "@smash-clips/module-smash": "workspace:*",
     "alchemy": "catalog:",
     "effect": "catalog:",
     "livekit-server-sdk": "catalog:",

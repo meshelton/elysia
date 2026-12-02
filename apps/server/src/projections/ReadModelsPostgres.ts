@@ -16,6 +16,7 @@ import { getPlayerByUser, playersProjection } from "./players.ts";
 import type { Projection } from "./Projection.ts";
 import { ProjectionRunner, type ProjectionRunnerOptions } from "./runner.ts";
 import { getSession, listSessions, listSessionsWithStatus, sessionsProjection } from "./sessions.ts";
+import { smashProjection } from "../smash/projection.ts";
 
 /**
  * One projection per kind of stream rather than one for everything, so that
@@ -27,6 +28,8 @@ export const readModelProjections: ReadonlyArray<Projection> = [
   matchesProjection,
   clipsProjection,
   playersProjection,
+  // Game modules' own projections.
+  smashProjection,
 ];
 
 const readError = <A>(effect: Effect.Effect<A, SqlError>): Effect.Effect<A, ReadModelError> =>

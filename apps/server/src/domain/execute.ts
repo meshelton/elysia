@@ -21,6 +21,9 @@ import { draftToFact, fold, toNewEvents, type Fact, type Logic } from "./decisio
  */
 export const MAX_ATTEMPTS = 8;
 
+/** A module's events are named `<module id>/<name>`; the core's never have a slash. */
+const isCoreEvent = (event: { readonly type: string }): boolean => !event.type.includes("/");
+
 /** The kinds of stream that have logic here. Also the `kind` a `NotFound` carries. */
 export type StreamKindWithLogic = "session" | "clip" | "player" | "match";
 
@@ -45,7 +48,10 @@ export const execute = <State, Command>(
   const attempt = (number: number): Effect.Effect<ReadonlyArray<Fact>, NotFound | Rejected | EventStoreError> =>
     Effect.gen(function* () {
       const stored = yield* store.readStream(stream);
-      const events = yield* Effect.forEach(stored, (event) => coreEvents.decode(event)).pipe(
+      // A game module's own events (`smash/KO`) sit on match streams next to
+      // the core's. None of the logic here looks at them, so they are passed
+      // over; they still count for the stream's version below.
+      const events = yield* Effect.forEach(stored.filter(isCoreEvent), (event) => coreEvents.decode(event)).pipe(
         // The log holds something this code cannot read. Not the caller's fault, and not a rejection.
         Effect.mapError((error) => new EventStoreError({ message: `cannot decode ${error.type} in ${stream}: ${error.message}` })),
       );

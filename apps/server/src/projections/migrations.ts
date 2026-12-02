@@ -156,11 +156,41 @@ const recordingsAndMatches = Effect.gen(function* () {
   yield* sql`truncate table read_sessions, read_session_tracks, read_session_markers`;
 });
 
+const detectorRuns = Effect.gen(function* () {
+  const sql = yield* SqlClient;
+
+  // One row per match stream: the fold of its core events (`matchRuns.ts` in
+  // the core). `read_matches` is that fold's summary, and has no row for a
+  // match no detector run still counts for or that a person deleted.
+  yield* sql`create table read_match_states (id text primary key, state jsonb not null)`;
+
+  // The Smash module's own table: one row per match stream, holding the fold
+  // of everything on it (`packages/modules/smash/src/state.ts`). The match
+  // lists and the stats are computed from these rows when they are read.
+  yield* sql`
+    create table read_smash_matches (
+      id text primary key,
+      -- Null until the stream's MatchStarted has been seen.
+      session_id text,
+      state jsonb not null,
+      seq bigint not null
+    )`;
+  yield* sql`create index read_smash_matches_session on read_smash_matches (session_id)`;
+
+  // The matches projection now keeps a state per match. Send it back to the
+  // start so it refills both tables (same order as in 0002: the checkpoint
+  // first, the tables second).
+  yield* sql`update projection_checkpoints set last_seq = 0, updated_at = now() where name = 'matches'`;
+  yield* sql`truncate table read_matches`;
+  // SessionModuleSet is new; a log written before this code has none, so the sessions need no replay.
+});
+
 /** Bring the read side's tables up to date. Safe to run on every start. */
 export const migrateReadModels = Migrator.make({})({
   loader: Migrator.fromRecord({
     "0001_read_models": initial,
     "0002_recordings_and_matches": recordingsAndMatches,
+    "0003_detector_runs": detectorRuns,
   }),
   table: "projection_migrations",
 });

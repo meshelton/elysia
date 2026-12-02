@@ -4,7 +4,7 @@
  * A merged player keeps its row, pointing at the player that replaced it, so
  * that a name linked to it later still lands on the right player.
  */
-import { coreEvents, type Id } from "@smash-clips/core";
+import { coreEvents, type Id, type KnownPlayer } from "@smash-clips/core";
 import * as Effect from "effect/Effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
@@ -75,5 +75,25 @@ export const getPlayerByUser = (sql: SqlClient, userId: string): Effect.Effect<P
         ...(player.user_id === null ? {} : { userId: player.user_id }),
         onlineNames: onlineNames.map((row) => ({ name: row.name, moduleId: row.module_id })),
       };
+    }),
+  );
+
+/** Every player in order of registration, merged ones included, each with the names that are theirs today. */
+export const listPlayers = (sql: SqlClient): Effect.Effect<ReadonlyArray<KnownPlayer>, SqlError> =>
+  sql.withTransaction(
+    Effect.gen(function* () {
+      const players = yield* sql<{ id: string; display_name: string; user_id: string | null; merged_into: string | null }>`
+        select id, display_name, user_id, merged_into from read_players order by seq`;
+      const names = yield* sql<{ player_id: string; name: string; module_id: string }>`
+        select player_id, name, module_id from read_player_online_names order by seq`;
+      return players.map((player) => ({
+        id: player.id as Id,
+        displayName: player.display_name,
+        ...(player.user_id === null ? {} : { userId: player.user_id }),
+        ...(player.merged_into === null ? {} : { mergedInto: player.merged_into as Id }),
+        onlineNames: names
+          .filter((row) => row.player_id === player.id)
+          .map((row) => ({ name: row.name, moduleId: row.module_id })),
+      }));
     }),
   );

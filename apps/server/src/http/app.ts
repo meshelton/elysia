@@ -30,6 +30,7 @@ import { answerInternalError } from "./errors.ts";
 import { HandlersLive } from "./handlers.ts";
 import { LiveKitWebhookLive } from "./live.ts";
 import { AdminOnlyLive, AuthenticatedLive } from "./middleware.ts";
+import { ModuleApisLive } from "../modules/installed.ts";
 
 /** Where BetterAuth is mounted. It must match the base path BetterAuth itself is configured with. */
 export const AUTH_PATH = "/api/auth";
@@ -69,6 +70,9 @@ export const ApiLive = HttpApiBuilder.layer(Api).pipe(
  */
 export const HttpAppLive = Layer.mergeAll(ApiLive, AuthRoutesLive, LiveKitWebhookLive);
 
+/** The application plus the game modules' own APIs: what the real server serves. */
+export const SiteLive = Layer.mergeAll(HttpAppLive, ModuleApisLive.pipe(Layer.provide([AuthenticatedLive, AdminOnlyLive])));
+
 export interface ServeOptions {
   /** 0 picks a free port; read it back from the `HttpServer` service's `address`. */
   readonly port: number;
@@ -76,17 +80,20 @@ export interface ServeOptions {
   readonly host?: string;
 }
 
+const nodeServer = (options: ServeOptions) =>
+  NodeHttpServer.layer(createServer, {
+    port: options.port,
+    ...(options.host === undefined ? {} : { host: options.host }),
+  });
+
 /**
  * Serves the application on a port with Node's HTTP server, for as long as
  * the Layer is alive. The `HttpServer` service is passed on so the caller can
  * read the address it listens on.
  */
 export const serveHttpApp = (options: ServeOptions) =>
-  HttpRouter.serve(HttpAppLive, { disableListenLog: options.port === 0 }).pipe(
-    Layer.provideMerge(
-      NodeHttpServer.layer(createServer, {
-        port: options.port,
-        ...(options.host === undefined ? {} : { host: options.host }),
-      }),
-    ),
-  );
+  HttpRouter.serve(HttpAppLive, { disableListenLog: options.port === 0 }).pipe(Layer.provideMerge(nodeServer(options)));
+
+/** `serveHttpApp` with the game modules' APIs as well. Needs their services too (`modules/installed.ts`). */
+export const serveSite = (options: ServeOptions) =>
+  HttpRouter.serve(SiteLive, { disableListenLog: options.port === 0 }).pipe(Layer.provideMerge(nodeServer(options)));

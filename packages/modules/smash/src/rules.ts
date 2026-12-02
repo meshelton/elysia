@@ -68,6 +68,14 @@ const onePerPort = <T extends { readonly port: number }>(items: ReadonlyArray<T>
   return items.filter((item) => (seen.has(item.port) ? false : (seen.add(item.port), true)));
 };
 
+/** JSON with every object's keys in order, so that two values that say the same compare equal however they were built. */
+const canonical = (value: unknown): string =>
+  JSON.stringify(value, (_key, each: unknown) =>
+    typeof each === "object" && each !== null && !Array.isArray(each)
+      ? Object.fromEntries(Object.entries(each).sort(([a], [b]) => a.localeCompare(b)))
+      : each,
+  );
+
 /** The players a run has already named, on a meter or on the results screen. */
 const identified = (run: RunState): ReadonlySet<string> =>
   new Set(
@@ -281,7 +289,7 @@ const workOn = (match: Match, input: DetectionInput<SmashMatchState>) => {
     });
     const before = run().results;
     // The same reading again changes nothing; a different one replaces it.
-    if (before !== undefined && JSON.stringify(before.players) === JSON.stringify(players)) return;
+    if (before !== undefined && canonical(before.players) === canonical(players)) return;
     const already = new Set(identified(run()));
     push(eventDraft(ResultsRead, { at, players, runId }));
     for (const player of players) {

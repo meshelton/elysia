@@ -1,39 +1,62 @@
 /**
  * Matches: when each one started and ended on its session's timeline.
  *
- * Only `MatchStarted` and `MatchEnded` are handled so far. Players, manual
- * corrections and detector runs replacing one another arrive with the
- * detectors; until then their events flow past undecoded.
+ * A match can be found by more than one detector run, be replaced along with
+ * its run, and be corrected by a person. What counts is worked out by the
+ * plain fold in the core (`matchRuns.ts`): this projection keeps that fold
+ * per match in `read_match_states`, and keeps `read_matches` equal to its
+ * summary. A match that no run still counts for, or that a person said is
+ * not a match, has no row in `read_matches`.
+ *
+ * A game module's own events on the same streams flow past undecoded; the
+ * module's projection handles those.
  */
-import { coreEvents, type Id } from "@smash-clips/core";
+import {
+  coreEvents,
+  evolveMatchRuns,
+  initialMatchRuns,
+  matchSummary,
+  parseStreamId,
+  type Id,
+  type MatchRunsState,
+} from "@smash-clips/core";
 import * as Effect from "effect/Effect";
 import { SqlClient } from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import type { MatchRecord } from "../services/ReadModels.ts";
-import { entityId } from "./entityId.ts";
-import { defineProjection } from "./Projection.ts";
+import { defineProjection, type Handler } from "./Projection.ts";
+
+/** Fold one event into its match's state and bring the match's row in line with it. */
+const apply: Handler<{ readonly streamId: string; readonly type: string; readonly payload: unknown; readonly globalSeq: number }> = (event) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient;
+    const stream = parseStreamId(event.streamId);
+    // `DetectionRunSuperseded` is also written to the session's detection stream, which is not a match.
+    if (stream?.kind !== "match") return;
+    const [row] = yield* sql<{ state: MatchRunsState }>`select state from read_match_states where id = ${stream.id}`;
+    const state = evolveMatchRuns(row?.state ?? initialMatchRuns, event);
+    yield* sql`
+      insert into read_match_states (id, state) values (${stream.id}, ${JSON.stringify(state)}::jsonb)
+      on conflict (id) do update set state = excluded.state`;
+    const summary = matchSummary(state);
+    if (summary === undefined) {
+      yield* sql`delete from read_matches where id = ${stream.id}`;
+      return;
+    }
+    yield* sql`
+      insert into read_matches (id, session_id, started_at_seconds, ended_at_seconds, mode, seq)
+      values (${stream.id}, ${summary.sessionId}, ${summary.startedAt}, ${summary.endedAt ?? null}, ${summary.mode ?? null}, ${event.globalSeq})
+      on conflict (id) do update set
+        session_id = excluded.session_id,
+        started_at_seconds = excluded.started_at_seconds,
+        ended_at_seconds = excluded.ended_at_seconds,
+        mode = excluded.mode`;
+  });
 
 export const matchesProjection = defineProjection(coreEvents, {
   name: "matches",
-  tables: ["read_matches"],
-  handlers: {
-    MatchStarted: (event) =>
-      Effect.gen(function* () {
-        const sql = yield* SqlClient;
-        const { matchId, sessionId, startedAt, mode } = event.payload;
-        yield* sql`
-          insert into read_matches (id, session_id, started_at_seconds, mode, seq)
-          values (${matchId}, ${sessionId}, ${startedAt}, ${mode ?? null}, ${event.globalSeq})
-          on conflict (id) do nothing`;
-      }),
-
-    MatchEnded: (event) =>
-      Effect.gen(function* () {
-        const sql = yield* SqlClient;
-        const matchId = yield* entityId(event, "match");
-        yield* sql`update read_matches set ended_at_seconds = ${event.payload.endedAt} where id = ${matchId}`;
-      }),
-  },
+  tables: ["read_matches", "read_match_states"],
+  handlers: { MatchStarted: apply, MatchEnded: apply, MatchCorrected: apply, DetectionRunSuperseded: apply },
 });
 
 interface MatchRow {

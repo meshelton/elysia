@@ -4,7 +4,7 @@
  * A bad module is refused when the registry is built, at startup, rather
  * than found later as an event nobody can decode.
  */
-import { coreEventDefinitions, invalidModule, type GameModule } from "@smash-clips/core";
+import { coreEventDefinitions, invalidModule, makeRegistry, type GameModule } from "@smash-clips/core";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
@@ -55,6 +55,7 @@ export const makeModules = (modules: ReadonlyArray<GameModule>): ModulesShape =>
     // An unknown id gets the default too: a session recorded with a module
     // that was later removed must still open.
     get: (moduleId) => (moduleId === undefined ? noModule : (byId.get(moduleId) ?? noModule)),
+    registry: makeRegistry([...coreEventDefinitions, ...modules.flatMap((module) => module.events)]),
   };
 };
 

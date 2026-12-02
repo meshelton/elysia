@@ -17,7 +17,7 @@ import { ClipperFfmpeg, ClipRenderingInProcess, makeClipRenderingRemote } from "
 import { ClipCommandsDirect, MatchCommandsDirect, PlayerCommandsDirect, SessionCommandsDirect } from "../domain/index.ts";
 import { EventStoreMigrations, EventStorePostgres } from "../eventstore/index.ts";
 import { MediaStoreS3 } from "../media/MediaStoreS3.ts";
-import { ModulesLive } from "../modules/index.ts";
+import { ModuleServicesLive } from "../modules/installed.ts";
 import { ReadModelsPostgres } from "../projections/index.ts";
 import { Auth } from "../services/Auth.ts";
 import { ClipRendering } from "../services/Clipper.ts";
@@ -122,7 +122,8 @@ export const services = (config: ServerConfig) => {
       Layer.provideMerge(Layer.mergeAll(SessionAssemblyInProcess, liveKit(config))),
     ),
     auth,
-    ModulesLive([]),
+    // The game modules and what they bring: the detector's entry point, highlights, their reads.
+    ModuleServicesLive,
     // Links for the desktop companion are signed with the same secret as sign-in.
     CompanionLive({ secret: config.authSecret, baseUrl: config.baseUrl }),
   ).pipe(

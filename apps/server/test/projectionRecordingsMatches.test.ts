@@ -340,11 +340,12 @@ describe("upgrading a database from before recordings were kept", () => {
         const seq = yield* appendTo(sessionStream(id), started(id, "Friday", "20:00:00"), recorded(track));
         yield* old.caughtUpTo(seq);
         yield* Scope.close(before, Exit.void);
-        // ...put back to how the phase 2 schema left it: no recordings table, no matches table,
-        // the second migration not yet run, and the sessions checkpoint already past `TrackRecorded`.
-        yield* sql`drop table read_session_recordings, read_matches`;
-        yield* sql`delete from projection_checkpoints where name = 'matches'`;
-        yield* sql`delete from projection_migrations where migration_id = 2`;
+        // ...put back to how the phase 2 schema left it: no recordings table, no matches tables,
+        // the second migration (and those after it) not yet run, and the sessions checkpoint
+        // already past `TrackRecorded`.
+        yield* sql`drop table read_session_recordings, read_matches, read_match_states, read_smash_matches`;
+        yield* sql`delete from projection_checkpoints where name in ('matches', 'smash')`;
+        yield* sql`delete from projection_migrations where migration_id >= 2`;
         const checkpoint = yield* sql<{ last_seq: number }>`
           select last_seq::float8 as last_seq from projection_checkpoints where name = 'sessions'`;
         expect(checkpoint[0]?.last_seq).toBe(seq);

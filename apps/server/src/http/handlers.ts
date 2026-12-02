@@ -24,6 +24,7 @@ import * as Layer from "effect/Layer";
 import { Auth } from "../services/Auth.ts";
 import { ClipRendering } from "../services/Clipper.ts";
 import { ClipCommands, NotFound as CommandNotFound, SessionCommands } from "../services/Commands.ts";
+import { Highlights } from "../services/Highlights.ts";
 import { MediaStore, mediaKeys, type MediaStoreError } from "../services/MediaStore.ts";
 import { ReadModels } from "../services/ReadModels.ts";
 import { CompanionHandlersLive } from "./companion.ts";
@@ -74,7 +75,10 @@ export const SessionsLive = HttpApiBuilder.group(Api, "sessions", (handlers) =>
         Effect.gen(function* () {
           const record = yield* readModels.getSession(params.sessionId).pipe(Effect.flatMap(orNotFound));
           const clips = yield* readModels.listClips(record.id);
-          return yield* sessionDetail(record, clips, link);
+          // From the session's game module. A server set up without modules has none to ask.
+          const highlights = yield* Effect.serviceOption(Highlights);
+          const moments = highlights._tag === "Some" ? yield* highlights.value.forSession(record) : [];
+          return yield* sessionDetail(record, clips, link, moments);
         }).pipe(answering("sessions.get", "notFound")),
       )
       .handle("addMarker", ({ params, payload }) =>
