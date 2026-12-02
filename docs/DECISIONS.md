@@ -187,6 +187,8 @@ Why deferred: an entity-backed API has to run inside Alchemy's own service runti
 
 The cluster itself stays deployed: both pools, with the trivial entity and workflow from the infrastructure spike.
 
+**Since D39** durable work (clip rendering, session assembly) runs as workflows on an engine the API process hosts itself. The reason above holds for Alchemy's cluster wrapper, not for Effect's cluster. Commands still go to the event log directly.
+
 ## D24. The recording spike's API is gone from the stack
 
 The spike API (`/token`, `/webhooks/livekit`, `/cross-pool`) was a throwaway. The stack now deploys the real server and site in its place:
@@ -232,7 +234,7 @@ DESIGN.md describes the pipeline but leaves these open. All were chosen for phas
 ## D27. Phase 3 as built, where it differs from the plan (decided alone, 2026-12-01)
 
 - **The viewer's clock no longer needs a game video to lead it.** The game video still leads wherever it has a picture. Elsewhere (before a late game feed starts, or in a session with cameras only) the clock keeps time on a timer and hands over when the game's range begins. Live recordings made this necessary: nothing is recorded in a night's first second, and a camera-only night is valid.
-- **A sweep finishes nights the webhooks missed.** Once a minute, every ended and unassembled session is looked at: assembled if it has recordings and nothing is still recording, deleted on the second look if it has none, and left alone with an error in the log if the bucket holds recordings the log never heard of.
+- **A sweep finishes nights the webhooks missed.** (Removed in D39: the assembly workflow waits and looks by the same rules.) Once a minute, every ended and unassembled session is looked at: assembled if it has recordings and nothing is still recording, deleted on the second look if it has none, and left alone with an error in the log if the bucket holds recordings the log never heard of.
 - **A feed owner's name comes from the user's player.** LiveKit's `track_published` webhook carries the identity but an empty name (seen on a real server).
 - **The live page does not use LiveKit's React components.** It talks to `livekit-client` through a small interface of its own, so the page can be tested without WebRTC. `@livekit/components-react` and `-styles` are pinned but unused; remove them if that stays true.
 - **The webhook route answers 500 when our own storage fails**, so LiveKit delivers the event again. A bad signature is 401; everything else is 200.
@@ -626,3 +628,125 @@ This is phase 6 work done early. CLAUDE.md says no Smash or detector code before
 - An unknown player or character for real (only shown indirectly: no second-best label ever came near being voted in).
 - Four or more players, a free-for-all that is not teams of one, timed battles, other languages.
 - The crate inside the vision runner or behind Neon.
+
+## D39. Durable work runs as Effect workflows (decided by the user, 2026-12-02)
+
+The owner decided it: work that must survive a restart runs as Effect workflows. Until now the project had put them off (D23) and grown its own stand-ins: a dispatcher with a semaphore for clip rendering, `resumeUnfinished` at start-up, an in-process session assembler with `resumeAssembly`, and a sweep that looked for stuck sessions every minute (D27). Those are gone. Clip rendering and session assembly are workflows, and a third, for ended matches, is there as the pattern for the next jobs.
+
+**What this supersedes**
+
+- **D23**, in part. Its reason for deferring was that "an entity-backed API has to run inside Alchemy's own service runtime (Bun) to get entity clients". That is true of *Alchemy's* cluster wrapper (`@alchemy.run/effect-cluster`: its `Cluster.Workflow` binds an implementation to a pool, and Alchemy generates the runner's entry point). It is not true of Effect's cluster: the API process can be a cluster of one. Commands still go to the event log directly, as D23 says; only the durable work moved.
+- **D26**: "Assembly runs in the API process, one session at a time, and resumes at start-up" is now "is a workflow in the API process".
+- **D27**: the once-a-minute sweep is removed. Its rules live on as the first steps of the assembly workflow (below). The known gap "a recording that finishes after assembly has read the session is not in the session" stands.
+- **D33**: "the queue, the turn-taking, the recording of every ending and the pick-up after a restart are one function, `makeClipRendering`" is now the clip workflow. Every row of D33's table still holds.
+
+**Where the modules are, and what they are** (Effect 4.1.7, read in `node_modules/effect/src`; nothing is under `effect/unstable`, which does not exist, as D4 found)
+
+- `effect/workflow/Workflow`: `Workflow.make(name, { payload, success, error, idempotencyKey })`, `.toLayer(body)` to register it, `.execute(payload, { discard })`, `.poll`, `.resume`, `.interrupt`; `Workflow.addFinalizer`, `Workflow.withCompensation`; the annotations `Workflow.SuspendOnFailure` and `Workflow.CaptureDefects`.
+- `effect/workflow/Activity`: `Activity.make({ name, success, error, execute })`, `Activity.retry`, `Activity.idempotencyKey`, `Activity.raceAll`.
+- `effect/workflow/DurableClock` (`sleep`), `DurableDeferred` (a signal a run waits on), `DurableQueue`.
+- `effect/workflow/WorkflowEngine`: the engine's interface, and `layerMemory`, which keeps nothing.
+- `effect/cluster/ClusterWorkflowEngine`: the one durable engine in the package. It needs `Sharding` and `MessageStorage`.
+- `effect/cluster/SingleRunner`, `SqlMessageStorage`, `SqlRunnerStorage`, `ShardingConfig`, `Runners.layerNoop`, `RunnerHealth.layerNoop`: what a cluster of one process is made of.
+
+**How the engine is hosted, and why**
+
+The API process hosts it (`apps/server/src/workflows/engine.ts`): a single-runner cluster with SQL storage on the Postgres the site already uses, through the `@effect/sql-pg` client it already has. No second process, no port, no Alchemy runtime. It is `SingleRunner.layer` written out, for two reasons: the tables are named `workflow_engine_*` instead of `cluster_*` (the stack's database also holds the phase 1 cluster's tables, and two clusters on the same tables would take each other's work), and the settings come from code rather than `SHARD_*` environment variables.
+
+This was proved before anything was built on it: a script with one workflow was killed with SIGKILL inside each of its two activities and a timer, and finished after each restart with the completed activity not repeated. A 45-second activity ran once (longer than the 35-second shard lock, the 10-second idle limit and the 10-second poll). A second process over the same database ran nothing while the first held the shards.
+
+The cluster has no cluster to coordinate: one always-on app server. If a deploy overlaps two copies of the API, each shard is held by a Postgres advisory lock that the database releases when its holder's connection goes, so one of them runs workflows and the other only stores requests for it.
+
+**What the engine promises, and where it stops** (each is a test in `apps/server/test/workflowEngine.test.ts`)
+
+- **A run is its key.** `idempotencyKey` gives the execution id; starting a workflow again with the same key is the same run, from anywhere, at any time, including after it has finished. Keys here are the id of the thing: the clip, the session, the match.
+- **A finished step is not repeated.** An activity's result is stored under the run and the activity's name. When the body is replayed (after any wait, and after a restart) it gets the stored result.
+- **An unfinished step is repeated: at least once, not exactly once.** A step that was at work when the process died has no stored result and runs again from its start. So every step here is safe to do twice: commands carry an idempotency key, files go to the same key. A render that was cut off is rendered again; that cannot be avoided.
+- **The body is replayed from the top**, so it must take the same path given the same stored results. It holds no clock, random number or read of its own: those are in steps.
+- **Code that changes under a waiting run.** The new body is replayed against the old run's stored results, matched by step name. A step the new code still has gets its stored result and does not run. A new step runs. A renamed step runs again. A stored result that no longer fits the step's schema stops the run as failed rather than being used. So: never reuse a step's name for different work, only add optional fields to a payload, and for a change that old runs cannot survive, register it under a new workflow name and keep the old one until its runs are done.
+- **Failure.** The workflows are marked `SuspendOnFailure`: a step that fails does not end the run. It is parked, shows as failed with a one-line reason, and waits for a person. `Workflow.resume` runs the failed step again. Tries inside a step (`attempts`) are in memory; `Activity.retry` is not used, because its failed tries are stored and a resume replays them.
+- **Waiting.** `DurableClock.sleep` over 60 seconds is a row in the database with a due time, found by the engine's poll (every 5 seconds here). Up to 60 seconds it is a sleep held in memory inside a stored step: exact, and started over if the process dies during it.
+- **Compensation.** `Workflow.addFinalizer` runs when a run ends for good, and only then. The clip workflow uses it: an abandoned clip is recorded as failed and its folder emptied.
+- **Interrupting.** `interrupt` takes effect when the step at work finishes; it does not cut a step off. (`interruptUnsafe` does, and skips the tidying. It is not used.)
+- **No limit on how many runs are at work**, and none is offered. The limits here (one clip at a time, one piece of media work at a time) are semaphores inside the steps. That is sound with one process.
+- **Shutdown.** On SIGTERM the engine gives steps at work 5 seconds (`shutdownGrace`), then interrupts them; they run again at the next start. A deploy during a render no longer fails the clip, which it used to.
+
+**The pattern** (`apps/server/src/workflows/`)
+
+- `engine.ts`: the engine.
+- `steps.ts`: `step({ name, success, execute, attempts })` makes an activity the way every workflow here wants one. Its failure is cut to one line with link signatures removed before it is stored. `Attempt` and `runKey` are the payload field and key every workflow uses.
+- `triggers.ts`: **domain events start workflows.** A trigger names an event type and what to start. It reads the log in order and keeps its position in `workflow_triggers`. The position is saved after the start, so a crash in between starts the run again, and the run's key makes that harmless. A request handler may also start the run itself so the site answers sooner; the trigger is what makes it certain. This is what replaced "at start-up, look for what is unfinished". A new trigger begins at the start of the log (clips and sessions: unfinished work from before is adopted, and the workflows skip what is done) or at its end (matches: switching the feature on does not reach back).
+- `runs.ts`: the admin's view and actions.
+- `installed.ts`: the list of workflows and triggers, and the four steps to add one.
+
+Workflow bodies are thin: which step follows which. The decisions are plain functions with their own tests (`clipper/ClipRenderingInProcess.ts`, `ClipRenderingRemote.ts`, `assembly/plan.ts`, `assembly/finish.ts`, `matches/watchable.ts`), and the event log is still written only through the command services.
+
+**Nothing secret is stored.** What a step returns is persisted, so steps return keys and numbers. Links are signed inside the step that uses them (`ask-renderer`, `render-here`, `measure`, `preview`) and never leave it; the renderer's token is only in a request header; what ffmpeg said goes to the log, not into a result. Tests search everything the engine stored for signatures, links and the token.
+
+**The workflows**
+
+*`ClipRender`* (`clipper/ClipRenderWorkflow.ts`), one run per clip id, behind the unchanged `ClipRendering.start`.
+
+| Step | What it does | Stored |
+| --- | --- | --- |
+| `find` | waits for the read side to show the clip; is it waiting to be rendered, and can it be | the bucket key, or skip, or the reason it cannot |
+| `ask-renderer` | with a renderer configured: takes its turn, signs the links, sends the job, within the time limit | rendered (sizes), failed (fixed phrase), or "render here" and why |
+| `check-upload` | is a file of the reported size in the bucket | yes or no |
+| `render-here` | takes its turn, signs links, runs ffmpeg into a temporary file, uploads, within its own time limit | rendered or failed |
+| `record-result` | `ClipCommands.complete` | recorded, or refused and why |
+| `clean-up` | empties the clip's folder | nothing |
+| `record-failure` | `ClipCommands.fail` with a fixed phrase | nothing |
+
+Kept from before: one clip at a time (one semaphore shared by both rendering steps), links signed only when the turn comes, the time limit (a fallback gets its own, as D33 says), the fixed reasons of D25, an uploaded file deleted when recording it is refused. Changed on purpose: a render cut off by shutdown is no longer recorded as "rendering was interrupted" but rendered at the next start; when the event log itself cannot be written, the run is parked with the file kept instead of the file being deleted; which of two clips started together goes first is no longer fixed.
+
+*`SessionAssembly`* (`assembly/SessionAssemblyWorkflow.ts`), one run per session id, behind the unchanged `SessionAssembly.start`, and started by `SessionEnded`.
+
+| Step | What it does |
+| --- | --- |
+| `look/<n>`, `wait/<n>` | looks at the session and LiveKit, and waits before looking again: 15 s while the room records, 5 s to settle before assembling, 60 s between the two looks that must both find a night empty |
+| `delete-empty` | deletes a night that recorded nothing |
+| `tracks` | fixes the set of recordings for this run |
+| `measure/<track id>` | ffprobe, through a link |
+| `preview/<track id>` | encodes and uploads one preview |
+| `record` | `SessionCommands.assemble` |
+
+A recording that cannot be read or encoded is left out, as before. A preview that cannot be saved fails that step, and continuing the run tries that track alone. No readable recording, no preview at all, or files in the bucket that were never reported park the run with the reason.
+
+*`MatchWatchable`* (`matches/MatchWatchableWorkflow.ts`), one run per match id, started by `MatchEnded`, off unless `MATCH_WORKFLOW=on`. `source/<n>` waits (two minutes at a time, a real durable timer) until the match's recordings are there, which today means its session is assembled. `encode-range` asks for a clip of the whole match under an id made from the match's id, and `highlights` for a clip of each of the match's highlights from the game module (five at most); each clip is rendered by `ClipRender` as a child run. The file's header says how each step changes when recordings arrive in short pieces during the night: `source` becomes "do the pieces cover the match yet", and that is the only step that knows.
+
+**What was removed, and what stayed**
+
+- Removed: `makeClipRendering` (the dispatcher), `ClipRendering.resumeUnfinished`, `SessionAssembly.resumeUnfinished`, `resume` and `resumeAssembly` in `app/layers.ts`, `SessionAssemblyInProcess.ts`, `livekit/sweep.ts`.
+- Stayed, because the engine does not do its job: the semaphores (the engine has no limits), the in-step retries for a track, and the webhook handler's own five-second wait and its `SessionAssembly.start` (`livekit/sessionWebhooks.ts`, not touched). The last is now redundant with the trigger and harmless: it starts the same run.
+
+**Storage**
+
+- `workflow_engine_messages`, `workflow_engine_replies`: every run, step, timer and signal, and their results. `workflow_engine_runners`, `workflow_engine_locks`: the cluster's own. Created and migrated by Effect's storage layers when the engine starts, with their own history tables `workflow_engine_migrations` and `workflow_engine_runner_migrations`. Their shape is Effect's, tied to the pinned version.
+- `workflow_triggers`: one row per trigger. Ours, migrated by `migrateTriggers` with `workflow_trigger_migrations`, like the event store's and the read side's.
+- All of it is created at start-up by the role the site already uses. Nothing is ever deleted from the engine's tables: a clip is under ten rows, a night a few dozen. `MessageStorage.deleteProcessed` exists for when that matters.
+
+**Operating it**
+
+- `GET /api/admin/workflows` (admins only): the newest 200 runs with status (`running`, `waiting`, `failed`, `done`, `abandoned`), the reason or outcome, the latest step and two times; and each trigger's position against the end of the log. A trigger that stays behind is stuck on a start that fails.
+- `POST /api/admin/workflows/<workflow>/<executionId>/resume`: a failed run goes on from its failed step.
+- `…/abandon`: the run ends at its next step boundary; its tidying runs.
+- `…/restart`: a new run for the same thing, from the first step. Every payload carries an `attempt`, the key includes it, and a restart is attempt n + 1. The old run stays in the list; one parked as failed is abandoned first. It is not "wipe the old run and start it again" because that was tried: the engine keeps a run's signals in memory for a while after it stops, and an abandoned run restarted under the same id was interrupted at once by its own old signal.
+- There is no page for this yet. `docs/RUNNING.md` has the curl lines and the SQL for the same list.
+
+**Tested**
+
+- `workflowEngine.test.ts`: the promises above on a toy workflow, on a real Postgres.
+- `workflowDurability.test.ts`: the event log, commands, projections and engine all on Postgres. For every step of all three workflows, a server is stopped once before the step's work and once after it but before its result is stored, a second server is started on the same database, and the outcome must be there exactly once: one `ClipRendered` or `ClipFailed`, one file, one `SessionAssembled`, one `SessionDeleted`, three clips for a match, one run. Also: started many times at once from two servers; requested while no server ran; parked, continued, abandoned; nothing signed in the engine's tables.
+- `clipperRendering.test.ts`, `assembly.test.ts`: the existing tests of every failure rule, now through the workflows. `assemblyFinish.test.ts`: the sweep's cases as durable waiting.
+- By hand, on a development machine (local Postgres and bucket, real ffmpeg): `apps/web/e2e/site.mjs` passed, its clips made by the workflow. A 240-second clip was asked for and the API killed with SIGKILL 1.9 seconds later, in `render-here`: the log held `ClipRequested` only and the folder was empty; 13 seconds after the API was started again the clip was ready (117 MB, one file, one `ClipRendered`, one run). A night of four ten-minute recordings was ended and the API killed in its first `preview` step: the four measurements were already stored, and 54 seconds after the API was started again the session was ready with its three previews and one `SessionAssembled`. With `MATCH_WORKFLOW=on`, a seeded Smash night got 7 match runs and 19 clips in about half a minute.
+
+**Limits and what is not tested**
+
+- Not deployed. Untested there: the engine's tables being created by the stack's database role next to the old `cluster_*` tables, two copies of the API during a deploy, Docker's stop against the 5-second grace, and the engine's polling on the small app server (a query every 5 seconds, 300 advisory locks held).
+- SIGKILL leaves what any SIGKILL leaves: the ffmpeg child keeps running until it finishes into a temporary directory nobody reads, and that directory stays. The second render does not wait for it.
+- The stop-in-every-step tests interrupt a server; they do not kill a process. The process kill was done by hand, at two points.
+- A run parked as failed stays "rendering" or "assembling" on the site until an admin acts, and nothing tells the admin. The sweep retried a failed assembly every minute for ever; a parked assembly waits. Storage trouble is tried three times in the step before that happens.
+- A recording left out of a night because it could not be read stays left out when the run is continued; only a restart measures it again.
+- The match workflow makes its clips from whichever detector run ended the match first. A later run that moves the match's times, or drops the match, does not change them. The whole match is cut off at ten minutes, the longest a clip may be.
+- `interrupt` waits for the step at work, so abandoning a run in the middle of a long encode takes until the encode ends.
+- The engine's modules are marked unstable in 4.1.7, and `runs.ts` reads the engine's tables directly: both need a look on every Effect upgrade.

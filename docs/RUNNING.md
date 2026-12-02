@@ -42,7 +42,52 @@ export RENDERER_URL=http://127.0.0.1:8097 RENDERER_TOKEN=dev-token
 
 The renderer prints a line when each render starts and ends, and the API logs `clip rendered by the renderer`. Stop the renderer and the next clip is rendered in the API process, with a warning in the API's log. The same from its image: `docker build -f Dockerfile.renderer -t renderer .`, then `docker run --rm --network host -e PORT=8097 -e RENDER_TOKEN=dev-token -e RENDER_ALLOW_LOCAL=1 renderer` (host networking so it can reach the local bucket).
 
+**The match workflow** (D39). `export MATCH_WORKFLOW=on` before starting the API, and every match that ends from then on gets a clip of the whole match and one of each of its first five highlights, made by the system. `node apps/server/src/app/seed-smash.ts` with the API running shows it: seven runs and nineteen clips in about half a minute.
+
 `pnpm check` runs the pin check, the typecheck and every test. It needs Docker for one throwaway Postgres.
+
+## Durable work: what is running, stuck or failed
+
+Clip rendering, session assembly and the match workflow are workflows the API runs itself and keeps in Postgres (D39). They go on by themselves after a restart; there is nothing to run at start-up. An admin can see and steer them (there is no page for it yet). Signed in as an admin, with the session cookie in a jar:
+
+```sh
+curl -s -c jar -H 'content-type: application/json' -H "origin: $BASE_URL" \
+  -d '{"email":"admin@example.com","password":"<password>"}' $BASE_URL/api/auth/sign-in/email
+curl -s -b jar $BASE_URL/api/admin/workflows                                         # runs and triggers
+curl -s -b jar -X POST $BASE_URL/api/admin/workflows/SessionAssembly/<executionId>/resume
+curl -s -b jar -X POST $BASE_URL/api/admin/workflows/SessionAssembly/<executionId>/restart
+curl -s -b jar -X POST $BASE_URL/api/admin/workflows/ClipRender/<executionId>/abandon
+```
+
+- A run is `running` (a step is at work, or the server is down), `waiting` (for a timer or another run), `failed` (a step failed; it waits for you), `done` or `abandoned`. `detail` is how it ended or why it failed; `lastStep` is where it is.
+- **resume** continues a failed run from its failed step. Use it when the trouble has passed: storage was away, the database could not be written.
+- **restart** starts the job again from its first step as a new run. Use it when continuing would only fail the same way ("none of the session's recordings could be read").
+- **abandon** ends a run at its next step. An abandoned clip is recorded as failed.
+- `triggers` shows how far each trigger has read the event log (`position`) against its end (`head`). One that stays behind cannot start its workflow: look in the API's log for `trigger <name> will try again`.
+
+The same list with psql, when the API is down:
+
+```sql
+select substr(m.entity_type, 10) as workflow, m.entity_id as execution_id, m.payload as subject,
+       case when r.payload is null then 'running'
+            when r.payload::json #>> '{value,_tag}' = 'Suspended'
+              then case when r.payload::json #>> '{value,failed}' = 'true' then 'failed' else 'waiting' end
+            when r.payload::json #>> '{value,exit,_tag}' = 'Success' then 'done'
+            else 'abandoned or failed' end as status,
+       coalesce(r.payload::json #>> '{value,exit,value}', r.payload::json #>> '{value,cause}') as detail,
+       (select a.payload::json ->> 'name' from workflow_engine_messages a
+         where a.entity_type = m.entity_type and a.entity_id = m.entity_id and a.tag = 'activity'
+         order by a.id desc limit 1) as last_step,
+       to_timestamp(((m.id >> 22) + 1735689600000) / 1000.0) as started_at
+from workflow_engine_messages m
+left join workflow_engine_replies r on r.request_id = m.id and r.kind = 0
+where m.tag = 'run' and m.entity_type like 'Workflow/%' and m.entity_type <> 'Workflow/-/DurableClock'
+order by m.id desc limit 50;
+
+select * from workflow_triggers;
+```
+
+The tables are `workflow_engine_*` (the engine's, created and migrated by Effect when the API starts) and `workflow_triggers` (ours). Do not edit them by hand: use the three actions.
 
 ## A game night on the real site
 
@@ -56,7 +101,7 @@ The stack is in `infra/`. It costs money while it is up, so nothing here runs by
 
 Clips are rendered in a MicroVM that the same deploy creates and that costs nothing while paused (D22, D33). `SC_RENDERER=off` in front of any of the deploy commands removes it, and the site renders clips itself. In the API's log, `clip rendered by the renderer` is a clip made there and `Rendering in this process instead` is one that fell back.
 
-Wait for the session to show as ready before step 5: the sweep (D27) finishes a night whose media server has gone, but only from recordings that were already uploaded.
+Wait for the session to show as ready before step 5: the assembly workflow (D39) finishes a night whose media server has gone, but only from recordings that were already uploaded.
 
 ## The vision library
 

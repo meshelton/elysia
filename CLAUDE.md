@@ -9,6 +9,7 @@ A self-hosted live room plus recording and clip platform for a friend group's ga
 - **Frontend:** React, with LiveKit React components for the room.
 - **Backend:** Effect v4 (HttpApi, Schema, @effect/sql-pg).
   - Effect Cluster: entities, workflows, singletons and crons, with two runner pools (app, vision).
+  - Durable work (clip rendering, session assembly) runs as Effect workflows inside the API process, on Postgres (`apps/server/src/workflows/`, DECISIONS.md D39). A new job that must survive a restart is a workflow, added as `workflows/installed.ts` describes.
 - **Auth:** BetterAuth (Discord sign-in, invites, roles), mounted in the Effect HTTP server.
 - **Data:** event sourced. Postgres holds an append-only `events` table plus projection tables.
   - Ids are random UUIDs (never auto-increment). Matches are ordered by start time.
@@ -38,7 +39,7 @@ docs/                DESIGN.md, DECISIONS.md, spike reports
 ## Working rules
 
 - **Build order matters.** Phases 1–5 are game-agnostic. Don't add Smash or detector code before phase 6.
-- **Verify APIs, don't guess them.** Effect v4 cluster, workflow and eventlog modules are under `effect/unstable/*`. Alchemy 2.0 is in beta and depends on effect release candidates. Check the current docs before writing code against them, and pin exact versions:
+- **Verify APIs, don't guess them.** Effect v4's cluster, workflow and eventlog modules are `effect/cluster/*`, `effect/workflow/*` and `effect/eventlog/*` (there is no `effect/unstable`), and are still marked unstable: read them in `node_modules/effect/src` at the pinned version. Alchemy 2.0 is in beta and depends on effect release candidates. Check the current docs before writing code against them, and pin exact versions:
   - https://alchemy.run/llms.txt
   - https://effect.website/docs
   - https://docs.livekit.io

@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 import * as DurableClock from "effect/workflow/DurableClock";
 import * as Workflow from "effect/workflow/Workflow";
 import type { WorkflowEngine, WorkflowInstance } from "effect/workflow/WorkflowEngine";
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { freshDatabase } from "../src/testing/postgres.ts";
 import { queryRows, testWorkflowEngine } from "../src/testing/workflows.ts";
@@ -106,6 +107,22 @@ describe("the engine, hosted by this process on Postgres", () => {
     expect(await second.result("one")).toBe("a,b");
     await second.stop();
     expect(counts.ran).toEqual(["a", "b"]);
+  });
+
+  it("can be read with the query docs/RUNNING.md gives for psql", async () => {
+    const { databaseUrl, counts } = fresh();
+    let broken = true;
+    const only = server(databaseUrl, () => noting(counts, "a", { fail: () => broken }));
+    await only.start("doc");
+    await vi.waitFor(async () => expect(await only.status("doc")).toMatchObject({ status: "failed" }));
+    const documented = readFileSync(new URL("../../../docs/RUNNING.md", import.meta.url), "utf8");
+    const query = documented.slice(documented.indexOf("```sql") + 6).split(";")[0]!;
+    const rows = await queryRows<{ workflow: string; subject: string; status: string; last_step: string; started_at: Date }>(databaseUrl, query);
+    const row = rows.find((candidate) => candidate.subject === '{"id":"doc"}')!;
+    expect(row).toMatchObject({ workflow: "Toy", status: "failed", last_step: "a" });
+    expect(Math.abs(row.started_at.getTime() - Date.now())).toBeLessThan(60_000);
+    broken = false;
+    await only.stop();
   });
 
   it("is one run however many times, and from however many places at once, it is started", async () => {
