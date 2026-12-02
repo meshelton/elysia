@@ -1,11 +1,17 @@
 // Two people in the live room, in two real browsers, against a site with the
-// media server on (or `scripts/dev-services.sh live`). Checks what one person
-// cannot: that the other's camera arrives, that a game feed is only received
-// once picked, and that stopping the night closes the room for both.
+// media server on (locally: `scripts/dev-services.sh live` for LiveKit).
+// Checks what one person cannot: that the other's camera arrives, that a
+// game feed is only received once picked, and that stopping the night
+// closes the room for both.
 //
 //   node apps/web/e2e/live-two.mjs --site … --email … --password … --shots /some/dir
+//
+// It drives the page and asks the API, so it is the same on LiveKit and on
+// the relay. `--backend relay` (or `livekit`) makes it fail unless that is
+// the backend the site really runs (`support/backend.mjs`).
 import { mkdirSync } from "node:fs";
 import { chromium } from "playwright-core";
+import { wantedBackend, watchBackend } from "./support/backend.mjs";
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => (args.includes(`--${name}`) ? args[args.indexOf(`--${name}`) + 1] : fallback);
@@ -13,6 +19,7 @@ const shots = option("shots", "/tmp/live-two-shots");
 const site = option("site", "http://localhost:5173");
 const email = option("email", "admin@example.com");
 const password = option("password", "dev-admin-password");
+const backend = wantedBackend(args);
 mkdirSync(shots, { recursive: true });
 
 const launch = () =>
@@ -24,6 +31,7 @@ const browsers = [await launch(), await launch()];
 const [admin, member] = await Promise.all(
   browsers.map(async (browser) => (await browser.newContext({ viewport: { width: 1400, height: 1000 } })).newPage()),
 );
+const rooms = [watchBackend(admin), watchBackend(member)];
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const step = async (name, run) => {
   try {
@@ -76,7 +84,8 @@ try {
     await joinRoom(member);
     const people = admin.getByRole("list", { name: "People in the room" }).getByRole("listitem");
     await people.nth(1).waitFor({ timeout: 20000 });
-    return `admin sees ${await people.count()} people`;
+    const seen = rooms.map((room) => room.check(backend));
+    return `admin sees ${await people.count()} people; ${seen[0]}`;
   });
 
   await step("03-each-sees-the-other's-camera", async () => {

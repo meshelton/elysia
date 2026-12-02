@@ -16,6 +16,7 @@
     "src",
     "test",
     "spike",
+    "e2e",
     "vite.config.ts"
   ]
 }

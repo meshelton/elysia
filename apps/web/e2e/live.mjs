@@ -5,10 +5,15 @@
 //
 //   node apps/web/e2e/live.mjs --site https://clips.example.com --email … --password … --shots /some/dir
 //
+// It drives the page and asks the API, so it is the same night on LiveKit
+// and on the relay. `--backend relay` (or `livekit`) makes it fail unless
+// that is the backend the site really runs (`support/backend.mjs`).
+//
 // Chromium's fake devices stand in for the camera, microphone and capture
 // card: a moving test pattern with a beep.
 import { mkdirSync } from "node:fs";
 import { chromium } from "playwright-core";
+import { wantedBackend, watchBackend } from "./support/backend.mjs";
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => (args.includes(`--${name}`) ? args[args.indexOf(`--${name}`) + 1] : fallback);
@@ -20,6 +25,7 @@ const password = option("password", "dev-admin-password");
 const seconds = Number(option("seconds", "40"));
 /** How many game feeds to publish (1 or 2). */
 const feeds = Number(option("feeds", "1"));
+const backend = wantedBackend(args);
 mkdirSync(shots, { recursive: true });
 
 const browser = await chromium.launch({
@@ -35,6 +41,7 @@ const page = await context.newPage();
 const problems = [];
 page.on("console", (m) => m.type() === "error" && problems.push(`console: ${m.text()}`));
 page.on("pageerror", (e) => problems.push(`page error: ${e.message}`));
+const room = watchBackend(page);
 const step = async (name, run) => {
   try {
     const note = await run();
@@ -74,6 +81,14 @@ try {
   await step("03-join", async () => {
     await page.getByRole("button", { name: "Join" }).click();
     await page.getByRole("button", { name: "Clip that!" }).waitFor({ timeout: 30000 });
+    // In the room, with our own camera on the page and playing.
+    await page.getByRole("list", { name: "People in the room" }).getByRole("listitem").first().waitFor();
+    await page.waitForFunction(
+      () => [...document.querySelectorAll(".live-strip video")].some((v) => v.videoWidth > 0 && !v.paused),
+      null,
+      { timeout: 20000 },
+    );
+    return room.check(backend);
   });
 
   await step("04-add-a-game-feed", async () => {

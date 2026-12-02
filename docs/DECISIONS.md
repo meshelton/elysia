@@ -865,3 +865,63 @@ Three pieces of D40 are built in parallel: the relay as a service, the API using
 - Deleting a session's media must delete `live/<session>/` as well as `raw/<session>/`.
 - Whether the packet log is deleted once a night is assembled, and when, is not decided.
 - DESIGN.md still describes LiveKit and two servers; D38, D40 and this entry are the record until the user confirms the move.
+
+## D44. The room page on the relay (decided alone, 2026-12-02; to confirm)
+
+The room page has a second `LiveRoom`, built on the contract of D41 with mediasoup-client. LiveKit's is unchanged and stays the default. Code: `apps/web/src/features/live/relay/` and `backend.ts`. Nothing here was run against the real relay or the real API, which were being built at the same time; "Not checked" below says what that leaves open.
+
+**How the backend is chosen.** The API decides (`LIVE_BACKEND`) and the page finds out from the answer to `POST /api/live/join`: `liveBackendOf(join)` is `relay` or, for anything else, LiveKit. `LiveView` hands the answer to `createRoom`, and `backend.ts` loads that backend's code with a dynamic import. So a page in a LiveKit room never downloads mediasoup-client and a page in a relay room never downloads livekit-client. The main bundle went from 1,242 kB (364 kB gzipped) to 693 kB (219 kB), with 551 kB (145 kB) more for LiveKit or 247 kB (46 kB) more for the relay, loaded when Join is pressed. The device list and the pre-join preview run before the backend is known, so they moved to `browserMedia.ts` and use the browser alone; the preview used to be opened through livekit-client.
+
+**The parts.** Each can be tested without the others.
+
+- `signal.ts` owns the socket: request ids, answers decoded with the contract's schemas, timeouts, pings, the resume key. It knows nothing of WebRTC.
+- `roomState.ts` is a function from the room and one change to the next room, and from the room to the page's `RoomPerson` list. Tracks go through `liveKitTrackOf`, so `feeds.ts` did not change.
+- `media.ts` is what the room needs of the browser, as interfaces: mediasoup-client's `Device` and transports, the devices, playing sound, showing pictures. `browser.ts` has the real ones and is the only file that imports mediasoup-client.
+- `relayRoom.ts` joins them up and has every decision.
+
+**Choices**
+
+- **A webcam goes up in two sizes; game feeds in one.** The full picture at the page's own settings (1280x720, 1.7 Mbit/s) and a quarter-size copy at 200 kbit/s, as in the spike (D38). `VideoPublishSettings.simulcast` is `false` for every kind of video, because LiveKit records what the browser sends as one file; on the relay that field is not read, and the webcam's two sizes are the relay room's own rule (`layers.ts`). `videoCodec` and `backupCodec` are not read either: the router is H.264 only. `degradationPreference` is applied to the sender, and Chromium 158 keeps it for a simulcast sender.
+- **A viewer gets the small copy of a webcam until it is drawn large.** A consumer of a webcam is set to layer 0 before it is resumed, so the full copy never flows for a tile. `attach` watches how wide the element is drawn and asks for layer 1 above 384 device pixels (the small copy stretched by a fifth), and for layer 0 again below. `RelayTrack` does not say how many sizes a track has or how large they are, so this rests on the page's own convention; the contract ignores `setPreferredLayers` for a track sent in one size, so a wrong guess costs nothing.
+- **Camera off lets the device go; microphone mute keeps it.** Both are `pauseTrack`. A camera's track is also replaced with nothing and stopped, which turns its light off, and opened again on the way back; a microphone stays open so that unmuting is instant. LiveKit's room behaves the same way.
+- **Switching device tells the relay nothing.** The published track carries on from the new device (`replaceTrack`), as D41 expects.
+- **A device that ends by itself** (unplugged, or the browser's "Stop sharing") pauses a camera or microphone and closes a game feed.
+- **Sound is sent continuously** (no DTX), as in the spike, so recordings have no holes. A voice is one channel; a screen share's sound is two.
+- **`setVolume`** maps `voice` to a peer's `mic` tracks and `game` to its `game-audio` tracks. A feed from OBS has its own peer id and its sound is `game-audio`, so the special case LiveKit needed (D29) is gone.
+- **Requests made while the socket is being replaced wait for the new one.** A request that was in flight when the socket dropped fails with `dropped`, because it may or may not have been carried out; nothing is sent twice.
+- **The page tries to resume for 20 seconds, not 15.** The relay starts its grace time when it notices the drop, which may be later than the page does. Once the peer is gone the relay says so and the page stops at once. A resume refused with `no-room` is reported as `closed` (the night was stopped while the socket was away); with `unauthorized` or `expired` as `lost`.
+- **A socket silent for three pings is treated as dropped,** as the contract says, even if the browser has not noticed.
+- **Media that stops** (`failed`, or `disconnected` for three seconds) gets an ICE restart every five seconds, and the page shows "Reconnecting". After 20 seconds without media the room is `lost`, and the page sends `leave` so the relay does not go on holding a place nobody can use.
+- **Closing the page sends `leave`** from `pagehide`, without waiting for the answer. Without it the relay cannot tell a closed tab from a dropped socket.
+- **Receiving a track that fails** is tried twice more, a second apart, unless the relay's answer says it never will (`forbidden`, `invalid`, `not-found`). The track then stays asked for and not ready, which the page shows as "Getting the feed…".
+- **What the token forbids is refused in the page** before a device is opened.
+- **A protocol version the page was not built for shows a message asking for a reload.** D41 has the page reload itself; a message cannot loop.
+
+**Tests**
+
+- `relaySignal.test.ts` (59): the protocol client against a socket in the test's hands and a fake clock. Every request shape checked with the contract's own schema, every error code, every notification, messages that are malformed, unknown or out of order, pings, a dropped socket with resume, the retries and their limit, replacement by a second tab, leaving.
+- `relayRoomState.test.ts` (24): the reducer, and `feeds.ts` reading its output.
+- `relayRoom.test.ts` (54): the real room against `test/support/fakeRelay.ts`, a real WebSocket server that speaks the contract with the contract's own token and schema functions, and a browser with no media.
+- `liveRelayPage.test.tsx` (9): the real page on the real relay room against the same fake relay.
+- `livePage.test.tsx`: the page against the fake room, as before, plus the choice of backend.
+- `apps/web/e2e/relay-media.mjs`: real media. Real Chromium tabs with fake cameras, the page's real mediasoup-client code, and a real mediasoup router behind `e2e/support/mediaRelay.mjs`, which is a test tool that speaks the page's side of the contract and is not the relay. It was run and passed: H.264 in two sizes arriving at the router, a 180-pixel tile decoding 320x180 and a 900-pixel one 1280x720, speaking, camera off and on as the same track, a capture card received only while watched, a screen share with sound, media uninterrupted across a dropped socket, a second tab, the end of the night.
+
+**The walkthroughs** (`live.mjs`, `live-two.mjs`, `obs-feed.mjs`) drive the page and the API and assumed nothing about LiveKit, so they need no change to run on the relay. They gained `--backend relay|livekit`, which fails the run unless the join answer and the socket the page opened say that backend (`e2e/support/backend.mjs`). That check itself has not run against a site.
+
+**Not checked until the real relay and API are joined up**
+
+- Everything through the real relay and the real `POST /api/live/join`: the fake relay and the media tool were both written from the contract by the same hand as the page, so a misreading of the contract would be in all three.
+- ICE restart with real media. The logic is tested with a fake transport only.
+- Switching camera or microphone with real devices (Chromium's fake has one of each).
+- A feed from OBS on the page with real media. D38 found that this machine's Chromium cannot decode a publisher that declares H.264 High.
+- The grace time and the 20 seconds on a real network, and anything behind a NAT: there is no TURN (D41).
+- Firefox and Safari. `degradationPreference` and simulcast H.264 were only seen working in Chromium.
+- Whether the recorder takes the webcam's full-size copy when the page sends two.
+- The `--backend` check in the walkthroughs.
+
+**For the contract (not changed here)**
+
+- A resume for a peer whose room was closed should answer `no-room`, so the page can say the night is over. If it answers `unauthorized` the page says the connection was lost, and the person finds out from the lobby.
+- The snapshot must include the asking peer, as the contract says: the page takes its own name and, after a resume, its own tracks from there.
+- "Closing the tab is not losing the socket" only holds because the page sends `leave` on `pagehide`. A browser that is killed still looks like a drop.
+- `RelayTrack` could say how many sizes a track is sent in. Nothing needs it today.

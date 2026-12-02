@@ -9,6 +9,11 @@
 //
 // Needs ffmpeg 8 or newer (for its WHIP output) and the media server on.
 //
+// It drives the page, asks the API and streams to whatever WHIP address the
+// API hands out, so it is the same on LiveKit and on the relay. `--backend
+// relay` (or `livekit`) makes it fail unless that is the backend the site
+// really runs (`support/backend.mjs`).
+//
 // The one thing not exercised is the browser really starting the companion:
 // that needs the companion installed, and a headless Chromium that is given
 // a `smashclips://` link waits for an answer to a prompt nobody can see, and
@@ -18,6 +23,7 @@
 import { spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { chromium } from "playwright-core";
+import { wantedBackend, watchBackend } from "./support/backend.mjs";
 
 const args = process.argv.slice(2);
 const option = (name, fallback) => (args.includes(`--${name}`) ? args[args.indexOf(`--${name}`) + 1] : fallback);
@@ -28,6 +34,7 @@ const password = option("password", "dev-admin-password");
 /** How long OBS streams for, in seconds. */
 const seconds = Number(option("seconds", "30"));
 const label = option("label", "Factorio");
+const backend = wantedBackend(args);
 mkdirSync(shots, { recursive: true });
 
 const browser = await chromium.launch({
@@ -50,6 +57,7 @@ await page.addInitScript(() => {
 const problems = [];
 page.on("console", (m) => m.type() === "error" && problems.push(`console: ${m.text()}`));
 page.on("pageerror", (e) => problems.push(`page error: ${e.message}`));
+const room = watchBackend(page);
 const step = async (name, run) => {
   try {
     const note = await run();
@@ -105,7 +113,7 @@ try {
     await page.getByRole("button", { name: "Join" }).click({ timeout: 30000 });
     await page.getByRole("button", { name: "Clip that!" }).waitFor({ timeout: 30000 });
     await people().first().waitFor();
-    return `${await people().count()} person in the room`;
+    return `${await people().count()} person in the room; ${room.check(backend)}`;
   });
 
   await step("03-go-live-with-obs", async () => {
@@ -140,6 +148,10 @@ try {
     if (forged.status !== 401) throw new Error(`a changed token answered ${forged.status}, not 401`);
     const status = await companion("GET", "/api/companion/feed", { token: feed.feedToken });
     if (status.body?.state !== "live") throw new Error(`status before streaming: ${JSON.stringify(status)}`);
+    // On the relay the stream goes to the relay's own WHIP endpoint, with a token of the relay's as the key.
+    if (room.backend() === "relay" && new URL(feed.whipUrl).pathname !== "/v1/whip") {
+      throw new Error(`the relay's WHIP address is ${feed.whipUrl}, not …/v1/whip`);
+    }
     return `owner ${feed.ownerName}, WHIP ${feed.whipUrl}, ${feed.videoBitrateKbps} kbit/s at ${feed.fps} fps; a second trade-in and a changed token are refused; status live`;
   });
 
