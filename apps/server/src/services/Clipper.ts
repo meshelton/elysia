@@ -26,15 +26,14 @@ export class Clipper extends Context.Service<Clipper, ClipperShape>()("SmashClip
 /**
  * Starts rendering a requested clip and returns at once. When rendering
  * finishes it records the outcome with `ClipCommands.complete` or `fail`.
- * In production this is a durable workflow; in tests, a background fiber.
+ *
+ * It is a durable workflow keyed by the clip's id
+ * (`clipper/ClipRenderWorkflow.ts`): starting the same clip twice is one
+ * render, and a render the process died in the middle of goes on when the
+ * server next starts, with nothing here to call.
  */
 export interface ClipRenderingShape {
   readonly start: (clipId: string) => Effect.Effect<void>;
-  /**
-   * Start again every clip that is still "rendering": after a crash or a
-   * hard stop nothing else would ever finish or fail them. Run at start-up.
-   */
-  readonly resumeUnfinished: Effect.Effect<void>;
 }
 
 export class ClipRendering extends Context.Service<ClipRendering, ClipRenderingShape>()(

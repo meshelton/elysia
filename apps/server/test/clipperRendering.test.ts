@@ -1,8 +1,13 @@
 /**
- * In-process clip rendering: from a clip id to an uploaded file and a
- * recorded outcome. The read models and commands are small fakes; the media
- * store is the local one; the clipper is the real ffmpeg in the happy path
- * and a stand-in where only the bookkeeping is under test.
+ * Clip rendering: from a clip id to an uploaded file and a recorded outcome.
+ * The workflow engine is the real one on a test Postgres. The read models
+ * and commands are small fakes; the media store is the local one; the
+ * clipper is the real ffmpeg in the happy path and a stand-in where only the
+ * bookkeeping is under test.
+ *
+ * Each `withRendering` is a server that starts and, when its body ends,
+ * stops. Two of them over the same clip are a restart. What a restart in
+ * the middle of each step does is in `workflowDurability.test.ts`.
  */
 import { layoutPresets, newId, type AssembledTrack, type Id } from "@smash-clips/core";
 import * as Cause from "effect/Cause";
@@ -17,18 +22,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { inspect } from "node:util";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import {
-  renderTimeLimit,
-  chooseTracks,
-  fileNameFor,
-  makeClipRenderingInProcess,
-  toRenderRequest,
-} from "../src/clipper/ClipRenderingInProcess.ts";
+import { renderTimeLimit, chooseTracks, fileNameFor, toRenderRequest } from "../src/clipper/ClipRenderingInProcess.ts";
+import { makeClipRenderingInProcess, makeClipRenderingRemote } from "../src/clipper/ClipRenderWorkflow.ts";
 import { buildFfmpegArgs } from "@smash-clips/clipper";
 import { JOB_VERSION, redactLinks, type RenderJob } from "@smash-clips/clipper";
 import { makeServer as makeRendererServer } from "../../renderer/src/index.ts";
 import { callRenderer } from "../src/clipper/rendererClient.ts";
-import { linkSecondsFor, makeClipRenderingRemote, nextStep, toRenderJob, type RendererConfig } from "../src/clipper/ClipRenderingRemote.ts";
+import { compareUpload, linkSecondsFor, nextStep, toRenderJob, type RendererConfig } from "../src/clipper/ClipRenderingRemote.ts";
 import { makeClipperFfmpeg } from "../src/clipper/ClipperFfmpeg.ts";
 import { frame, makeVideo, probe, timelineColours, type Rgb } from "@smash-clips/clipper/testing";
 import { Clipper, ClipRenderError, ClipRendering, type ClipperShape, type RenderRequest } from "../src/services/Clipper.ts";
@@ -36,6 +36,9 @@ import { ClipCommands, NotFound, type ClipCommandsShape, type CommandContext } f
 import { MediaStore, MediaStoreError, mediaKeys, type MediaStoreShape } from "../src/services/MediaStore.ts";
 import { ReadModels, type ClipRecord, type ReadModelsShape, type SessionDetailRecord } from "../src/services/ReadModels.ts";
 import { makeMediaStoreLocal } from "../src/testing/MediaStoreLocal.ts";
+import { freshDatabase } from "../src/testing/postgres.ts";
+import { everythingStored, testWorkflowEngine } from "../src/testing/workflows.ts";
+
 
 // ffmpeg is quick on these inputs, but the machine may be busy with other suites.
 vi.setConfig({ testTimeout: 30_000 });
@@ -174,11 +177,20 @@ interface Parts {
  */
 const withRendering = <A>(
   parts: Parts,
-  body: (start: (clipId: string) => Promise<void>, tempRoot: string, resume: () => Promise<void>) => Promise<A>,
+  body: (start: (clipId: string) => Promise<void>, tempRoot: string, databaseUrl: string) => Promise<A>,
+  given: { readonly tempRoot?: string; readonly databaseUrl?: string } = {},
 ) => {
-  const tempRoot = mkdtempSync(join(dir, "tmp-"));
+  // A server's own database unless the test is about the same server starting again: a run that
+  // a test leaves unfinished would otherwise be carried on by the next test, with that test's fakes.
+  const databaseUrl = given.databaseUrl ?? freshDatabase().url;
+  const tempRoot = given.tempRoot ?? mkdtempSync(join(dir, "tmp-"));
   const options = { tempRoot, lookupAttempts: 3, lookupDelay: "5 millis" } as const;
   const logs = parts.logs;
+  // Renders run in the engine's fibers, so the logger goes under everything.
+  const logger =
+    logs === undefined
+      ? Layer.empty
+      : Logger.layer([Logger.make((entry) => void logs.push(`${inspect(entry.message, { depth: 8 })} ${Cause.pretty(entry.cause)}`))]);
   const layer = (parts.renderer ? makeClipRenderingRemote(parts.renderer, options) : makeClipRenderingInProcess(options)).pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -186,28 +198,15 @@ const withRendering = <A>(
         Layer.succeed(MediaStore, parts.media ?? store),
         Layer.succeed(Clipper, parts.clipper),
         Layer.succeed(ClipCommands, parts.commands),
+        testWorkflowEngine(databaseUrl),
       ),
     ),
+    Layer.provide(logger),
   );
-  // Renders run in fibers forked from whoever calls `start`, so that is where the logger goes.
-  const logged = <A>(effect: Effect.Effect<A>) =>
-    logs === undefined
-      ? effect
-      : effect.pipe(
-          Effect.provide(
-            Logger.layer([Logger.make((entry) => void logs.push(`${inspect(entry.message, { depth: 8 })} ${Cause.pretty(entry.cause)}`))]),
-          ),
-        );
   return Effect.runPromise(
     Effect.gen(function* () {
       const rendering = yield* ClipRendering;
-      return yield* Effect.promise(() =>
-        body(
-          (clipId) => Effect.runPromise(logged(rendering.start(clipId))),
-          tempRoot,
-          () => Effect.runPromise(logged(rendering.resumeUnfinished)),
-        ),
-      );
+      return yield* Effect.promise(() => body((clipId) => Effect.runPromise(rendering.start(clipId)), tempRoot, databaseUrl));
     }).pipe(Effect.provide(layer)),
   );
 };
@@ -290,7 +289,8 @@ describe("ClipRenderingInProcess", () => {
     readModels.state.hiddenFor = 2;
     const { outcome } = await renderOne(clip, { clipper: clipperFake().service, readModels: readModels.service });
     expect(outcome.kind).toBe("complete");
-    expect(readModels.lookups.clip).toBe(3);
+    // Two looks that found nothing, the one that found it, and then the steps' own.
+    expect(readModels.lookups.clip).toBeGreaterThanOrEqual(3);
   });
 
   it("fails when the clip does not exist", async () => {
@@ -380,19 +380,49 @@ describe("ClipRenderingInProcess", () => {
     expect(left).toEqual([]);
   });
 
-  it("records a render cut short by shutdown as failed, and removes the temporary file", async () => {
-    const clipper = clipperFake({ before: Effect.never });
+  it("records nothing for a render cut short by shutdown, removes the temporary file, and renders it at the next start", async () => {
+    const stuck = clipperFake({ before: Effect.never });
     const commands = commandsFake();
     const clip = clipOf();
+    const readModels = readModelsOf([clip]).service;
     let tempRoot = "";
-    await withRendering({ readModels: readModelsOf([clip]).service, commands: commands.service, clipper: clipper.service }, async (start, root) => {
+    let databaseUrl = "";
+    await withRendering({ readModels, commands: commands.service, clipper: stuck.service }, async (start, root, url) => {
       tempRoot = root;
+      databaseUrl = url;
       await start(clip.id);
-      await expect.poll(() => clipper.requests.length).toBe(1);
+      await expect.poll(() => stuck.requests.length).toBe(1);
       // Leaving here closes the layer while the render is still running.
     });
-    expect(commands.outcomes).toMatchObject([{ kind: "fail", clipId: clip.id, input: { reason: "rendering was interrupted" } }]);
+    // The clip is neither rendered nor failed: its run is waiting for the server.
+    expect(commands.outcomes).toEqual([]);
     expect(readdirSync(tempRoot)).toEqual([]);
+
+    // The server starts again. Nobody asks for the clip: the engine goes on with the run.
+    const clipper = clipperFake();
+    await withRendering({ readModels, commands: commands.service, clipper: clipper.service }, () => commands.first, { tempRoot, databaseUrl });
+    expect(commands.outcomes).toMatchObject([{ kind: "complete", clipId: clip.id }]);
+    expect(clipper.requests).toHaveLength(1);
+    expect(readdirSync(tempRoot)).toEqual([]);
+  });
+
+  it("renders a clip once however often it is started, also after it is done and after a restart", async () => {
+    const commands = commandsFake();
+    const clipper = clipperFake();
+    const clip = clipOf();
+    const readModels = readModelsOf([clip]).service;
+    const databaseUrl = freshDatabase().url;
+    await withRendering({ readModels, commands: commands.service, clipper: clipper.service }, async (start) => {
+      await Promise.all([start(clip.id), start(clip.id), start(clip.id)]);
+      await commands.first;
+      await start(clip.id);
+    }, { databaseUrl });
+    await withRendering({ readModels, commands: commands.service, clipper: clipper.service }, async (start) => {
+      await start(clip.id);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }, { databaseUrl });
+    expect(commands.outcomes.map((outcome) => outcome.kind)).toEqual(["complete"]);
+    expect(clipper.requests).toHaveLength(1);
   });
 
   it("renders one clip at a time by default", async () => {
@@ -481,16 +511,21 @@ describe("after the review: renders that go wrong in ways a user would otherwise
     expect(await Effect.runPromise(store.list(mediaKeys.clipFolder(clip.id)))).toEqual([]);
   });
 
-  it("renders again, at start-up, every clip a crash left rendering, and no others", async () => {
+  it("renders a clip that is waiting to be rendered, and leaves alone one that already has an outcome", async () => {
+    // What the log's triggers do after a deploy: every clip ever requested is started once more.
     const stuck = clipOf({ status: "rendering" });
     const done = clipOf({ status: "ready" });
+    const failed = clipOf({ status: "failed" });
     const commands = commandsFake();
     const clipper = clipperFake();
     await withRendering(
-      { readModels: readModelsOf([stuck, done]).service, commands: commands.service, clipper: clipper.service },
-      async (_start, _tempRoot, resume) => {
-        await resume();
+      { readModels: readModelsOf([stuck, done, failed]).service, commands: commands.service, clipper: clipper.service },
+      async (start) => {
+        await start(done.id);
+        await start(failed.id);
+        await start(stuck.id);
         await commands.first;
+        await new Promise((resolve) => setTimeout(resolve, 200));
       },
     );
     expect(commands.outcomes.map((outcome) => `${outcome.kind} ${outcome.clipId}`)).toEqual([`complete ${stuck.id}`]);
@@ -717,6 +752,12 @@ describe("ClipRenderingRemote: the job and the decisions", () => {
   it("makes links that last as long as the render may, and a minute more", () => {
     expect(linkSecondsFor(5)).toBe(360);
     expect(linkSecondsFor(60)).toBe(1860);
+  });
+
+  it("takes the renderer's word for an upload only when the bucket has a file of that size", () => {
+    expect(compareUpload(4, 4)).toEqual({ ok: true });
+    expect(compareUpload(4, undefined)).toEqual({ ok: false, why: "the renderer reported a clip of 4 bytes, but the bucket has none" });
+    expect(compareUpload(4, 9)).toEqual({ ok: false, why: "the renderer reported a clip of 4 bytes, but the bucket has one of 9" });
   });
 
   it("decides what each answer means for the clip", () => {
@@ -962,9 +1003,10 @@ describe("ClipRenderingRemote", () => {
       { readModels: readModelsOf([first, second]).service, commands: commands.service, clipper: clipperFake().service, media: mediaWithUploads({ made }), renderer: renderer.config },
       async (start) => {
         await start(first.id);
-        await start(second.id);
+        // Each clip is its own run, so which of two started together gets the first turn is not fixed.
         await expect.poll(() => renderer.seen.length).toBe(1);
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await start(second.id);
+        await new Promise((resolve) => setTimeout(resolve, 250));
         // The second clip waits: no job sent, no link made (the first clip needed two).
         expect(renderer.seen).toHaveLength(1);
         expect(made).toHaveLength(2);
@@ -977,36 +1019,61 @@ describe("ClipRenderingRemote", () => {
     expect(made).toHaveLength(3);
   });
 
-  it("records a render cut short by shutdown as failed, and hangs up on the renderer", async () => {
-    const renderer = await fakeRenderer((_job, response) => begin(response));
+  it("hangs up on the renderer at shutdown, records nothing, and sends the clip again at the next start", async () => {
+    // The first job is left hanging; the one after the restart is answered.
+    const renderer = await fakeRenderer(async (job, response, nth) => {
+      begin(response);
+      if (nth === 1) return;
+      await upload(job);
+      report(response);
+    });
     const commands = commandsFake();
     const clip = clipOf();
-    await withRendering(
-      { readModels: readModelsOf([clip]).service, commands: commands.service, clipper: clipperFake().service, media: mediaWithUploads(), renderer: renderer.config },
-      async (start) => {
-        await start(clip.id);
-        await expect.poll(() => renderer.seen.length).toBe(1);
-        // Leaving here closes the layer while the renderer is still working.
-      },
-    );
-    expect(commands.outcomes).toMatchObject([{ kind: "fail", clipId: clip.id, input: { reason: "rendering was interrupted" } }]);
+    const parts = { readModels: readModelsOf([clip]).service, commands: commands.service, clipper: clipperFake().service, media: mediaWithUploads(), renderer: renderer.config };
+    const databaseUrl = freshDatabase().url;
+    await withRendering(parts, async (start) => {
+      await start(clip.id);
+      await expect.poll(() => renderer.seen.length).toBe(1);
+      // Leaving here closes the layer while the renderer is still working.
+    }, { databaseUrl });
+    expect(commands.outcomes).toEqual([]);
     await expect.poll(() => renderer.seen[0]!.callerLeft).toBe(true);
+
+    await withRendering(parts, () => commands.first, { databaseUrl });
+    expect(commands.outcomes).toMatchObject([{ kind: "complete", clipId: clip.id }]);
+    expect(renderer.seen.map((entry) => entry.job.clipId)).toEqual([clip.id, clip.id]);
   });
 
-  it("sends again, at start-up, every clip a crash left rendering", async () => {
-    const renderer = await fakeRenderer(wellBehaved);
-    const stuck = clipOf({ status: "rendering" });
-    const done = clipOf({ status: "ready" });
+  it("keeps no link, signature or token in the engine's tables", async () => {
+    // Two clips through one database: one the renderer makes, one it fails on with a link in what it says.
+    const databaseUrl = freshDatabase().url;
+    const renderer = await fakeRenderer(async (job, response, nth) => {
+      if (nth === 1) return wellBehaved(job, response, nth);
+      begin(response);
+      response.end(JSON.stringify({ error: "ffmpeg failed", kind: "render", detail: `could not open ${job.request.game?.source}` }) + "\n");
+    });
+    const clip = clipOf();
+    const other = clipOf();
     const commands = commandsFake();
     await withRendering(
-      { readModels: readModelsOf([stuck, done]).service, commands: commands.service, clipper: clipperFake().service, media: mediaWithUploads(), renderer: renderer.config },
-      async (_start, _tempRoot, resume) => {
-        await resume();
+      { readModels: readModelsOf([clip, other]).service, commands: commands.service, clipper: clipperFake().service, media: mediaWithUploads({ signed: true }), renderer: renderer.config },
+      async (start) => {
+        await start(clip.id);
         await commands.first;
+        await start(other.id);
+        await expect.poll(() => commands.outcomes.length).toBe(2);
+        // Let the second run store its last step.
+        await new Promise((resolve) => setTimeout(resolve, 200));
       },
+      { databaseUrl },
     );
-    expect(commands.outcomes.map((outcome) => `${outcome.kind} ${outcome.clipId}`)).toEqual([`complete ${stuck.id}`]);
-    expect(renderer.seen.map((entry) => entry.job.clipId)).toEqual([stuck.id]);
+    expect(commands.outcomes.map((outcome) => outcome.kind)).toEqual(["complete", "fail"]);
+    expect(renderer.seen[0]!.job.upload.url).toMatch(/writesecret/);
+    expect(JSON.stringify(renderer.seen[1]!.job)).toMatch(/readsecret/);
+    const kept = await everythingStored(databaseUrl);
+    expect(kept).toContain(clip.id);
+    expect(kept).not.toMatch(SECRETS);
+    expect(kept).not.toMatch(/X-Amz-Signature|https?:\/\/|Bearer/i);
   });
 });
 

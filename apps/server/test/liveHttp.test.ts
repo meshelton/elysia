@@ -33,6 +33,7 @@ import { AccessToken, TokenVerifier } from "livekit-server-sdk";
 import { createHash } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { serveHttpApp } from "../src/http/app.ts";
+import { noWorkflows } from "../src/testing/workflows.ts";
 import { makeLiveKit } from "../src/livekit/LiveKitLive.ts";
 import { feedIdFor } from "../src/livekit/room.ts";
 import { Auth, type AuthShape } from "../src/services/Auth.ts";
@@ -335,12 +336,13 @@ const runtime = ManagedRuntime.make(
       Layer.succeed(MatchCommands, matchCommandsFake),
       Layer.succeed(ReadModels, readModelsFake),
       Layer.succeed(MediaStore, mediaFake),
-      Layer.succeed(ClipRendering, { start: () => Effect.void, resumeUnfinished: Effect.void }),
+      Layer.succeed(ClipRendering, { start: () => Effect.void }),
+      // Durable work has its own tests; here nothing is running.
+      noWorkflows,
       Layer.succeed(LiveKit, liveKitFake),
       CompanionLive({ secret: "a-test-secret-for-companion-links-123456", baseUrl: SITE_URL }),
       Layer.succeed(SessionAssembly, {
         start: (sessionId: Id) => Effect.sync(() => void world.assemblyStarted.push(sessionId)),
-        resumeUnfinished: Effect.void,
       }),
       collectLogs,
     ]),

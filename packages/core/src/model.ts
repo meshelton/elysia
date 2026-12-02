@@ -161,6 +161,47 @@ export const AdminOverview = Schema.Struct({
 });
 export type AdminOverview = typeof AdminOverview.Type;
 
+/**
+ * One run of a durable workflow (a clip's render, a night's assembly), for
+ * the admin. `workflow` and `executionId` together name it.
+ */
+export const WorkflowRun = Schema.Struct({
+  workflow: Schema.String,
+  executionId: Schema.String,
+  /** What the run is about, as JSON: `{"clipId":"…"}`. */
+  subject: Schema.String,
+  /**
+   * `running`: a step is at work (or waits for the server to start again).
+   * `waiting`: waiting on purpose, for a timer or another run.
+   * `failed`: a step failed; the run waits for an admin.
+   */
+  status: Schema.Literals(["running", "waiting", "failed", "done", "abandoned"]),
+  /** How a finished run ended, or why a failed one failed. */
+  detail: Schema.optionalKey(Schema.String),
+  /** The step most recently started. */
+  lastStep: Schema.optionalKey(Schema.String),
+  startedAt: Timestamp,
+  updatedAt: Timestamp,
+});
+export type WorkflowRun = typeof WorkflowRun.Type;
+
+/** The newest runs, and how far each trigger has read the event log (`head` is the log's end). */
+export const WorkflowOverview = Schema.Struct({
+  runs: Schema.Array(WorkflowRun),
+  triggers: Schema.Array(
+    Schema.Struct({ name: Schema.String, eventType: Schema.String, position: Schema.Int, head: Schema.Int }),
+  ),
+});
+export type WorkflowOverview = typeof WorkflowOverview.Type;
+
+/** What came of continuing, abandoning or restarting a run. `message` says why not, when `ok` is false. */
+export const WorkflowAction = Schema.Struct({
+  ok: Schema.Boolean,
+  message: Schema.optionalKey(Schema.String),
+  run: Schema.optionalKey(WorkflowRun),
+});
+export type WorkflowAction = typeof WorkflowAction.Type;
+
 /** A sign-up link. New accounts need one, so strangers cannot register. */
 export const Invite = Schema.Struct({
   id: Schema.String,

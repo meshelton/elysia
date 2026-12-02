@@ -1,12 +1,11 @@
 /**
- * Renders clips in the clip renderer (apps/renderer; in production a
- * DigitalOcean MicroVM that pauses when idle, DECISIONS.md D22 and D33), and
- * in this process when the renderer cannot do it.
+ * Rendering a clip in the clip renderer (apps/renderer; in production a
+ * DigitalOcean MicroVM that pauses when idle, DECISIONS.md D22 and D33).
  *
- * Everything around the encoding is `makeClipRendering`, shared with the
- * in-process renderer: one clip at a time, links signed only when a clip's
- * turn comes, every ending recorded on the clip, an uploaded file removed if
- * the clip cannot be recorded, unfinished clips picked up after a restart.
+ * This file holds the two pieces of work that involve the renderer: asking
+ * it (`askRenderer`) and looking in the bucket for what it says it uploaded
+ * (`uploadedAsReported`). The workflow in `ClipRenderWorkflow.ts` runs them as
+ * steps and decides what follows.
  *
  * What happens when the renderer does not simply succeed:
  *
@@ -26,31 +25,25 @@
  *       -> the clip fails as "took too long". A renderer that is alive and
  *          slow is not helped by starting over on a slower machine.
  *
- * The job carries links, and the call carries a token. Neither is logged:
- * what the client reports has passed through `redactLinks`, and the token is
- * only ever placed in a request header.
+ * The job carries links, and the call carries a token. Neither is logged or
+ * kept: the links are made inside `askRenderer` and never leave it, what the
+ * client reports has passed through `redactLinks`, and the token is only
+ * ever placed in a request header.
  */
 import { JOB_VERSION, type RenderAnswer, type RenderJob } from "@smash-clips/clipper";
 import type { AssembledTrack } from "@smash-clips/core";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import * as Layer from "effect/Layer";
-import { Clipper, ClipRendering, ClipRenderError } from "../services/Clipper.ts";
-import { ClipCommands } from "../services/Commands.ts";
-import { MediaStore, mediaKeys, type MediaStoreShape, type UploadLink } from "../services/MediaStore.ts";
-import { ReadModels, type ClipRecord } from "../services/ReadModels.ts";
+import { mediaKeys, type MediaStoreShape, type UploadLink } from "../services/MediaStore.ts";
+import type { ClipRecord } from "../services/ReadModels.ts";
 import {
   CannotRender,
-  makeClipRendering,
-  produceInProcess,
   renderTimeLimit,
   TOOK_TOO_LONG,
   toRenderRequest,
   tracksUsed,
   type ChosenTracks,
-  type ClipRenderingInProcessOptions,
-  type ProduceClip,
+  type ClipToProduce,
 } from "./ClipRenderingInProcess.ts";
 import { callRenderer, type CallRendererOptions, type RendererOutcome } from "./rendererClient.ts";
 
@@ -97,8 +90,23 @@ export const nextStep = (outcome: RendererOutcome): NextStep => {
   }
 };
 
+/**
+ * Whether the bucket holds what the renderer says it uploaded. `why` is the
+ * reason to render the clip here instead when it does not.
+ */
+export const compareUpload = (
+  reportedBytes: number,
+  storedBytes: number | undefined,
+): { readonly ok: true } | { readonly ok: false; readonly why: string } =>
+  storedBytes === reportedBytes
+    ? { ok: true }
+    : {
+        ok: false,
+        why: `the renderer reported a clip of ${reportedBytes} bytes, but the bucket has ${storedBytes === undefined ? "none" : `one of ${storedBytes}`}`,
+      };
+
 // ---------------------------------------------------------------------------
-// Wiring
+// The work
 // ---------------------------------------------------------------------------
 
 /** Where the renderer is and how patiently to call it. */
@@ -108,17 +116,14 @@ export type RendererConfig = Pick<
 >;
 
 /**
- * Produces a clip with the renderer, or with `fallback` when the renderer
- * cannot (see the rules at the top of the file).
+ * Sends one clip to the renderer and says what to do next. The links are
+ * signed here, at the moment the render starts, and are in nothing this
+ * returns. Fails only when the renderer is still working at the time limit.
  */
-export const produceRemote =
-  (media: MediaStoreShape, renderer: RendererConfig, fallback: ProduceClip): ProduceClip =>
-  (job) => {
-    const { clip, chosen, key } = job;
-    const renderHere = (why: string) =>
-      Effect.logWarning(`${why}. Rendering in this process instead.`).pipe(Effect.andThen(fallback(job)));
-
-    const ask: Effect.Effect<RendererOutcome, CannotRender> = Effect.gen(function* () {
+export const askRenderer =
+  (media: MediaStoreShape, renderer: RendererConfig) =>
+  ({ clip, chosen, key }: ClipToProduce): Effect.Effect<NextStep, CannotRender> =>
+    Effect.gen(function* () {
       const linkSeconds = linkSecondsFor(clip.end - clip.start);
       const sources = new Map<string, string>();
       for (const track of tracksUsed(chosen)) {
@@ -140,61 +145,20 @@ export const produceRemote =
       Effect.catchTag("MediaStoreError", () =>
         Effect.succeed<RendererOutcome>({ _tag: "Unavailable", stage: "before", reason: "the job's links could not be made" }),
       ),
+      Effect.map(nextStep),
       Effect.timeoutOrElse({
         duration: renderTimeLimit(clip.end - clip.start),
         orElse: () => Effect.fail(new CannotRender({ reason: TOOK_TOO_LONG })),
       }),
     );
 
-    return Effect.gen(function* () {
-      const outcome = yield* ask;
-      const step = nextStep(outcome);
-      switch (step._tag) {
-        case "Fail":
-          return yield* new ClipRenderError({ message: step.message, ...(step.detail ? { detail: step.detail } : {}) });
-        case "RenderHere":
-          return yield* renderHere(step.why);
-        case "Check": {
-          // The renderer says it uploaded the clip. Look before recording it.
-          const stored = yield* media.list(mediaKeys.clipFolder(clip.id)).pipe(
-            Effect.map((objects) => objects.find((object) => object.key === key)),
-            Effect.catchTag("MediaStoreError", () => Effect.succeed(undefined)),
-          );
-          const { duration, width, height, sizeBytes, renderSeconds, uploadSeconds } = step.result;
-          if (stored?.sizeBytes !== sizeBytes) {
-            return yield* renderHere(
-              `the renderer reported a clip of ${sizeBytes} bytes, but the bucket has ${stored === undefined ? "none" : `one of ${stored.sizeBytes}`}`,
-            );
-          }
-          yield* Effect.logInfo(`clip rendered by the renderer in ${renderSeconds} s and uploaded in ${uploadSeconds} s`);
-          return { duration, width, height, sizeBytes };
-        }
-      }
-    }).pipe(
-      // A clip that fails has no file. The renderer may have uploaded one
-      // before its answer was lost, so whatever is there goes.
-      Effect.onExit((exit) =>
-        Exit.isSuccess(exit) ? Effect.void : Effect.ignore(media.deletePrefix(mediaKeys.clipFolder(clip.id))),
-      ),
-    );
-  };
-
 /**
- * `ClipRendering` that sends each clip to the renderer at `renderer.url`, and
- * renders in this process when that does not work out.
+ * The renderer says it uploaded the clip. Look before recording it. A store
+ * that cannot be listed counts as "not there": the clip is then made here.
  */
-export const makeClipRenderingRemote = (
-  renderer: RendererConfig,
-  options: ClipRenderingInProcessOptions = {},
-): Layer.Layer<ClipRendering, never, ReadModels | MediaStore | Clipper | ClipCommands> =>
-  Layer.effect(
-    ClipRendering,
-    Effect.gen(function* () {
-      const readModels = yield* ReadModels;
-      const media = yield* MediaStore;
-      const clipper = yield* Clipper;
-      const commands = yield* ClipCommands;
-      const produce = produceRemote(media, renderer, produceInProcess(media, clipper, options.tempRoot));
-      return yield* makeClipRendering({ readModels, media, commands, produce }, options);
-    }),
+export const uploadedAsReported = (media: MediaStoreShape, clipId: string, key: string, reportedBytes: number) =>
+  media.list(mediaKeys.clipFolder(clipId)).pipe(
+    Effect.map((objects) => objects.find((object) => object.key === key)?.sizeBytes),
+    Effect.catchTag("MediaStoreError", () => Effect.succeed(undefined)),
+    Effect.map((storedBytes) => compareUpload(reportedBytes, storedBytes)),
   );

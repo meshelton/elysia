@@ -27,6 +27,8 @@ import * as Logger from "effect/Logger";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { serveHttpApp } from "../src/http/app.ts";
+import { RunActionRefused, WorkflowRuns, type RunSummary } from "../src/workflows/runs.ts";
+import { WorkflowTriggers } from "../src/workflows/triggers.ts";
 import { Auth, AuthError, InviteNotFound, UserNotFound, type AuthShape } from "../src/services/Auth.ts";
 import { ClipRendering } from "../src/services/Clipper.ts";
 import { CompanionLive } from "../src/services/Companion.ts";
@@ -359,8 +361,40 @@ const mediaFake: MediaStoreShape = {
 /** Rendering that starts and then never finishes on its own, like a long ffmpeg run. */
 const renderingFake = {
   start: (clipId: string) => Effect.sync(() => void world.renderingStarted.push(clipId)),
-  resumeUnfinished: Effect.void,
 };
+
+/** One failed run, and a record of what the admin's endpoints asked to be done to it. */
+const failedRun: RunSummary = {
+  workflow: "SessionAssembly",
+  executionId: "run-1",
+  subject: '{"sessionId":"s"}',
+  status: "failed",
+  detail: "preview/t: MediaStoreError: bucket is down",
+  lastStep: "preview/t",
+  startedAt: "2026-11-30T20:00:00.000Z" as RunSummary["startedAt"],
+  updatedAt: "2026-11-30T20:05:00.000Z" as RunSummary["updatedAt"],
+};
+const runsAsked: string[] = [];
+const actOn = (action: string) => (workflow: string, executionId: string) =>
+  Effect.suspend(() => {
+    runsAsked.push(`${action} ${workflow} ${executionId}`);
+    return executionId === failedRun.executionId
+      ? Effect.succeed({ ...failedRun, status: "running" as const })
+      : Effect.fail(new RunActionRefused({ message: "there is no such run" }));
+  });
+const workflowsFake = Layer.mergeAll(
+  Layer.succeed(WorkflowRuns, {
+    list: () => Effect.succeed([failedRun]),
+    get: () => Effect.succeed(failedRun),
+    resume: actOn("resume"),
+    abandon: actOn("abandon"),
+    restart: actOn("restart"),
+  }),
+  Layer.succeed(WorkflowTriggers, {
+    status: Effect.succeed([{ name: "clip-render", eventType: "ClipRequested", position: 41, head: 42 }]),
+    catchUp: Effect.void,
+  }),
+);
 
 /** What the server logged, so tests can check a failure was recorded there and only there. */
 const serverLog: string[] = [];
@@ -382,10 +416,11 @@ const runtime = ManagedRuntime.make(
       Layer.succeed(MediaStore, mediaFake),
       CompanionLive({ secret: "a-test-secret-for-companion-links-123456", baseUrl: "https://clips.example.test" }),
       Layer.succeed(ClipRendering, renderingFake),
+      workflowsFake,
       // The live room has its own tests (liveHttp.test.ts); here it is off.
       LiveKitLive({ apiKey: "unused", apiSecret: "x".repeat(32) }),
       Layer.succeed(MatchCommands, { start: () => Effect.die("unused"), end: () => Effect.die("unused") }),
-      Layer.succeed(SessionAssembly, { start: () => Effect.void, resumeUnfinished: Effect.void }),
+      Layer.succeed(SessionAssembly, { start: () => Effect.void }),
       collectLogs,
     ]),
   ),
@@ -738,6 +773,10 @@ describe("who may call what", () => {
     ["GET", "/api/admin/invites"],
     ["POST", "/api/admin/invites", { role: "member" }],
     ["DELETE", "/api/admin/invites/inv-1"],
+    ["GET", "/api/admin/workflows"],
+    ["POST", "/api/admin/workflows/SessionAssembly/run-1/resume"],
+    ["POST", "/api/admin/workflows/SessionAssembly/run-1/abandon"],
+    ["POST", "/api/admin/workflows/SessionAssembly/run-1/restart"],
   ];
   const statuses = async (who: Who, endpoints: Array<[string, string, unknown?]>) =>
     Promise.all(endpoints.map(async ([method, path, body]) => (await raw(who, method, path, body)).status));
@@ -775,6 +814,33 @@ describe("who may call what", () => {
     expect(await failure("nobody", (client) => client.account.me())).toBe("Unauthorized");
     expect(await failure("guest", (client) => client.sessions.list())).toBe("Forbidden");
     expect(await failure("member", (client) => client.admin.overview())).toBe("Forbidden");
+  });
+});
+
+describe("durable work, for the admin", () => {
+  it("lists the runs and how far the triggers have read the log", async () => {
+    expect(await call("admin", (client) => client.workflows.overview())).toEqual({
+      runs: [failedRun],
+      triggers: [{ name: "clip-render", eventType: "ClipRequested", position: 41, head: 42 }],
+    });
+  });
+
+  it("continues, abandons and restarts a run, and says so when there is no such run", async () => {
+    runsAsked.length = 0;
+    const params = { workflow: "SessionAssembly", executionId: "run-1" };
+    expect(await call("admin", (client) => client.workflows.resume({ params }))).toMatchObject({ ok: true, run: { status: "running" } });
+    expect(await call("admin", (client) => client.workflows.abandon({ params }))).toMatchObject({ ok: true });
+    expect(await call("admin", (client) => client.workflows.restart({ params }))).toMatchObject({ ok: true });
+    expect(await call("admin", (client) => client.workflows.resume({ params: { ...params, executionId: "nope" } }))).toEqual({
+      ok: false,
+      message: "there is no such run",
+    });
+    expect(runsAsked).toEqual([
+      "resume SessionAssembly run-1",
+      "abandon SessionAssembly run-1",
+      "restart SessionAssembly run-1",
+      "resume SessionAssembly nope",
+    ]);
   });
 });
 

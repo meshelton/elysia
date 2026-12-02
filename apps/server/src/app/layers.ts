@@ -7,8 +7,11 @@ import { Id } from "@smash-clips/core";
 import { createHash, randomBytes } from "node:crypto";
 import { SessionAssemblyInProcess } from "../assembly/index.ts";
 import { LiveKitLive } from "../livekit/LiveKitLive.ts";
-import { SessionSweepLive } from "../livekit/sweep.ts";
-import { SessionAssembly } from "../services/SessionAssembly.ts";
+import { matchWatchable } from "../matches/MatchWatchableWorkflow.ts";
+import { WorkflowEngineLive } from "../workflows/engine.ts";
+import { clipRequestedTrigger, matchEndedTrigger, sessionEndedTrigger, workflows } from "../workflows/installed.ts";
+import { workflowRuns } from "../workflows/runs.ts";
+import { workflowTriggers } from "../workflows/triggers.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
@@ -20,7 +23,6 @@ import { MediaStoreS3 } from "../media/MediaStoreS3.ts";
 import { ModuleServicesLive } from "../modules/installed.ts";
 import { ReadModelsPostgres } from "../projections/index.ts";
 import { Auth } from "../services/Auth.ts";
-import { ClipRendering } from "../services/Clipper.ts";
 import { CompanionLive } from "../services/Companion.ts";
 import { PlayerCommands } from "../services/Commands.ts";
 import type { ServerConfig } from "./config.ts";
@@ -79,14 +81,6 @@ const bootstrap = (config: ServerConfig) =>
     }),
   );
 
-/** After a crash or a hard stop, pick up the clips whose render died with the process. */
-const resume = Layer.effectDiscard(
-  Effect.gen(function* () {
-    const rendering = yield* ClipRendering;
-    yield* rendering.resumeUnfinished;
-  }),
-);
-
 /**
  * LiveKit. With no keys configured the live room is simply off: a throwaway
  * secret is used, so no token is ever handed out (joining needs a host) and
@@ -99,34 +93,43 @@ const liveKit = (config: ServerConfig) =>
       : { ...config.liveKit, recordings: config.media },
   );
 
-/** Sessions an earlier run of the server left half assembled are picked up at start-up. */
-const resumeAssembly = Layer.effectDiscard(
-  Effect.gen(function* () {
-    const assembly = yield* SessionAssembly;
-    yield* assembly.resumeUnfinished;
-  }),
-);
-
-/** Every service the HTTP application needs. */
-export const services = (config: ServerConfig) => {
+/**
+ * Durable work (DECISIONS.md D39): clip rendering, session assembly and, when
+ * switched on, the match workflow; the triggers that start them from the
+ * event log; and the admin's view of their runs. All of it runs on the
+ * workflow engine in this process, which keeps its state in Postgres, so
+ * nothing here is "resumed at start-up": the engine goes on with every run
+ * it has, and the triggers start whatever the log says was never started.
+ */
+const durableWork = (config: ServerConfig) => {
   // With a renderer configured, clips go there and this process is the
   // fallback (DECISIONS.md D33). Without one, they are rendered here.
   const rendering = (config.renderer ? makeClipRenderingRemote(config.renderer) : ClipRenderingInProcess).pipe(
     Layer.provide(ClipperFfmpeg),
   );
+  const registered = Layer.mergeAll(rendering, SessionAssemblyInProcess, config.matchWorkflow ? matchWatchable() : Layer.empty);
+  const triggers = workflowTriggers([
+    clipRequestedTrigger,
+    sessionEndedTrigger,
+    ...(config.matchWorkflow ? [matchEndedTrigger] : []),
+  ]);
+  // The workflows are registered before the triggers start them.
+  return Layer.mergeAll(triggers, workflowRuns(workflows)).pipe(Layer.provideMerge(registered));
+};
+
+/** Every service the HTTP application needs. */
+export const services = (config: ServerConfig) => {
   const auth = bootstrap(config).pipe(Layer.provideMerge(accounts(config)));
   return Layer.mergeAll(
-    resume.pipe(Layer.provideMerge(rendering)),
-    // The sweep needs assembly and LiveKit; all three are also used by the HTTP handlers.
-    Layer.mergeAll(resumeAssembly, SessionSweepLive()).pipe(
-      Layer.provideMerge(Layer.mergeAll(SessionAssemblyInProcess, liveKit(config))),
-    ),
+    durableWork(config),
     auth,
-    // The game modules and what they bring: the detector's entry point, highlights, their reads.
-    ModuleServicesLive,
     // Links for the desktop companion are signed with the same secret as sign-in.
     CompanionLive({ secret: config.authSecret, baseUrl: config.baseUrl }),
   ).pipe(
+    // Assembly asks LiveKit what is still recording; the match workflow asks the modules for highlights.
+    // The game modules and what they bring: the detector's entry point, highlights, their reads.
+    Layer.provideMerge(Layer.mergeAll(liveKit(config), ModuleServicesLive)),
+    Layer.provideMerge(WorkflowEngineLive),
     Layer.provideMerge(ReadModelsPostgres),
     Layer.provideMerge(mediaStore(config)),
     Layer.provideMerge(writeSide(config)),

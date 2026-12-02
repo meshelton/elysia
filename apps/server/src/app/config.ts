@@ -38,6 +38,11 @@ export interface ServerConfig {
     /** Sent as `Authorization: Bearer <token>` with every job. */
     readonly token: string;
   };
+  /**
+   * Whether an ended match starts the workflow that makes it watchable
+   * (`matches/MatchWatchableWorkflow.ts`). Off unless `MATCH_WORKFLOW=on`.
+   */
+  readonly matchWorkflow: boolean;
   /** Optional: creates the first admin when there are no users at all. */
   readonly bootstrapAdmin?: { readonly email: string; readonly password: string; readonly name: string };
 }
@@ -81,8 +86,13 @@ export const readConfig = (env: Record<string, string | undefined> = process.env
   if (rendererUrl && !/^https?:\/\/[^/?#\s]+\/?$/i.test(rendererUrl)) {
     throw new ConfigError("RENDERER_URL must be an http(s) address with no path");
   }
+  const matchWorkflow = env.MATCH_WORKFLOW ?? "off";
+  if (matchWorkflow !== "on" && matchWorkflow !== "off" && matchWorkflow !== "") {
+    throw new ConfigError("MATCH_WORKFLOW must be on or off");
+  }
   return {
     port,
+    matchWorkflow: matchWorkflow === "on",
     databaseUrl: need("DATABASE_URL"),
     baseUrl: need("BASE_URL").replace(/\/$/, ""),
     authSecret,

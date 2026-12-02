@@ -32,7 +32,7 @@ import {
   sessionDuration,
   toAssembledTrack,
 } from "../src/assembly/plan.ts";
-import { makeSessionAssemblyInProcess, type AssemblyOutcome } from "../src/assembly/SessionAssemblyInProcess.ts";
+import { makeSessionAssemblyInProcess, SessionAssemblyWorkflow, type AssemblyOutcome } from "../src/assembly/SessionAssemblyWorkflow.ts";
 import { MediaToolError, probe, type MediaInfo } from "../src/seed/ffmpeg.ts";
 import { GAME_TONE, generateSessionMedia, micFrequency } from "../src/seed/generate.ts";
 import { NotFound, SessionCommands, type CommandContext, type SessionCommandsShape } from "../src/services/Commands.ts";
@@ -43,8 +43,13 @@ import {
   type RecordedTrack,
   type SessionDetailRecord,
 } from "../src/services/ReadModels.ts";
+import { LiveKit } from "../src/services/LiveKit.ts";
 import { SessionAssembly } from "../src/services/SessionAssembly.ts";
 import { makeMediaStoreLocal } from "../src/testing/MediaStoreLocal.ts";
+import { freshDatabase } from "../src/testing/postgres.ts";
+import { testWorkflowEngine } from "../src/testing/workflows.ts";
+import { workflows } from "../src/workflows/installed.ts";
+import { WorkflowRuns, workflowRuns, type RunSummary } from "../src/workflows/runs.ts";
 
 // ffmpeg is quick on these inputs, but the machine may be busy with other suites.
 vi.setConfig({ testTimeout: 60_000, hookTimeout: 120_000 });
@@ -200,7 +205,12 @@ let store: MediaStoreShape;
 
 interface Harness {
   readonly start: (sessionId: string) => Promise<void>;
-  readonly resume: () => Promise<void>;
+  /** What an admin can do to a session's run (`workflows/runs.ts`). */
+  readonly continueRun: (sessionId: Id) => Promise<RunSummary>;
+  readonly restartRun: (sessionId: Id) => Promise<RunSummary>;
+  readonly run: (sessionId: Id) => Promise<RunSummary | undefined>;
+  /** The database this server's workflow engine keeps its runs in. */
+  readonly databaseUrl: string;
   /** Resolves with the outcome of the next session whose turn ends. */
   readonly finished: () => Promise<{ readonly sessionId: Id; readonly outcome: AssemblyOutcome }>;
   /** What is in the temporary directory right now. */
@@ -208,8 +218,14 @@ interface Harness {
 }
 
 /**
- * Builds the assembly layer over the given parts and runs `body` with it.
- * The layer (and any assembly still running) is shut down when `body` ends.
+ * Builds the assembly layer over the given parts and runs `body` with it:
+ * a server that starts, and stops when `body` ends (an assembly still
+ * running is interrupted, as at shutdown). The workflow engine is the real
+ * one on a test Postgres. Each server gets a database of its own unless
+ * `given.databaseUrl` says it is the same server starting again.
+ *
+ * The waits between looks at a session are cut to nothing, and LiveKit says
+ * nothing is recording: what the waiting does is in `assemblyFinish.test.ts`.
  */
 const withAssembly = <A>(
   parts: {
@@ -219,14 +235,19 @@ const withAssembly = <A>(
     readonly tools?: MediaTools;
   },
   body: (harness: Harness) => Promise<A>,
+  given: { readonly databaseUrl?: string; readonly tempRoot?: string } = {},
 ): Promise<A> => {
-  const tempRoot = mkdtempSync(join(dir, "tmp-"));
+  const tempRoot = given.tempRoot ?? mkdtempSync(join(dir, "tmp-"));
+  const databaseUrl = given.databaseUrl ?? freshDatabase().url;
   const done: Array<{ sessionId: Id; outcome: AssemblyOutcome }> = [];
   const waiting: Array<(value: { sessionId: Id; outcome: AssemblyOutcome }) => void> = [];
   const layer = makeSessionAssemblyInProcess({
     tempRoot,
     attempts: 2,
     retryDelay: "1 millis",
+    stepAttempts: 2,
+    stepRetryDelay: () => "1 millis",
+    waitTimes: { settleSeconds: 0, recordingSeconds: 0.02, emptySeconds: 0.02, goneSeconds: 0.01, goneLooks: 2 },
     ...(parts.tools === undefined ? {} : { tools: parts.tools }),
     onFinished: (sessionId, outcome) => {
       const next = waiting.shift();
@@ -239,16 +260,24 @@ const withAssembly = <A>(
         Layer.succeed(ReadModels, parts.readModels),
         Layer.succeed(MediaStore, parts.media ?? store),
         Layer.succeed(SessionCommands, parts.commands),
+        Layer.succeed(LiveKit, { activeRecordings: () => Effect.succeed(0) } as never),
       ),
     ),
+    Layer.provideMerge(workflowRuns(workflows)),
+    Layer.provideMerge(testWorkflowEngine(databaseUrl)),
   );
   return Effect.runPromise(
     Effect.gen(function* () {
       const assembly = yield* SessionAssembly;
+      const runs = yield* WorkflowRuns;
+      const idOf = (sessionId: Id) => Effect.runPromise(SessionAssemblyWorkflow.executionId({ sessionId }));
       return yield* Effect.promise(() =>
         body({
           start: (sessionId) => Effect.runPromise(assembly.start(sessionId as Id)),
-          resume: () => Effect.runPromise(assembly.resumeUnfinished),
+          continueRun: async (sessionId) => Effect.runPromise(runs.resume("SessionAssembly", await idOf(sessionId))),
+          restartRun: async (sessionId) => Effect.runPromise(runs.restart("SessionAssembly", await idOf(sessionId))),
+          run: async (sessionId) => Effect.runPromise(runs.get("SessionAssembly", await idOf(sessionId))),
+          databaseUrl,
           finished: () => {
             const ready = done.shift();
             return ready ? Promise.resolve(ready) : new Promise((resolve) => waiting.push(resolve));
@@ -779,7 +808,7 @@ describe("SessionAssemblyInProcess bookkeeping", () => {
     await withAssembly({ readModels: readModelsOf([session]).service, commands: commands.service, tools: fake.tools }, async (harness) => {
       await harness.start(session.id);
       // start has returned, and the first probe is still being held.
-      await pause(30);
+      await vi.waitFor(() => expect(fake.calls.probe).toBe(1));
       expect(commands.assembled).toEqual([]);
       expect(fake.calls.probe).toBe(1);
       hold.open();
@@ -823,25 +852,36 @@ describe("SessionAssemblyInProcess bookkeeping", () => {
       // Long enough for a second, queued run to have shown itself.
       await pause(100);
       expect(commands.assembled).toHaveLength(1);
-      expect(readModels.lookups).toEqual([session.id]);
       expect(fake.calls.probe).toBe(2);
+      expect(fake.calls.previews).toBe(2);
     });
   });
 
-  it("can assemble a session again once its turn is over", async () => {
+  it("does nothing when a finished session is started again, and assembles it again when an admin restarts its run", async () => {
     const { session } = await smallSession();
     const commands = commandsFake();
-    await withAssembly({ readModels: readModelsOf([session]).service, commands: commands.service, tools: toolsFake().tools }, async (harness) => {
+    const fake = toolsFake();
+    await withAssembly({ readModels: readModelsOf([session]).service, commands: commands.service, tools: fake.tools }, async (harness) => {
       await harness.start(session.id);
       await harness.finished();
+      await vi.waitFor(async () => expect(await harness.run(session.id)).toMatchObject({ status: "done", detail: "assembled" }));
+      // One session is one run: started again, it is still the run that finished.
       await harness.start(session.id);
+      await pause(150);
+      expect(commands.assembled).toHaveLength(1);
+      expect(fake.calls).toMatchObject({ probe: 2, previews: 2 });
+
+      // A restart is a new run for the same session: nothing stored, so it does it all again, under the same key.
+      const restarted = await harness.restartRun(session.id);
+      expect(restarted).toMatchObject({ subject: JSON.stringify({ sessionId: session.id, attempt: 1 }) });
       await harness.finished();
       expect(commands.assembled).toHaveLength(2);
       expect(commands.assembled[1]!.context.idempotencyKey).toBe(commands.assembled[0]!.context.idempotencyKey);
+      expect(fake.calls).toMatchObject({ probe: 4, previews: 4 });
     });
   });
 
-  it("does not assemble again a session that became ready while a second start waited", async () => {
+  it("does not assemble again a session that is ready", async () => {
     const { session } = await smallSession();
     const sessions = [session];
     const commands = commandsFake({ sessions });
@@ -850,42 +890,28 @@ describe("SessionAssemblyInProcess bookkeeping", () => {
       await harness.start(session.id);
       expect((await harness.finished()).outcome).toBe("assembled");
       await harness.start(session.id);
-      expect((await harness.finished()).outcome).toBe("skipped");
+      await pause(150);
       expect(commands.assembled).toHaveLength(1);
+      expect(fake.calls).toMatchObject({ probe: 2, previews: 2 });
     });
   });
 
-  it("resumes every assembling session, one at a time, and no others", async () => {
+  it("assembles two sessions without ever measuring or encoding two things at once", async () => {
     const first = (await smallSession()).session;
     const second = (await smallSession()).session;
-    const recording = (await smallSession("recording")).session;
-    const ready = (await smallSession("ready")).session;
-    const sessions = [first, recording, second, ready];
+    const sessions = [first, second];
     const commands = commandsFake({ sessions });
     const fake = toolsFake();
     await withAssembly({ readModels: readModelsOf(sessions).service, commands: commands.service, tools: fake.tools }, async (harness) => {
-      await harness.resume();
+      await harness.start(first.id);
+      await harness.start(second.id);
       const finished = [await harness.finished(), await harness.finished()];
-      expect(finished).toEqual([
-        { sessionId: first.id, outcome: "assembled" },
-        { sessionId: second.id, outcome: "assembled" },
-      ]);
-      await pause(50);
+      expect(finished.map((entry) => entry.outcome)).toEqual(["assembled", "assembled"]);
+      expect(finished.map((entry) => entry.sessionId).sort()).toEqual([first.id, second.id].sort());
     });
-    expect(commands.assembled.map((entry) => entry.sessionId)).toEqual([first.id, second.id]);
     // Two sessions of two files each were measured, never two at once.
     expect(fake.calls.probe).toBe(4);
     expect(fake.calls.mostAtOnce).toBe(1);
-  });
-
-  it("survives the read models failing when it looks for sessions to resume", async () => {
-    const readModels: ReadModelsShape = {
-      ...readModelsOf([]).service,
-      listSessionsWithStatus: () => Effect.die("database is down"),
-    };
-    await withAssembly({ readModels, commands: commandsFake().service, tools: toolsFake().tools }, async (harness) => {
-      await expect(harness.resume()).resolves.toBeUndefined();
-    });
   });
 
   it("tries a failed encode again before giving up on the track", async () => {
@@ -921,7 +947,7 @@ describe("SessionAssemblyInProcess bookkeeping", () => {
     expect(await run(store.list(`sessions/${session.id}/preview/`))).toEqual([]);
   });
 
-  it("fails the whole assembly, and cleans up, when a preview cannot be saved", async () => {
+  it("parks the assembly, and cleans up, when a preview cannot be saved", async () => {
     const { session } = await smallSession();
     const media: MediaStoreShape = { ...store, putFile: () => Effect.fail(new MediaStoreError({ message: "bucket is down" })) };
     const fake = toolsFake();
@@ -930,9 +956,49 @@ describe("SessionAssemblyInProcess bookkeeping", () => {
       await harness.start(session.id);
       expect((await harness.finished()).outcome).toBe("failed");
       expect(harness.leftovers()).toEqual([]);
+      // The run says which step failed and why, in words fit for an admin page.
+      await vi.waitFor(async () =>
+        expect(await harness.run(session.id)).toMatchObject({ status: "failed", lastStep: expect.stringMatching(/^preview\//) }),
+      );
+      expect((await harness.run(session.id))!.detail).toMatch(/bucket is down/);
     });
     expect(fake.outputs.filter((path) => existsSync(path))).toEqual([]);
     expect(commands.assembled).toEqual([]);
+  });
+
+  it("goes on from the track that failed, and no earlier, when an admin continues a parked assembly", async () => {
+    const { session, game, camera } = await smallSession();
+    // Storage is down for the second preview (the camera's), then comes back.
+    let down = false;
+    let saved = 0;
+    const media: MediaStoreShape = {
+      ...store,
+      putFile: (key, path, options) =>
+        Effect.suspend(() => (down || ++saved === 2 ? ((down = true), Effect.fail(new MediaStoreError({ message: "bucket is down" }))) : store.putFile(key, path, options))),
+    };
+    const fake = toolsFake();
+    const commands = commandsFake();
+    await withAssembly({ readModels: readModelsOf([session]).service, commands: commands.service, tools: fake.tools, media }, async (harness) => {
+      await harness.start(session.id);
+      expect((await harness.finished()).outcome).toBe("failed");
+      expect(fake.calls).toMatchObject({ probe: 2 });
+      const encodedBefore = fake.calls.previews;
+      await vi.waitFor(async () => expect(await harness.run(session.id)).toMatchObject({ status: "failed" }));
+
+      down = false;
+      saved = 2;
+      await harness.continueRun(session.id);
+      expect((await harness.finished()).outcome).toBe("assembled");
+      // Only the camera was encoded again: nothing was measured twice, and the game's preview was kept.
+      expect(fake.calls.probe).toBe(2);
+      expect(fake.calls.previews).toBe(encodedBefore + 1);
+      expect(harness.leftovers()).toEqual([]);
+    });
+    expect(commands.assembled).toHaveLength(1);
+    expect(commands.assembled[0]!.input.tracks.map((track) => [track.trackId, track.preview])).toEqual([
+      [game.trackId, mediaKeys.preview(session.id, game.trackId)],
+      [camera.trackId, mediaKeys.preview(session.id, camera.trackId)],
+    ]);
   });
 
   it("removes the previews it uploaded when the session was deleted meanwhile", async () => {
@@ -951,7 +1017,8 @@ describe("SessionAssemblyInProcess bookkeeping", () => {
     };
     await withAssembly({ readModels: readModels.service, commands, tools: fake.tools }, async (harness) => {
       await harness.start(session.id);
-      expect((await harness.finished()).outcome).toBe("failed");
+      // Not a failure: there is no session left to assemble.
+      expect((await harness.finished()).outcome).toBe("skipped");
     });
     expect(await run(store.list(`sessions/${session.id}/preview/`))).toEqual([]);
     // The raw recordings are not assembly's to delete.
@@ -969,9 +1036,10 @@ describe("SessionAssemblyInProcess bookkeeping", () => {
     expect(await run(store.list(`sessions/${session.id}/preview/`))).toHaveLength(2);
   });
 
-  it("stops and cleans up when the server shuts down mid-assembly", async () => {
+  it("stops and cleans up when the server shuts down mid-assembly, and goes on from that track at the next start", async () => {
     const { session } = await smallSession();
     const commands = commandsFake();
+    let databaseUrl = "";
     let tempRootEntries: () => ReadonlyArray<string> = () => [];
     const never: MediaTools = {
       ...toolsFake().tools,
@@ -986,9 +1054,21 @@ describe("SessionAssemblyInProcess bookkeeping", () => {
       // Wait until the encode that never ends has begun.
       await vi.waitFor(() => expect(harness.leftovers()).toHaveLength(1));
       tempRootEntries = harness.leftovers;
+      databaseUrl = harness.databaseUrl;
     });
     // The layer is closed: the assembly was interrupted, recorded nothing, and removed its directory.
     expect(commands.assembled).toEqual([]);
     expect(tempRootEntries()).toEqual([]);
+
+    // The server starts again, and nobody asks for the session: the engine goes on with the run.
+    const fake = toolsFake();
+    await withAssembly(
+      { readModels: readModelsOf([session]).service, commands: commands.service, tools: fake.tools },
+      async (harness) => expect((await harness.finished()).outcome).toBe("assembled"),
+      { databaseUrl },
+    );
+    expect(commands.assembled).toHaveLength(1);
+    // Both recordings had been measured before the stop; neither was measured again.
+    expect(fake.calls).toMatchObject({ probe: 0, previews: 2 });
   });
 });

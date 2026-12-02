@@ -30,6 +30,8 @@ import {
   SessionDetail,
   SessionSummary,
   User,
+  WorkflowAction,
+  WorkflowOverview,
 } from "./model.ts";
 
 /** The signed-in user, available to every handler behind `Authenticated`. */
@@ -249,6 +251,38 @@ export const LiveAdminApi = HttpApiGroup.make("liveAdmin")
   )
   .middleware(AdminOnly);
 
+const workflowRun = { workflow: Schema.String, executionId: Schema.String };
+
+/**
+ * Durable work, for the admin: what is running, waiting or failed, and the
+ * three things that can be done to a run. The actions answer 200 either way;
+ * `ok` says whether the run took it.
+ */
+export const WorkflowsApi = HttpApiGroup.make("workflows")
+  .add(HttpApiEndpoint.get("overview", "/api/admin/workflows", { success: WorkflowOverview }))
+  .add(
+    // A failed run goes on from its failed step.
+    HttpApiEndpoint.post("resume", "/api/admin/workflows/:workflow/:executionId/resume", {
+      params: workflowRun,
+      success: WorkflowAction,
+    }),
+  )
+  .add(
+    // The run ends where it is. Its workflow tidies up (an abandoned clip is recorded as failed).
+    HttpApiEndpoint.post("abandon", "/api/admin/workflows/:workflow/:executionId/abandon", {
+      params: workflowRun,
+      success: WorkflowAction,
+    }),
+  )
+  .add(
+    // A run that failed, ended or was abandoned starts over from its first step.
+    HttpApiEndpoint.post("restart", "/api/admin/workflows/:workflow/:executionId/restart", {
+      params: workflowRun,
+      success: WorkflowAction,
+    }),
+  )
+  .middleware(AdminOnly);
+
 /**
  * LiveKit posts its webhooks here. It is not part of the typed API: the
  * server checks LiveKit's signature over the raw body instead of a session.
@@ -263,4 +297,5 @@ export const Api = HttpApi.make("SmashClips")
   .add(AdminApi)
   .add(LiveApi)
   .add(LiveAdminApi)
-  .add(CompanionApi);
+  .add(CompanionApi)
+  .add(WorkflowsApi);

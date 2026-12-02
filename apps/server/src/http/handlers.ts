@@ -23,6 +23,7 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as Layer from "effect/Layer";
 import { Auth } from "../services/Auth.ts";
 import { ClipRendering } from "../services/Clipper.ts";
+import { WorkflowsLive } from "./workflows.ts";
 import { ClipCommands, NotFound as CommandNotFound, SessionCommands } from "../services/Commands.ts";
 import { Highlights } from "../services/Highlights.ts";
 import { MediaStore, mediaKeys, type MediaStoreError } from "../services/MediaStore.ts";
@@ -313,4 +314,5 @@ export const HandlersLive = Layer.mergeAll(
   AdminLive,
   LiveHandlersLive,
   CompanionHandlersLive,
+  WorkflowsLive,
 );
