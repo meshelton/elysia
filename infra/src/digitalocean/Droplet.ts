@@ -11,6 +11,11 @@ export interface DropletProps {
   region: string;
   /** Size slug, e.g. `s-2vcpu-4gb`. */
   size: string;
+  /**
+   * Sizes to try, in order, when the region is not offering `size` at the
+   * moment. Only looked at when the Droplet is created.
+   */
+  fallbackSizes?: string[];
   /** Image slug, e.g. `ubuntu-24-04-x64`. */
   image: string;
   /** DigitalOcean SSH key ids installed for root. */
@@ -50,6 +55,9 @@ const attributes = (droplet: DigitalOcean.Droplet): DropletAttributes | undefine
   if (droplet.status !== "active" || !publicIp || !privateIp) return undefined;
   return { id: droplet.id, name: droplet.name, publicIp, privateIp };
 };
+
+/** DigitalOcean's refusal when a region is out of a size: 422 "Size is not available in this region." */
+export const sizeNotOffered = (error: unknown): boolean => /size is not available/i.test(String((error as { message?: unknown })?.message ?? error));
 
 /** Polling intervals; tests shorten them. */
 export interface DropletProviderOptions {
@@ -98,19 +106,27 @@ export const DropletProvider = (options: DropletProviderOptions = {}) => {
           droplet = tagged.droplets.find((d) => d.name === news.name);
         }
         if (!droplet) {
-          const created = yield* DigitalOcean.createDroplet({
-            body: {
-              name: news.name,
-              region: news.region,
-              size: news.size,
-              image: news.image,
-              ssh_keys: news.sshKeyIds,
-              vpc_uuid: news.vpcId,
-              tags: [news.ownerTag],
-              user_data: news.userData,
-              monitoring: true,
-            },
-          });
+          const create = (size: string) =>
+            DigitalOcean.createDroplet({
+              body: {
+                name: news.name,
+                region: news.region,
+                size,
+                image: news.image,
+                ssh_keys: news.sshKeyIds,
+                vpc_uuid: news.vpcId,
+                tags: [news.ownerTag],
+                user_data: news.userData,
+                monitoring: true,
+              },
+            });
+          // A region stops and starts offering a size from one day to the
+          // next (docs/DECISIONS.md, D31). Try the equivalents before giving up.
+          const created = yield* (news.fallbackSizes ?? []).reduce(
+            (attempt, size) =>
+              attempt.pipe(Effect.catchIf(sizeNotOffered, () => Effect.logWarning(`trying size ${size} instead`).pipe(Effect.andThen(create(size))))),
+            create(news.size),
+          );
           droplet = created.droplet;
           if (!droplet) return yield* Effect.die(new Error("DigitalOcean returned no Droplet"));
         }

@@ -18,6 +18,7 @@ export interface Settings {
   image: string;
   appSize: string;
   mediaSize: string;
+  mediaFallbackSizes: string[];
   /**
    * The media server only exists while this is true. Deploying with
    * `SC_MEDIA=off` destroys it (Droplet, firewall, DNS record, LiveKit) and
@@ -42,8 +43,10 @@ export const settings = (): Settings => ({
   image: env("SC_IMAGE", "ubuntu-24-04-x64"),
   appSize: env("SC_APP_SIZE", "s-2vcpu-4gb"),
   // NYC3 has no CPU-Optimized sizes on this account (docs/DECISIONS.md, D8),
-  // and stopped offering the AMD 4 vCPU size on 2026-12-01.
-  mediaSize: env("SC_MEDIA_SIZE", "s-4vcpu-8gb-intel"),
+  // and which 4 vCPU size it offers changes from day to day (D31), so the
+  // media server takes the first of these it can get.
+  mediaSize: env("SC_MEDIA_SIZE", "s-4vcpu-8gb-amd"),
+  mediaFallbackSizes: env("SC_MEDIA_FALLBACK_SIZES", "s-4vcpu-8gb-intel,s-4vcpu-8gb").split(",").filter(Boolean),
   media: env("SC_MEDIA", "on") !== "off",
   sshPublicKeyPath: env("SC_SSH_PUBLIC_KEY", join(homedir(), ".ssh", "id_ed25519.pub")),
   sshFrom: env("SC_SSH_FROM", "0.0.0.0/0,::/0").split(","),

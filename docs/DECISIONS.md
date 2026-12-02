@@ -332,7 +332,9 @@ The companion is in `companion/`: a Rust library with all the logic (`core/`), a
 
 **Discord sign-in is dropped for now** (the user, 2026-12-01: "we can deprio discord sign ups entirely"). Email and password is the way in, as built in phase 2 (D20). Sign-up stays invite-only through an admin's invite link: an open sign-up form would let anyone into the archive. Decided alone; to confirm.
 
-**The media server is `s-4vcpu-8gb-intel`.** NYC3 stopped offering `s-4vcpu-8gb-amd` (D8) on 2026-12-01 and the deploy failed with "Size is not available in this region".
+**The media server takes the first 4 vCPU, 8 GB size NYC3 will give it:** `s-4vcpu-8gb-amd`, then `-intel`, then the plain one (`SC_MEDIA_FALLBACK_SIZES`). On the morning of 2026-12-01 NYC3 offered the Intel size and refused the AMD one (D8) with "Size is not available in this region"; that evening it was the other way round. The fallback is only used when the Droplet is created.
+
+**`companion/` is left out of the image build's upload** (`.dockerignore`). Its Rust build output is gigabytes, and with it the deploy sat at "Computing plan" without end.
 
 **Checked on the deployed stack** (`clips.elysia.game`, `live.elysia.game`), which until now had only run phase 2:
 
@@ -340,6 +342,8 @@ The companion is in `companion/`: a Rust library with all the logic (`core/`), a
 - `apps/web/e2e/live-two.mjs`: two people, every step.
 - `apps/web/e2e/obs-feed.mjs`: ffmpeg over WHIP through Caddy's `/w`; passed on three of four runs.
 - `companion/docker/run.sh site '<link>'`: the real companion and OBS 33.0.3 (Linux, in Docker) from a link the deployed site handed out: 40 s at 8 Mbit/s, no dropped frames, recorded as a 1920x1080 game track in the assembled session.
+
+- The same against the redeployed stack with the game's sound on Linux (D32): a clip made from the session held the game's 440 Hz tone at -9 dB and the stand-in for room voices (1000 Hz) 33 dB below it, which is what the measuring filter lets through of the first tone.
 
 **Seen once, not explained:** on the first WHIP stream after the deploy (from ffmpeg) the sound was recorded and the picture never arrived. Four later streams, one of them from OBS, were whole. ffmpeg's WHIP output is new and may be the cause; watch for it with OBS.
 

@@ -81,6 +81,7 @@ export const HostsLive = Layer.effect(
         name: `${prefix}-${role}`,
         region: config.region,
         size,
+        ...(role === "media" ? { fallbackSizes: config.mediaFallbackSizes } : {}),
         image: config.image,
         sshKeyIds: [key.id],
         vpcId: vpc.id,

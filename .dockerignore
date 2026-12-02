@@ -6,3 +6,5 @@
 **/.alchemy
 .env*
 docs
+# The desktop app is not part of either image, and its build output is gigabytes.
+companion
