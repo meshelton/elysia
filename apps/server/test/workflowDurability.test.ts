@@ -24,7 +24,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import type { MediaTools } from "../src/assembly/media.ts";
-import { makeSessionAssemblyInProcess, SessionAssemblyWorkflow } from "../src/assembly/SessionAssemblyWorkflow.ts";
+import { makeSessionAssemblyInProcess, SessionAssemblyWorkflow, SessionReassemblyWorkflow } from "../src/assembly/SessionAssemblyWorkflow.ts";
 import { ClipRenderWorkflow, makeClipRenderingInProcess, makeClipRenderingRemote } from "../src/clipper/ClipRenderWorkflow.ts";
 import type { RendererConfig } from "../src/clipper/ClipRenderingRemote.ts";
 import { ClipCommandsDirect, MatchCommandsDirect, SessionCommandsDirect } from "../src/domain/index.ts";
@@ -706,6 +706,6 @@ describe("making an ended match watchable, with the server stopped in the middle
 // The three workflows are the ones the admin's list knows by name.
 it("names every workflow the server runs", () => {
   expect(workflows.map((workflow) => workflow._tag).sort()).toEqual(
-    [ClipRenderWorkflow._tag, MatchWatchableWorkflow._tag, SessionAssemblyWorkflow._tag].sort(),
+    [ClipRenderWorkflow._tag, MatchWatchableWorkflow._tag, SessionAssemblyWorkflow._tag, SessionReassemblyWorkflow._tag].sort(),
   );
 });
