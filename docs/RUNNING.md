@@ -90,6 +90,30 @@ The API's settings, which `relay` writes into `.env.dev`:
 - With `MATCH_WORKFLOW=on`, a match ended with **End match** during the night is cut from the relay's live pieces seconds later (the workflow looks again after 2, 3, 5, 10 … seconds while the pieces do not cover it yet), while the night goes on, to `sessions/<session>/matches/<match>.mp4` in the bucket, and recorded as `MatchCutMade` (D46). The room page lists the night's ended matches under "Tonight's matches" with a **Play** button, and the session page offers the same while the night is not assembled yet. The match gets its clip as before once the night is assembled; the cut stays. `node apps/web/e2e/live.mjs --backend relay --match-cut` checks both pages.
 - What a night leaves in the bucket: `raw/<session>/` (the packet log, the manifests, and after the stop `files/<track>.mp4` and `recorded.json`), `live/<session>/` (the live pieces and their index) and, once assembled, `sessions/<session>/`.
 
+**The Smash detector, connected** (D47). Off unless switched on. With the relay stack above, build the detector and the live decoder's image once:
+
+```sh
+(cd crates/smash-detect && cargo build --release)
+docker --context default build -t sc-live-decoder -f packages/vision/live/Dockerfile .   # GStreamer's RTP and decoders, about two minutes
+```
+
+and add to `.env.dev` before starting the API (the quotes matter: `.env.dev` is read by the shell):
+
+```sh
+DETECTORS=smash=<checkout>/crates/smash-detect/target/release/smash-detect
+DETECTION_LIVE=on                 # the game feed is watched while the night is on (relay only)
+DETECTION_OFFLINE=on              # an assembled night is watched again, and that run replaces the live one
+NIGHT_MODULE=smash                # nights started by the room are Smash nights; a night of no game runs no detector
+DETECTION_DECODER="docker --context default run --rm -i --network host sc-live-decoder"
+MATCH_WORKFLOW=on                 # optional: each ended match is cut from the live pieces during the night
+```
+
+`DETECTION_DECODER` is only needed where the machine's own GStreamer lacks the RTP elements or the H.264 and Opus decoders (this one does); unset, the API runs `python3 packages/vision/live/decode.py` itself. The API's log says `live detection <session>: watching "<feed>"` when a game feed is being watched, the decoder's and the detector's lines after it, and `the run stopped … starting again in N s` when one of them died. A night's game feed must be published as a game feed with its sound (OBS through the companion, or `ffmpeg … -f whip`); the first one published is watched.
+
+- `POST /api/admin/sessions/<session id>/detect` (admin, body `{}` or `{"moduleId":"smash"}` for a night of no game) runs the offline pass on a night assembled before it was switched on, or again: a second request is a new run that replaces the first. It shows under `/api/admin/workflows` as `SessionDetection`.
+- `node apps/web/e2e/smash-live.mjs --site <site> --from 5650 --seconds 1209 --kill-at 600 --api-pid <API's pid> --out <dir>` is the whole night end to end with a stretch of the real recording (it says it skipped when the footage is not on this machine): a person in the room, the feed over WHIP in real time, matches during the night, the detector killed in a game, the stop, assembly, the offline pass, the Smash pages, and the games against what is known. `report.txt` in `--out` is the table.
+- The real night against what is known, through the rules and `Detection.observe` on Postgres, for both passes (about seven minutes; skipped without the footage): `SMASH_FOOTAGE=~/.local/share/smash-clips-footage/2026-11-30-3s pnpm vitest run apps/server/test/smashRealNight.test.ts`. `SMASH_OFFLINE_OBSERVATIONS` and `SMASH_LIVE_OBSERVATIONS` (JSON lines saved from `smash-detect`) make it take seconds.
+
 `pnpm check` runs the pin check, the typecheck and every test. It needs Docker for one throwaway Postgres.
 
 ### The relay by itself (D42)

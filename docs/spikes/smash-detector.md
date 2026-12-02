@@ -1,6 +1,6 @@
 # Spike: the Smash detector, first version
 
-2026-12-01. Status: **works on the one night it was built from; not yet tried on anything else.**
+2026-12-01. Status: **works on the one night it was built from; not yet tried on anything else.** Since 2026-12-02 it is connected to the site (D47): the section "Connected" at the end has the live pass at one picture a second and the night through the room.
 
 `crates/smash-detect` reads a recording of the shared Smash screen (picture and game sound) and prints what happened as JSON lines. On the night of 2026-11-30 it found all 30 games, their players, characters, KOs and results, with the numbers below. Every one of those numbers comes from that single night, the same night the reference pictures and sounds were cut from, so they say the method works and say little about a different night, a different capture setup, or a feed that has been through the live room. What is needed to settle that is at the end.
 
@@ -192,3 +192,32 @@ data/build.sh ~/.local/share/smash-clips-footage/2026-11-30-3s/game-preview.mp4 
 ```
 
 `smash-eval` prints a one-line skip message when the footage is not there.
+
+## Connected: one picture a second, and the night through the room (D47, 2026-12-02)
+
+Every number here is still from the one night, the night the references were cut from.
+
+**The vocabulary** is now the Smash module's (`packages/modules/smash/src/observations.ts`); `OBSERVATIONS.md` says how the crate produces it. `smash-eval` and the Rust tests read the new names.
+
+**The live path.** `smash-detect live` reads decoded pictures and sound from standard input (the record stream in `src/live.rs`, which the relay-side decoder writes) and prints each observation as soon as it is sure of it. `smash-detect frames <file> --fps 1 | smash-detect live` runs the same code over a recording, which is how the whole night was measured below. Sound hits are found in a sliding half minute and believed once a second of sound has followed them, so a "GAME!" is heard about six seconds after the call; the live settings wait 7.5 s for it, so the heard time (finer than a picture a second) dates both ends of a game.
+
+**What one picture a second does to each reading**, the whole night through the rules and `Detection.observe` on Postgres (`apps/server/test/smashRealNight.test.ts`), against the offline pass at five pictures a second:
+
+| Reading | Five a second (offline) | One a second, with sound | One a second, no sound |
+| --- | --- | --- | --- |
+| Games found, extra | 30, 0 | 30, 0 | 30, 0 |
+| Start within 1 s (worst) | 30 (0.39 s) | 30 (0.39 s) | 21 (3.75 s) |
+| End within 2 s (worst) | 30 (0.21 s) | 30 (0.21 s) | 30 (0.85 s) |
+| "GO!" from | sound and splash, 30 | sound and splash 21, sound 9 | splash 21; the other 9 from the HUD, about 3.5 s early |
+| "GAME!" from | sound and splash, 30 | sound and splash, 30 | splash, 30 |
+| Nicknames, characters | 66, 66 of 66 | 66, 66 | 66, 66 |
+| Results screens read; winners right | 28 of 28; 30 | 28; 30 | 28; 30 |
+| KOs | 153, every game's list fits | 150: 145 the same within 3 s, 8 missing, 5 extra; 27 of 30 lists fit | 149: 144, 9, 5; 27 |
+| KO timing against offline (worst) | – | 1.8 s | 1.8 s |
+| Damage numbers | 1973 | not sent | not sent |
+
+What had to change in the detector for one picture a second, each tried on the night: frame-counting windows stretched (`Settings::for_rate`); a KO needs three pictures over two seconds; a last stock lost while the game is on needs six pictures in a row (a high-damage icon blinks grey about once a second; before this, 20 of 30 games' KO lists fitted); one lost as "GAME!" is called may be seen in one picture after the call (the HUD goes a second or two later); a single picture of a splash at 0.7 or more is enough (on this night that caught "GAME!" in all 30 games and "GO!" in 21, and no other picture of the night scored that high; without it, a feed without sound lost six games); damage numbers are not sent ("the same number twice running" means a number that stood a second); the stock icons are learned from twelve pictures. What one picture a second cannot do: the "GO!" splash is often between pictures, so without sound some starts are dated by the HUD, 3.5 s early; KO times are good to a second rather than a fifth.
+
+**Cost of the live pass**, measured during the end-to-end night below (i9-10850K, load 2.7 to 6.8): the decoder (GStreamer, keyframes only, a 720p30 feed at 6 Mbit/s) 3.0% of one core and 93 MB; the detector 1.6% and 9 MB.
+
+**The night through the room**, end to end (`apps/web/e2e/smash-live.mjs`): 20 minutes of the night (games 26 to 30) published over WHIP into the relay in real time, re-encoded as OBS would (H.264 6 Mbit/s, a keyframe a second, Opus), watched live through the relay's reader copy and the GStreamer decoder (keyframes only). Live: 5 of 5 games, starts within 0.03 s and ends within 0.08 s of the truth, 14 of 14 players and characters, 5 winners; KOs 29 of 35 (the detector was killed in one game and missed three there). After the night the offline pass over the relay's recorded files (picture and sound in two files, through signed links): everything right, 35 KOs. DECISIONS.md D47 has the table. So a feed that has been through the room (one more encode, WebRTC, the relay's recording) read as well as the original file did on this stretch; what a lossy network or a real OBS does is still untried.

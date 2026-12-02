@@ -198,7 +198,7 @@ describe.skipIf(missing !== undefined)(`the real night of 2026-11-30${missing ==
       winnerShown: 30, winnerRight: 30, resultsKnown: 28, resultsRead: 28, placesRight: 30, kosFit: 30,
     });
     // The live run finds every game, its players and its winner too. Its KOs are what one picture a
-    // second costs: on this night 27 of 30 games' KO lists fit the outcome, 144 of the offline run's 153
+    // second costs: on this night 27 of 30 games' KO lists fit the outcome, 145 of the offline run's 153
     // KOs were found within 3 s, 5 were extra (D47).
     expect(liveNight.summary).toMatchObject({
       known: 30, found: 30, extra: 0, ended: 30, startWithin1s: 30, endWithin2s: 30, mode: 30, names: 66, characters: 66,
