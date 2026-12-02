@@ -31,3 +31,6 @@ RUN sed -i 's|features = \["credentials-process", "rt-tokio"\]|features = ["cred
 
 FROM base
 COPY --from=aws-plugin /src/target/release/libgstaws.so /usr/lib/gstreamer-1.0/libgstaws.so
+# Node, so that the relay itself can run in a container next to a publisher on a
+# deliberately bad network (scripts/lossy-night.sh).
+RUN pacman -Sy --noconfirm --needed nodejs && pacman -Scc --noconfirm

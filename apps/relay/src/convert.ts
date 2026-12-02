@@ -38,7 +38,8 @@ type Manifest = {
   label: string;
   logPort: number;
   codec: { clockRate: number };
-  logged?: { payloadType: number };
+  logged?: { payloadType: number; ssrc?: number };
+  endedAtMicros?: number;
   startedAtMicros?: number;
   simulcastLayers: number;
 };
@@ -66,10 +67,17 @@ writeFileSync(`${out}/room.pcap`, pcapOf(records));
 
 const results: object[] = [];
 for (const manifest of manifests) {
-  const mine = records.filter((r) => r.port === manifest.logPort);
+  // A relay that restarted mid-night hands out the same ports again, so a
+  // track's packets are those on its port with its SSRC; its sender reports
+  // (which carry the publisher's SSRC) are those on its port while it ran.
+  const mine = records.filter((r) => {
+    if (r.port !== manifest.logPort || r.payload.length < 12) return false;
+    if (r.payload[1] === 200) return r.timeMicros >= manifest.startedAtMicros! - 1e6 && r.timeMicros <= (manifest.endedAtMicros ?? Infinity) + 1e6;
+    return manifest.logged?.ssrc === undefined || r.payload.readUInt32BE(8) === manifest.logged.ssrc;
+  });
+  if (manifest.startedAtMicros === undefined || (only && manifest.id !== only)) continue;
   const { packets, reordered, duplicates, missing } = inOrder(mine);
-  if (packets.length === 0 || manifest.startedAtMicros === undefined) continue;
-  if (only && manifest.id !== only) continue;
+  if (packets.length === 0) continue;
   const clockRate = manifest.codec.clockRate;
   const name = `${manifest.peer}-${manifest.source}-${manifest.id.slice(0, 4)}`.replace(/[^\w-]/g, "_");
   const zeroOnRelay = timestampZeroOnRelayClock(packets, clockRate);

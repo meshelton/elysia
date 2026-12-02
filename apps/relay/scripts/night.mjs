@@ -62,12 +62,13 @@ const pids = { relay: first.pid, worker: first.workerPid, recorder: recorderPid(
 console.log(`room ${room}; pids`, pids);
 
 const browsers = [];
+const servers = []; // each browser's own process, so one can be killed outright
 const pages = [];
 const publishers = [];
 // Whatever happens, leave no browser or ffmpeg behind.
 const cleanUp = () => {
   for (const child of publishers) child.kill("SIGKILL");
-  for (const browser of browsers) browser.process()?.kill("SIGKILL");
+  for (const server of servers) server.process().kill("SIGKILL");
 };
 process.on("uncaughtException", (error) => {
   console.error(error);
@@ -82,7 +83,7 @@ process.on("unhandledRejection", (error) => {
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => (cleanUp(), process.exit(1)));
 for (let i = 0; i < people; i++) {
   // A browser per person, so one can be killed without the others noticing.
-  const browser = await chromium.launch({
+  const server = await chromium.launchServer({
     executablePath: "/usr/bin/chromium",
     args: [
       "--use-fake-device-for-media-stream",
@@ -91,6 +92,8 @@ for (let i = 0; i < people; i++) {
       ...(arg("camera-file") ? [`--use-file-for-fake-video-capture=${arg("camera-file")}`] : []),
     ],
   });
+  servers.push(server);
+  const browser = await chromium.connect(server.wsEndpoint());
   browsers.push(browser);
   const page = await browser.newPage();
   page.on("pageerror", (error) => console.log(`person${i + 1} page error:`, error.message));
@@ -136,9 +139,9 @@ while (Date.now() - startedMeasuring < seconds * 1000) {
   }
   if (leaveAt && !left && elapsed >= leaveAt) {
     left = true;
-    const victim = browsers.pop();
+    browsers.pop();
     pages.pop();
-    victim.process()?.kill("SIGKILL");
+    servers.pop().process().kill("SIGKILL");
     console.log(`${new Date().toISOString()} killed person${people}'s browser`);
   }
 }
@@ -173,7 +176,7 @@ if (!flag("keep-open")) {
   for (const child of publishers) child.kill("SIGINT");
   for (const page of pages) await page.evaluate(() => window.relay.leave()).catch(() => {});
   await sleep(1500);
-  for (const browser of browsers) await browser.close().catch(() => {});
+  for (const server of servers) await server.close().catch(() => {});
   // Give the recorder time to write each track's last piece, then end the night.
   await sleep(4000);
   await fetch(`${RELAY}/rooms/${room}/close?token=${TOKEN}`, { method: "POST" });

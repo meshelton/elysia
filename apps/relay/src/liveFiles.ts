@@ -4,7 +4,8 @@
 //       every track, every part, as one MP4 each (pieces joined, nothing re-encoded)
 //   node src/liveFiles.ts range <room> <from> <to> <output.mp4> <track id> [<track id> ...]
 //       the pieces of those tracks that overlap [from, to] (Unix seconds on the
-//       relay's clock), cut exactly with ffmpeg and muxed into one file. Works
+//       relay's clock), cut to the frame with ffmpeg (picture re-encoded, sound
+//       copied) and muxed into one file. Works
 //       while the tracks are still being recorded: it uses only what is in storage.
 //
 // A track's pieces are <prefix>/<part>/00000.m4s (the init piece) and 00001.m4s
@@ -102,7 +103,16 @@ if (isMain) {
     // tracks stay lined up, then shift the result to start at zero.
     execFileSync(
       "ffmpeg",
-      ["-v", "error", "-y", ...inputs.flatMap((f) => ["-copyts", "-i", f]), ...inputs.flatMap((_, i) => ["-map", String(i)]), "-ss", String(from), "-to", String(to), "-c", "copy", "-output_ts_offset", String(-Number(from)), output!],
+      [
+        "-v", "error", "-y",
+        ...inputs.flatMap((f) => ["-copyts", "-i", f]),
+        ...inputs.flatMap((_, i) => ["-map", String(i)]),
+        "-ss", String(from), "-to", String(to),
+        // The picture is re-encoded, as the worker that makes a watchable version
+        // will: a copy could only start on a keyframe, that is, on a piece boundary.
+        "-c:v", "libx264", "-preset", "veryfast", "-c:a", "copy",
+        "-output_ts_offset", String(-Number(from)), output!,
+      ],
       { stdio: "inherit" },
     );
     console.log(`cut in ${Date.now() - started} ms`);

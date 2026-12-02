@@ -39,7 +39,8 @@ from gi.repository import GLib, Gst  # noqa: E402
 Gst.init(None)
 
 FRAGMENT_NS = int(float(os.environ.get("RECORDER_FRAGMENT_SECONDS", "2")) * 1e9)
-JITTER_MS = int(os.environ.get("RECORDER_JITTER_MS", "200"))
+# A whole second: a packet resent after a loss must still be in time. Nothing here is watched live.
+JITTER_MS = int(os.environ.get("RECORDER_JITTER_MS", "1000"))
 S3 = {
     "endpoint": os.environ.get("RELAY_S3_ENDPOINT", "http://127.0.0.1:9100"),
     "region": os.environ.get("RELAY_S3_REGION", "us-east-1"),

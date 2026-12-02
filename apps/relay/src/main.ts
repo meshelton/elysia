@@ -23,6 +23,8 @@ const HTTP_PORT = Number(process.env["RELAY_HTTP_PORT"] ?? 8787);
 const MEDIA_PORT = Number(process.env["RELAY_MEDIA_PORT"] ?? 44444);
 /** Addresses to listen on and offer to clients, e.g. "127.0.0.1,172.17.0.1". */
 const LISTEN_IPS = (process.env["RELAY_LISTEN_IPS"] ?? "127.0.0.1").split(",");
+/** Test hook: clients are told this UDP port instead of the real one, to put scripts/bad-network.ts in the way. */
+const WHIP_CANDIDATE_PORT = Number(process.env["RELAY_WHIP_CANDIDATE_PORT"] ?? 0);
 const TOKEN = process.env["RELAY_TOKEN"] ?? "dev-token";
 /** "live", "pcap", "live,pcap" or "none". */
 const RECORD = (process.env["RELAY_RECORD"] ?? "live,pcap").split(",");
@@ -323,7 +325,11 @@ const handle = async (request: IncomingMessage, response: ServerResponse) => {
         iceUfrag: transport.iceParameters.usernameFragment,
         icePwd: transport.iceParameters.password,
         fingerprint,
-        candidates: transport.iceCandidates.map((c) => ({ foundation: c.foundation, priority: c.priority, address: c.address, port: c.port, protocol: c.protocol })),
+        // ffmpeg tries only the first candidate: put the address the request came in on first.
+        candidates: transport.iceCandidates
+          .filter((c) => !WHIP_CANDIDATE_PORT || c.protocol === "udp")
+          .map((c) => ({ foundation: c.foundation, priority: c.priority, address: c.address, port: WHIP_CANDIDATE_PORT || c.port, protocol: c.protocol }))
+          .sort((a, b) => Number(b.address === request.socket.localAddress) - Number(a.address === request.socket.localAddress)),
       });
       response.writeHead(201, { "content-type": "application/sdp", location: `/whip/${room.name}/${transport.id}` });
       return response.end(answer);
@@ -352,7 +358,8 @@ const handle = async (request: IncomingMessage, response: ServerResponse) => {
     }
     if (method === "POST" && what === "transports" && !id) {
       const transport = await newWebRtcTransport(room, body.peer);
-      return sendJson(response, 200, { id: transport.id, iceParameters: transport.iceParameters, iceCandidates: transport.iceCandidates, dtlsParameters: transport.dtlsParameters });
+      const iceCandidates = WHIP_CANDIDATE_PORT ? transport.iceCandidates.filter((c) => c.protocol === "udp").map((c) => ({ ...c, port: WHIP_CANDIDATE_PORT })) : transport.iceCandidates;
+      return sendJson(response, 200, { id: transport.id, iceParameters: transport.iceParameters, iceCandidates, dtlsParameters: transport.dtlsParameters });
     }
     const entry = id ? room.transports.get(id) : undefined;
     if (method === "POST" && what === "transports" && entry) {
@@ -397,6 +404,26 @@ const handle = async (request: IncomingMessage, response: ServerResponse) => {
         consumer.observer.on("close", () => clearInterval(timer));
       }
       return sendJson(response, 200, { payloadType: consumer.rtpParameters.codecs[0]!.payloadType });
+    }
+    // For measuring without browsers: `count` stand-in viewers. Each gets what a
+    // person would (every camera and microphone but one person's, and one game
+    // feed), encrypted with SRTP as for a browser, and sent to a port nobody
+    // listens on. What is missing is a browser's feedback (retransmission
+    // requests, bandwidth estimation).
+    if (method === "POST" && what === "stand-in-viewers") {
+      const tracks = [...room.tracks.values()];
+      const people = [...new Set(tracks.filter((t) => !t.label.startsWith(body.game)).map((t) => t.peer))];
+      let consumers = 0;
+      for (let i = 0; i < body.count; i++) {
+        const plain = await room.router.createPlainTransport({ listenInfo: { protocol: "udp", ip: "127.0.0.1" }, rtcpMux: true, comedia: false, enableSrtp: true, srtpCryptoSuite: "AEAD_AES_128_GCM", enableBwe: false });
+        await plain.connect({ ip: "127.0.0.1", port: 9, srtpParameters: { cryptoSuite: "AEAD_AES_128_GCM", keyBase64: Buffer.alloc(28, i + 1).toString("base64") } });
+        for (const track of tracks) {
+          if (track.peer === people[i % people.length]) continue;
+          await plain.consume({ producerId: track.id, rtpCapabilities: room.router.rtpCapabilities });
+          consumers++;
+        }
+      }
+      return sendJson(response, 200, { consumers });
     }
     // End of the night: flush the packet log.
     if (method === "POST" && what === "close") {
