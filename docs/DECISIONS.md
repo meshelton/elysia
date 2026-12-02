@@ -461,3 +461,5 @@ Members see only the fixed phrases of D25. What the renderer said goes to the se
 - The whole stack through `alchemy deploy`: the MicroVM created from the pushed image, and the API service picking up the address and token.
 - A real clip from Spaces through the MicroVM with the real arguments: time from paused, cost, and whether the one-minute timeout and the warm memory hold with ffmpeg 7.1.
 - The endpoint's own answers to a stale token or a MicroVM that is being replaced. The client treats anything that is not a stream as "render here".
+
+**D33, deployed 2026-12-01.** The registry, image push and MicroVM were created by one `stack:media-off` in under two minutes, with no changes needed. Three clips of a 1080p60 OBS feed made on `clips.elysia.game` were all rendered by the MicroVM (the API's log says "rendered by the renderer"): a 10 s clip ready 11 s after asking, a 25 s clip in 11 s, and the same 25 s clip in 28 s after the MicroVM had been left 150 s to pause. Not tried on the deployed stack: the fallback when the MicroVM is unreachable, two clips at once, and replacing the MicroVM with a new image.
