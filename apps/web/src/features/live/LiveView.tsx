@@ -1,4 +1,4 @@
-import type { LiveStatus, User } from "@smash-clips/core";
+import type { LiveJoin, LiveStatus, User } from "@smash-clips/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { run } from "../../api.ts";
@@ -21,7 +21,8 @@ import { RoomView } from "./RoomView.tsx";
 /** What the page needs from outside React. Tests pass fakes. */
 export interface LiveDeps {
   readonly media: Media;
-  readonly createRoom: () => LiveRoom;
+  /** The room for what `live.join` answered, not yet connected. Which backend runs it is in the answer. */
+  readonly createRoom: (join: LiveJoin) => LiveRoom | Promise<LiveRoom>;
   /** How often to ask the server whether a session is being recorded. */
   readonly pollMs: number;
   readonly now: () => number;
@@ -108,7 +109,7 @@ export function LiveView({ deps }: { deps: LiveDeps }) {
     setJoining(true);
     setProblem(undefined);
     try {
-      let joined: { url: string; token: string };
+      let joined: LiveJoin;
       try {
         joined = await run((api) => api.live.join());
       } catch (error) {
@@ -117,7 +118,16 @@ export function LiveView({ deps }: { deps: LiveDeps }) {
         else setProblem(`Joining failed. ${apiErrorMessage(error)}`);
         return;
       }
-      const connecting = deps.createRoom();
+      let connecting: LiveRoom;
+      try {
+        // This is where the backend's own code is downloaded, the first time.
+        connecting = await deps.createRoom(joined);
+      } catch (error) {
+        if (mounted.current) setProblem(connectErrorMessage(error));
+        return;
+      }
+      // The page was left while that loaded.
+      if (!mounted.current) return;
       live.current = connecting;
       try {
         await connecting.connect(joined.url, joined.token);

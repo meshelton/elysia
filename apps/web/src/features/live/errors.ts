@@ -1,7 +1,7 @@
 /** Turning what the API, the browser and LiveKit throw into plain words. */
 import type { EndReason } from "./room.ts";
 
-const field = (error: unknown, key: "_tag" | "name" | "message"): string | undefined => {
+const field = (error: unknown, key: "_tag" | "name" | "message" | "code"): string | undefined => {
   if (typeof error !== "object" || error === null || !(key in error)) return undefined;
   const value = (error as Record<string, unknown>)[key];
   return typeof value === "string" ? value : undefined;
@@ -50,9 +50,18 @@ export const mediaErrorMessage = (error: unknown, thing: MediaThing): string => 
   return `The ${thing} could not be started. Try again.`;
 };
 
-/** A failed connection to the room itself. */
-export const connectErrorMessage = (_error: unknown): string =>
-  "The live room could not be reached. Check your connection and try again.";
+/**
+ * A failed connection to the room itself. On the relay the page and the
+ * server can disagree about the protocol's version, when the page was
+ * loaded before a release (`PageOutOfDate` from `backend.ts`, or the
+ * relay's own `version` refusal).
+ */
+export const connectErrorMessage = (error: unknown): string => {
+  if (field(error, "name") === "PageOutOfDate" || field(error, "code") === "version") {
+    return "The live room has been updated since this page was loaded. Reload the page, then join again.";
+  }
+  return "The live room could not be reached. Check your connection and try again.";
+};
 
 /** Why we are out of the room, for the reasons that need saying. */
 export const endedMessage = (reason: EndReason): string | undefined => {

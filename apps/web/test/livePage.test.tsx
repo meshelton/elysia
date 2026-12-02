@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
-import { feedIdentity, gameTrackName, obsFeedKey } from "@smash-clips/core";
+import { feedIdentity, gameTrackName, type LiveJoin, obsFeedKey, RELAY_PROTOCOL_VERSION } from "@smash-clips/core";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { NotFound, ServiceUnavailable } from "effect/http-api/HttpApiError";
 import { StrictMode } from "react";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { roomFor } from "../src/features/live/backend.ts";
 import { type LiveDeps, LiveView } from "../src/features/live/LiveView.tsx";
 import { FakeMedia, FakeRoom } from "../src/features/live/testing/fakeRoom.ts";
 
@@ -156,6 +157,53 @@ describe("joining", () => {
     expect(room.callsOf("setMicrophone")).toEqual([{ method: "setMicrophone", on: true, deviceId: "mic-1" }]);
     // The preview's camera is let go once in the room.
     await waitFor(() => expect(media.stopped).toBe(1));
+  });
+
+  it("makes the room from the server's answer, whichever backend it names", async () => {
+    const createRoom = vi.fn((_join: LiveJoin) => room);
+    await enter({ createRoom });
+    // An answer with no `backend` is LiveKit's, as before there was a choice.
+    expect(createRoom.mock.calls).toEqual([[joined]]);
+    cleanup();
+
+    const relayJoin = {
+      backend: "relay" as const,
+      version: RELAY_PROTOCOL_VERSION,
+      url: "wss://relay.example/v1/signal",
+      token: "page-token",
+      room: session.id,
+      expiresInSeconds: 120,
+    };
+    api.live.join.mockResolvedValue(relayJoin);
+    room = new FakeRoom({ identity: "u-kim", name: "Kim" });
+    // The real page loads the backend's code here, so the room may come later.
+    await enter({ createRoom: async (join) => (createRoom(join), room) });
+    expect(createRoom.mock.calls.at(-1)).toEqual([relayJoin]);
+    expect(room.callsOf("connect")).toEqual([{ method: "connect", url: relayJoin.url, token: "page-token" }]);
+    expect(room.callsOf("setCamera")).toHaveLength(1);
+  });
+
+  it("asks for a reload when the server speaks a newer relay protocol than this page", async () => {
+    api.live.join.mockResolvedValue({ ...joined, backend: "relay", version: RELAY_PROTOCOL_VERSION + 1, expiresInSeconds: 120 });
+    const loaded: string[] = [];
+    const backends = {
+      livekit: async () => (loaded.push("livekit"), room),
+      relay: async () => (loaded.push("relay"), room),
+    };
+    const { user } = open({ createRoom: (join) => roomFor(join, backends) });
+    await user.click(await screen.findByRole("button", { name: "Join" }));
+    expect(await alertText()).toMatch(/updated since this page was loaded. Reload the page/);
+    expect(loaded).toEqual([]);
+    expect(room.callsOf("connect")).toEqual([]);
+    // Still in the lobby, able to try again.
+    expect(screen.getByRole("button", { name: "Join" })).toBeTruthy();
+  });
+
+  it("says so when the room's code cannot be loaded", async () => {
+    const { user } = open({ createRoom: () => Promise.reject(new TypeError("Failed to fetch dynamically imported module")) });
+    await user.click(await screen.findByRole("button", { name: "Join" }));
+    expect(await alertText()).toMatch(/could not be reached/);
+    expect(screen.getByRole("button", { name: "Join" })).toBeTruthy();
   });
 
   it("joins without a camera when none is chosen", async () => {

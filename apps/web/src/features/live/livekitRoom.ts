@@ -1,5 +1,5 @@
 /**
- * The real room and devices, over `livekit-client`. Nothing here runs in
+ * The real room over `livekit-client`. Nothing here runs in
  * tests (jsdom has no WebRTC); the page's behaviour is tested against the
  * fakes, and this file is kept to calls and translation, with no decisions
  * of its own beyond the ones explained below.
@@ -21,17 +21,7 @@ import {
   type TrackPublishOptions,
 } from "livekit-client";
 import { isFeedIdentity } from "@smash-clips/core";
-import type {
-  Device,
-  DeviceList,
-  EndReason,
-  LiveRoom,
-  Media,
-  RoomPerson,
-  RoomState,
-  RoomTrack,
-  VideoPublishSettings,
-} from "./room.ts";
+import type { EndReason, LiveRoom, RoomPerson, RoomState, RoomTrack, VideoPublishSettings } from "./room.ts";
 
 const endReason = (reason: DisconnectReason | undefined): EndReason => {
   if (reason === DisconnectReason.CLIENT_INITIATED) return "left";
@@ -293,69 +283,4 @@ export const createLiveKitRoom = (): LiveRoom => {
       };
     },
   };
-};
-
-const describe = (devices: MediaDeviceInfo[], kind: MediaDeviceKind, word: string): Device[] =>
-  devices
-    // Before permission is given the browser lists devices with no id.
-    .filter((device) => device.kind === kind && device.deviceId !== "")
-    .map((device, index) => ({ id: device.deviceId, label: device.label || `${word} ${index + 1}` }));
-
-/** Open a device for a moment, which is what makes the browser ask for permission. */
-const ask = async (constraints: MediaStreamConstraints): Promise<unknown> => {
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia(constraints);
-    for (const track of stream.getTracks()) track.stop();
-    return undefined;
-  } catch (error) {
-    return error;
-  }
-};
-
-export const browserMedia: Media = {
-  listDevices: async (): Promise<DeviceList> => {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      // Browsers hide cameras from pages that are not served over HTTPS.
-      const error = new DOMException("no media devices", "SecurityError");
-      return { cameras: [], microphones: [], cameraError: error, microphoneError: error };
-    }
-    // Both at once is one permission prompt. If that fails, ask for each on
-    // its own, so someone with no camera still gets their microphone.
-    let cameraError: unknown;
-    let microphoneError: unknown;
-    if ((await ask({ audio: true, video: true })) !== undefined) {
-      cameraError = await ask({ video: true });
-      microphoneError = await ask({ audio: true });
-    }
-    const devices = await navigator.mediaDevices.enumerateDevices().catch(() => []);
-    const microphones = describe(devices, "audioinput", "Microphone");
-    // Chrome lists the system default a second time under these ids.
-    const named = microphones.filter((device) => device.id !== "default" && device.id !== "communications");
-    return {
-      cameras: describe(devices, "videoinput", "Camera"),
-      microphones: named.length > 0 ? named : microphones,
-      ...(cameraError !== undefined ? { cameraError } : {}),
-      ...(microphoneError !== undefined ? { microphoneError } : {}),
-    };
-  },
-
-  onDevicesChanged: (listener) => {
-    const devices = navigator.mediaDevices;
-    if (!devices) return () => {};
-    devices.addEventListener("devicechange", listener);
-    return () => devices.removeEventListener("devicechange", listener);
-  },
-
-  openPreview: async (cameraId) => {
-    const track = await createLocalVideoTrack({ deviceId: { exact: cameraId } });
-    return {
-      attach: (element) => {
-        track.attach(element);
-        return () => {
-          track.detach(element);
-        };
-      },
-      stop: () => track.stop(),
-    };
-  },
 };

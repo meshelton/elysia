@@ -7,17 +7,20 @@
  *   RoomView      the game view, the camera strip, your devices and feeds
  *   ObsFeed       "Go live with OBS": a link that starts the desktop companion
  *   LiveControls  "Clip that!", matches, "Stop for the night"
- *   room.ts       the room and the devices as interfaces; livekitRoom.ts is the real one
+ *   room.ts       the room and the devices as interfaces
+ *   backend.ts    picks the room from the API's join answer: livekitRoom.ts, or relay/ (mediasoup)
+ *   browserMedia.ts   the real cameras and microphones
  *   feeds.ts, publish.ts, time.ts, keyboard.ts, errors.ts   the logic, as plain functions
  */
+import { browserBackends, roomFor } from "./backend.ts";
+import { browserMedia } from "./browserMedia.ts";
 import { type LiveDeps, LiveView } from "./LiveView.tsx";
-import { browserMedia, createLiveKitRoom } from "./livekitRoom.ts";
 import { openCompanionLink } from "./ObsFeed.tsx";
 import "./live.css";
 
 const deps: LiveDeps = {
   media: browserMedia,
-  createRoom: createLiveKitRoom,
+  createRoom: (join) => roomFor(join, browserBackends),
   pollMs: 4000,
   now: () => Date.now(),
   openLink: openCompanionLink,

@@ -1,10 +1,13 @@
 /**
  * The live room and the browser's cameras, as much of them as the page needs.
  *
- * The page talks to LiveKit and to `navigator.mediaDevices` only through
- * these two interfaces, so tests can stand in fakes (jsdom has no WebRTC and
- * no devices). `livekitRoom.ts` has the real ones, `testing/fakeRoom.ts` the
- * fakes.
+ * The page talks to the media server and to `navigator.mediaDevices` only
+ * through these two interfaces, so tests can stand in fakes (jsdom has no
+ * WebRTC and no devices). There are two real rooms, and the API's join
+ * answer says which is used (`backend.ts`): `livekitRoom.ts` for LiveKit and
+ * `relay/` for the relay, which describes its tracks in LiveKit's words too
+ * (`liveKitTrackOf`). `browserMedia.ts` has the real devices,
+ * `testing/fakeRoom.ts` the fakes.
  */
 
 /** One published track, as LiveKit describes it. */
