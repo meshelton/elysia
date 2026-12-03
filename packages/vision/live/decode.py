@@ -56,12 +56,50 @@ parser.add_argument("--idle", type=float, default=120.0)
 args = parser.parse_args()
 
 Gst.init(None)
+
+
+def without_header_extension(pad, info):
+    """
+    A pad probe that passes on each RTP packet without its header extension.
+
+    GStreamer 1.26's depayloaders keep a copy of every header extension they
+    see, and rtph264depay aborts the whole process (an assertion in
+    rtpbasedepayload.c) when a frame that never finished is followed by a
+    packet of parameter sets. Chrome's tab and screen shares do that, and
+    mediasoup sends their extensions even to a consumer that asked for none
+    (D50). Nothing downstream reads extensions, so they are cut out here, as
+    the converter does (`withoutHeaderExtension` in apps/relay/src/pcap.ts).
+    The packet is copied: a buffer from udpsrc cannot be changed in place.
+    """
+    buffer = info.get_buffer()
+    size = buffer.get_size()
+    head = buffer.extract_dup(0, min(size, 16))
+    if len(head) < 12 or not head[0] & 0x10:
+        return Gst.PadProbeReturn.OK
+    at = 12 + 4 * (head[0] & 0x0F)
+    if at + 4 > size:
+        return Gst.PadProbeReturn.OK
+    extension = buffer.extract_dup(at, 4)
+    payload_at = at + 4 + 4 * ((extension[2] << 8) | extension[3])
+    if payload_at > size:
+        return Gst.PadProbeReturn.OK
+    data = bytearray(buffer.extract_dup(0, at))
+    data[0] &= ~0x10
+    data += buffer.extract_dup(payload_at, size - payload_at)
+    stripped = Gst.Buffer.new_wrapped(bytes(data))
+    stripped.pts, stripped.dts, stripped.duration = buffer.pts, buffer.dts, buffer.duration
+    stripped.set_flags(buffer.get_flags())
+    # Passes this probe again, now without an extension.
+    pad.push(stripped)
+    return Gst.PadProbeReturn.DROP
+
+
 CLOCK = Gst.SystemClock(clock_type=Gst.ClockType.REALTIME)
 # Late packets of a loopback copy are rare; a fifth of a second is plenty.
 JITTER_MS = 200
 
 parts = [
-    f'udpsrc address=127.0.0.1 port={args.video_port} caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload={args.video_pt}" '
+    f'udpsrc name=video_rtp address=127.0.0.1 port={args.video_port} caps="application/x-rtp,media=video,clock-rate=90000,encoding-name=H264,payload={args.video_pt}" '
     f"! rtpjitterbuffer latency={JITTER_MS} ! rtph264depay ! video/x-h264,alignment=au "
     # Only keyframes are decoded: about one a second, and 3% of a core for a 1080p60 feed (measured in the relay spike).
     f"! avdec_h264 skip-frame=non-key ! videoconvert ! videoscale "
@@ -70,12 +108,16 @@ parts = [
 ]
 if args.audio_port is not None:
     parts.append(
-        f'udpsrc address=127.0.0.1 port={args.audio_port} caps="application/x-rtp,media=audio,clock-rate=48000,encoding-name=OPUS,payload={args.audio_pt}" '
+        f'udpsrc name=audio_rtp address=127.0.0.1 port={args.audio_port} caps="application/x-rtp,media=audio,clock-rate=48000,encoding-name=OPUS,payload={args.audio_pt}" '
         f"! rtpjitterbuffer latency={JITTER_MS} ! rtpopusdepay ! opusdec plc=true ! audioconvert ! audioresample "
         f"! audio/x-raw,format=S16LE,rate=16000,channels=1 "
         f"! appsink name=sound emit-signals=true sync=false max-buffers=200 drop=false"
     )
 pipeline = Gst.parse_launch(" ".join(parts))
+for name in ("video_rtp", "audio_rtp"):
+    source = pipeline.get_by_name(name)
+    if source is not None:
+        source.get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, without_header_extension)
 pipeline.use_clock(CLOCK)
 pipeline.set_start_time(Gst.CLOCK_TIME_NONE)
 pipeline.set_base_time(0)

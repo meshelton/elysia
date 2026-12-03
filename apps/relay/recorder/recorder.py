@@ -59,6 +59,42 @@ def say(**event):
     sys.stdout.flush()
 
 
+def without_header_extension(pad, info):
+    """
+    A pad probe that passes on each RTP packet without its header extension.
+
+    GStreamer 1.26's depayloaders keep a copy of every header extension they
+    see, and rtph264depay aborts the whole process (an assertion in
+    rtpbasedepayload.c) when a frame that never finished is followed by a
+    packet of parameter sets. Chrome's tab and screen shares do that, and
+    mediasoup sends their extensions even to a consumer that asked for none
+    (D50). Nothing downstream reads extensions, so they are cut out here, as
+    the converter does (`withoutHeaderExtension` in apps/relay/src/pcap.ts).
+    The packet is copied: a buffer from udpsrc cannot be changed in place.
+    """
+    buffer = info.get_buffer()
+    size = buffer.get_size()
+    head = buffer.extract_dup(0, min(size, 16))
+    if len(head) < 12 or not head[0] & 0x10:
+        return Gst.PadProbeReturn.OK
+    at = 12 + 4 * (head[0] & 0x0F)
+    if at + 4 > size:
+        return Gst.PadProbeReturn.OK
+    extension = buffer.extract_dup(at, 4)
+    payload_at = at + 4 + 4 * ((extension[2] << 8) | extension[3])
+    if payload_at > size:
+        return Gst.PadProbeReturn.OK
+    data = bytearray(buffer.extract_dup(0, at))
+    data[0] &= ~0x10
+    data += buffer.extract_dup(payload_at, size - payload_at)
+    stripped = Gst.Buffer.new_wrapped(bytes(data))
+    stripped.pts, stripped.dts, stripped.duration = buffer.pts, buffer.dts, buffer.duration
+    stripped.set_flags(buffer.get_flags())
+    # Passes this probe again, now without an extension.
+    pad.push(stripped)
+    return Gst.PadProbeReturn.DROP
+
+
 def describe(kind, port, payload_type, directory):
     """The gst-launch description of one track's pipeline."""
     if kind == "video":
@@ -69,7 +105,7 @@ def describe(kind, port, payload_type, directory):
         caps = f"application/x-rtp,media=audio,clock-rate=48000,encoding-name=OPUS,payload={payload_type}"
         depay = "rtpopusdepay ! opusparse"
     return (
-        f'udpsrc address=127.0.0.1 port={port} caps="{caps}" '
+        f'udpsrc name=rtp address=127.0.0.1 port={port} caps="{caps}" '
         f"! rtpjitterbuffer name=jitter latency={JITTER_MS} "
         f"! {depay} "
         f"! isofmp4mux name=mux fragment-duration={FRAGMENT_NS} "
@@ -87,6 +123,7 @@ def add(command):
         finish(track_id, "replaced")
     os.makedirs(command["dir"], exist_ok=True)
     pipeline = Gst.parse_launch(describe(command["kind"], command["port"], command["payloadType"], command["dir"]))
+    pipeline.get_by_name("rtp").get_static_pad("src").add_probe(Gst.PadProbeType.BUFFER, without_header_extension)
     pipeline.use_clock(CLOCK)
     pipeline.set_start_time(Gst.CLOCK_TIME_NONE)
     pipeline.set_base_time(0)

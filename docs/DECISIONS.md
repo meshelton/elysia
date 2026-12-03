@@ -1354,3 +1354,13 @@ What the stack now does (`infra/src/Relay.ts`, `SC_RELAY`, on by default):
 **Not deployed yet: detection.** The live pass needs the detector and the decoder beside the API, and the offline pass's MicroVM job is not built; both are next. Until then a night records, plays back and makes clips, and matches are not found by themselves.
 
 Also still to do: the Spaces lifecycle rule that clears unfinished multipart uploads (apps/relay/README.md); set by hand if a relay dies while closing a room.
+
+## D50. The recorder's abort, found: Chrome's screen share (2026-12-02)
+
+The first real test on the deployed relay (the user, Chrome, camera plus a shared tab) made the live recorder abort five times in a minute, each time the same assertion D42 recorded and could not explain: `gst_buffer_list_length (priv->hdrext_buffers) == 0` in GStreamer 1.26's `rtpbasedepayload.c`. Every track lost a few seconds of live pieces each time; the packet log and the night's files were not affected (the converter already strips extensions).
+
+**The trigger, reproduced from the night's own packet log.** Replaying the shared tab's picture track through `rtph264depay` aborts at the same place; the camera tracks do not. The debug log shows it: an H.264 frame whose last fragment (FU-A) never came, then a packet of parameter sets (STAP-A) with a new timestamp. The depayloader finishes the broken frame and handles the new packet in one call, and its cache of header extensions is not empty when the base class expects it to be. The cache is only used when packets carry header extensions, and **they do: mediasoup sends them to the recorder's consumer although D42 asked for none** (`headerExtensions: []`); the tab's packets carry ids 1, 4, 5 and 7 (and 8 on parameter sets). Chrome's screen share sends unfinished frames far more than a camera does, so a camera night never showed it.
+
+**Fix.** The recorder (`apps/relay/recorder/recorder.py`) and the live decoder (`packages/vision/live/decode.py`) cut the header extension out of every packet at their `udpsrc`, in a pad probe, before any depayloader sees it, as the converter already did in Node. The probe copies the packet (a buffer from `udpsrc` cannot be changed in place) and costs a copy of each packet. Tried on the night's packets sent in real time to the recorder: before, the same abort; after, the whole minute recorded as 42 pieces, each starting on a keyframe and decoding.
+
+D42's "avoided, not explained" is now explained, and the avoidance it relied on (asking mediasoup for no extensions) did not hold.
