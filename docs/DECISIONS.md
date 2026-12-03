@@ -1365,7 +1365,7 @@ The first real test on the deployed relay (the user, Chrome, camera plus a share
 
 D42's "avoided, not explained" is now explained, and the avoidance it relied on (asking mediasoup for no extensions) did not hold.
 
-## D51. Discord sign-in (asked for by the user, 2026-12-02; built, not deployed)
+## D51. Discord sign-in (asked for by the user, 2026-12-02; deployed 2026-12-03)
 
 The user set up a Discord app (redirect `https://clips.elysia.game/api/auth/callback/discord`) and keeps its id and secret in the 1Password note "elysia - discord app". "Continue with Discord" is added beside email and password, not in place of them.
 
