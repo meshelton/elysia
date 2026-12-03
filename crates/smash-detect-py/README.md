@@ -9,7 +9,7 @@ How well it reads, and where it fails, is in [docs/spikes/smash-detector.md](../
 Wheels for Windows x64, macOS (Apple silicon and Intel) and Linux x64 are attached to the GitHub pre-releases tagged `smash-detect-py-v<version>` on this repository. One wheel per platform serves every CPython from 3.10 on (the stable ABI, "abi3"). Install by URL, e.g.
 
 ```sh
-pip install "smash-detect @ https://github.com/meshelton/elysia/releases/download/smash-detect-py-v0.1.0/smash_detect-0.1.0-cp310-abi3-manylinux_2_28_x86_64.whl"
+pip install "smash-detect @ https://github.com/meshelton/elysia/releases/download/smash-detect-py-v0.2.0/smash_detect-0.2.0-cp310-abi3-manylinux_2_28_x86_64.whl"
 ```
 
 It needs **ffmpeg** on the PATH at run time (it decodes through ffmpeg pipes), and nothing else: no network, no model files. The reference pictures and sounds are inside the module.
