@@ -64,7 +64,7 @@ The e2e walkthrough passed against the live site on 2026-12-02: a match cut play
 ## Open items to pick from
 
 - Password reset. It needs an email provider, and nothing sends mail today.
-- Moving Sam's PR on the old site to the Python bindings 0.2.0 (D48). That needs a new wheel tag and an edit to its `requirements.txt`; the 0.1.0 wheels it pins keep working.
+- Moving Sam's PR on the old site to the Python bindings 0.2.0 (D48). 0.2.0 was released on 2026-12-03 (https://github.com/meshelton/elysia/releases/tag/smash-detect-py-v0.2.0); what's left is the version change in his `requirements.txt`. The 0.1.0 wheels it pins keep working.
 - Many decisions are still marked "to confirm" in `docs/DECISIONS.md` (D29 to D48). They were made alone while building and are waiting for a read.
 - The live recorder still leaves a gap for a lost sound packet, so a live match cut can drift by that much. The assembled files are corrected (D46).
 - Updating `docs/DESIGN.md` (and `CLAUDE.md`'s stack section) to the relay architecture, so they stop describing LiveKit.
