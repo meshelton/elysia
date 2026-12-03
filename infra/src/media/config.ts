@@ -120,12 +120,14 @@ export const mediaCaddyfile = (hostname: string): string =>
  * app (e.g. `/sessions/<id>`), so it gets `index.html` and the app's own
  * router takes over.
  */
-export const appCaddyfile = (hostname: string, upstream: string): string =>
+export const appCaddyfile = (hostname: string, upstream: string, relay?: string): string =>
   [
     `${hostname} {`,
     `\thandle /api/* {`,
     `\t\treverse_proxy ${upstream}`,
     `\t}`,
+    // The relay's signalling socket, WHIP and the API's signed commands (D49).
+    ...(relay ? [`\thandle /v1/* {`, `\t\treverse_proxy ${relay}`, `\t}`] : []),
     `\thandle {`,
     `\t\troot * /srv`,
     `\t\ttry_files {path} /index.html`,

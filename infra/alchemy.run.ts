@@ -12,6 +12,7 @@ import * as Host from "./src/host/index.ts";
 import { Hosts, HostsLive } from "./src/Hosts.ts";
 import { deployMedia, liveKitKeys } from "./src/media/Media.ts";
 import { Recordings, RecordingsLive } from "./src/Recordings.ts";
+import { deployRelay, relayShape } from "./src/Relay.ts";
 import { deployRenderer } from "./src/Renderer.ts";
 import { deploySite } from "./src/Site.ts";
 
@@ -32,12 +33,16 @@ export default Alchemy.Stack(
     const keys = yield* liveKitKeys;
     // The clip renderer: a MicroVM that costs nothing while paused (D22, D33).
     const renderer = hosts.settings.renderer ? yield* deployRenderer(hosts) : undefined;
-    const site = yield* deploySite(hosts, database, database.network.name as string, recordings, keys, hosts.media, renderer);
+    // The live room on the relay, beside the site on the app server (D49).
+    const relay = hosts.settings.relay ? yield* relayShape(hosts) : undefined;
+    const site = yield* deploySite(hosts, database, database.network.name as string, recordings, keys, hosts.media, renderer, relay);
+    if (relay) yield* deployRelay(hosts, relay, recordings);
     const media = hosts.media ? yield* deployMedia(hosts, hosts.media, keys) : undefined;
     return {
       siteUrl: site.url,
       appIp: hosts.app.publicIp,
       liveKitUrl: media?.url,
+      relayUrl: relay?.publicUrl,
       mediaIp: hosts.media?.publicIp,
       rendererUrl: renderer?.url,
     };

@@ -102,7 +102,7 @@ export const HostsLive = Layer.effect(
         dropletIds: [droplet.id],
         inbound: vpc.ipRange.pipe(
           Output.map((vpcRange) =>
-            inboundRules(role, { vpcRange, sshFrom: config.sshFrom, factorio: config.factorio }),
+            inboundRules(role, { vpcRange, sshFrom: config.sshFrom, factorio: config.factorio, relay: config.relay }),
           ),
         ),
       });

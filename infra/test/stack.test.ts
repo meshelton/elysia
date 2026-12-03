@@ -52,6 +52,12 @@ describe("firewall rules (DESIGN.md, Firewall and ports)", () => {
     expect(internal.every((r) => JSON.stringify(r.addresses) === JSON.stringify([options.vpcRange]))).toBe(true);
   });
 
+  it("the relay's one media port is open on the app server only when the relay runs there", () => {
+    const relay = inboundRules("app", { ...options, relay: true }).filter((r) => r.ports === "44444");
+    expect(relay.map((r) => r.protocol).sort()).toEqual(["tcp", "udp"]);
+    expect(inboundRules("app", options).some((r) => r.ports === "44444")).toBe(false);
+  });
+
   it("SSH can be limited to one address", () => {
     const rules = inboundRules("app", { ...options, sshFrom: ["203.0.113.7/32"] });
     expect(rules.find((r) => r.ports === "22")?.addresses).toEqual(["203.0.113.7/32"]);
@@ -104,6 +110,13 @@ describe("Caddy configuration", () => {
     expect(file).toContain("clips.example.com {");
     expect(file).toMatch(/handle \/api\/\* \{\s+reverse_proxy api:3000/);
     expect(file).toMatch(/handle \{\s+root \* \/srv\s+try_files \{path\} \/index\.html\s+file_server/);
+    expect(file).not.toContain("/v1/");
+  });
+
+  it("app with the relay: /v1 to the relay, before the site", () => {
+    const file = appCaddyfile("clips.example.com", "api:3000", "10.0.0.2:8787");
+    expect(file).toMatch(/handle \/v1\/\* \{\s+reverse_proxy 10\.0\.0\.2:8787/);
+    expect(file.indexOf("/v1/")).toBeLessThan(file.indexOf("root * /srv"));
   });
 });
 

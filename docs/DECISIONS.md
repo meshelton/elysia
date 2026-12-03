@@ -1339,3 +1339,18 @@ An earlier run of the same night, before the last two changes to the detector (a
 - Two nights at once, or two game feeds watched at once (the second feed is not watched).
 
 **Python bindings 0.2.0 (2026-12-02, after D47).** D47 changed what `smash-detect` reports (the HUD lists `meters` with camelCase confidences, `results` lists `players: [{port, place}]`, the detector no longer guesses a mode, and character ids follow the Smash module's slugs, so `mr-game-watch`, `r-o-b`, `rosalina-luma` and `banjo-kazooie`). The bindings' Python-facing output is unchanged in shape: they now read the new fields, work out the mode from the meters as their README always described (two meters `1v1`, a shared colour `teams`, otherwise `ffa`), and accept the 0.1.0 character ids as aliases so reference pictures cut with them still count. `character_id` values in the output use the new ids. The version is 0.2.0; Sam's open PR pins the 0.1.0 wheels, which keep working as published. Moving his PR to 0.2.0 needs a new tag and an edit to its `requirements.txt`.
+
+## D49. The relay deployed on the app server (confirmed by the user, 2026-12-02)
+
+The user confirmed D47's three open choices: `NIGHT_MODULE` stays one game per deployment (`smash`); the after-the-night detection pass will run in the MicroVM renderer; the live decoder keeps its own image. They asked for the relay version to be deployed to the test stack.
+
+What the stack now does (`infra/src/Relay.ts`, `SC_RELAY`, on by default):
+
+- The relay runs as a container on the **app server**, host networking, built there from `apps/relay/Dockerfile` like the site's images. Its one media port (44444, UDP and TCP) is opened on the app server's firewall.
+- Its HTTP side is not public on its own port: the app server's Caddy passes `/v1/*` to it over the private address, so `RELAY_PUBLIC_URL` is the site's own origin (`https://clips.elysia.game`) and no new DNS record or certificate is needed. The API reaches it at `http://<private ip>:8787`; its callbacks come back through the site's public address.
+- The API runs with `LIVE_BACKEND=relay`, `MATCH_WORKFLOW=on` and `NIGHT_MODULE=smash`. The relay writes to the same Spaces bucket the API reads.
+- With the relay on, the **media server is off by default** (`SC_MEDIA=on` brings LiveKit back). Its snapshot stays.
+
+**Not deployed yet: detection.** The live pass needs the detector and the decoder beside the API, and the offline pass's MicroVM job is not built; both are next. Until then a night records, plays back and makes clips, and matches are not found by themselves.
+
+Also still to do: the Spaces lifecycle rule that clears unfinished multipart uploads (apps/relay/README.md); set by hand if a relay dies while closing a room.

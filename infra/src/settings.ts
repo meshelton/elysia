@@ -42,6 +42,17 @@ export interface Settings {
    */
   media: boolean;
   /**
+   * The live room runs on the relay (mediasoup and GStreamer, D38 to D46) on
+   * the app server, instead of LiveKit on the media server. On unless
+   * `SC_RELAY=off`; with it on, the media server is off unless `SC_MEDIA=on`
+   * (D49).
+   */
+  relay: boolean;
+  /** Matches are cut during the night as the game module's rules see them end (`MATCH_WORKFLOW`). */
+  matchWorkflow: boolean;
+  /** The game every live night is a night of (`NIGHT_MODULE`), or empty for none. */
+  nightModule: string;
+  /**
    * The clip renderer (a container registry and a MicroVM) only exists while
    * this is true. Deploying with `SC_RENDERER=off` destroys both, and the API
    * renders clips itself. See docs/DECISIONS.md (D33).
@@ -65,27 +76,33 @@ export interface Settings {
   adminEmail: string;
 }
 
-export const settings = (): Settings => ({
-  domain: env("SC_DOMAIN", "elysia.game"),
-  appHost: env("SC_APP_HOST", "clips"),
-  liveHost: env("SC_LIVE_HOST", "live"),
-  region: env("SC_REGION", "nyc3"),
-  image: env("SC_IMAGE", "ubuntu-24-04-x64"),
-  appSize: env("SC_APP_SIZE", "s-2vcpu-4gb"),
-  // NYC3 has no CPU-Optimized sizes on this account (docs/DECISIONS.md, D8),
-  // and which 4 vCPU size it offers changes from day to day (D31), so the
-  // media server takes the first of these it can get.
-  mediaSize: env("SC_MEDIA_SIZE", "s-4vcpu-8gb-amd"),
-  mediaFallbackSizes: env("SC_MEDIA_FALLBACK_SIZES", "s-4vcpu-8gb-intel,s-4vcpu-8gb").split(",").filter(Boolean),
-  mediaImage: env("SC_MEDIA_IMAGE", "on") !== "off",
-  media: env("SC_MEDIA", "on") !== "off",
-  renderer: env("SC_RENDERER", "on") !== "off",
-  rendererRegion: env("SC_RENDERER_REGION", "mkc1"),
-  rendererCpus: Number(env("SC_RENDERER_CPUS", "4")),
-  rendererIdleTimeout: idleTimeout(env("SC_RENDERER_IDLE", "1m")),
-  rendererWarmMegabytes: Number(env("SC_RENDERER_WARM_MB", "1500")),
-  sshPublicKeyPath: env("SC_SSH_PUBLIC_KEY", join(homedir(), ".ssh", "id_ed25519.pub")),
-  sshFrom: env("SC_SSH_FROM", "0.0.0.0/0,::/0").split(","),
-  factorio: env("SC_FACTORIO", "off") === "on",
-  adminEmail: env("SC_ADMIN_EMAIL", "admin@elysia.game"),
-});
+export const settings = (): Settings => {
+  const relay = env("SC_RELAY", "on") !== "off";
+  return {
+    domain: env("SC_DOMAIN", "elysia.game"),
+    appHost: env("SC_APP_HOST", "clips"),
+    liveHost: env("SC_LIVE_HOST", "live"),
+    region: env("SC_REGION", "nyc3"),
+    image: env("SC_IMAGE", "ubuntu-24-04-x64"),
+    appSize: env("SC_APP_SIZE", "s-2vcpu-4gb"),
+    // NYC3 has no CPU-Optimized sizes on this account (docs/DECISIONS.md, D8),
+    // and which 4 vCPU size it offers changes from day to day (D31), so the
+    // media server takes the first of these it can get.
+    mediaSize: env("SC_MEDIA_SIZE", "s-4vcpu-8gb-amd"),
+    mediaFallbackSizes: env("SC_MEDIA_FALLBACK_SIZES", "s-4vcpu-8gb-intel,s-4vcpu-8gb").split(",").filter(Boolean),
+    mediaImage: env("SC_MEDIA_IMAGE", "on") !== "off",
+    media: env("SC_MEDIA", relay ? "off" : "on") !== "off",
+    relay,
+    matchWorkflow: env("SC_MATCH_WORKFLOW", "on") !== "off",
+    nightModule: process.env.SC_NIGHT_MODULE ?? "smash",
+    renderer: env("SC_RENDERER", "on") !== "off",
+    rendererRegion: env("SC_RENDERER_REGION", "mkc1"),
+    rendererCpus: Number(env("SC_RENDERER_CPUS", "4")),
+    rendererIdleTimeout: idleTimeout(env("SC_RENDERER_IDLE", "1m")),
+    rendererWarmMegabytes: Number(env("SC_RENDERER_WARM_MB", "1500")),
+    sshPublicKeyPath: env("SC_SSH_PUBLIC_KEY", join(homedir(), ".ssh", "id_ed25519.pub")),
+    sshFrom: env("SC_SSH_FROM", "0.0.0.0/0,::/0").split(","),
+    factorio: env("SC_FACTORIO", "off") === "on",
+    adminEmail: env("SC_ADMIN_EMAIL", "admin@elysia.game"),
+  };
+};

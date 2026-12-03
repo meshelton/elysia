@@ -15,6 +15,7 @@ import * as Redacted from "effect/Redacted";
 import type { HostsShape, Server } from "./Hosts.ts";
 import { appCaddyfile, CADDY_COMMAND, PORTS, type LiveKitKeys } from "./media/config.ts";
 import type { RecordingsShape } from "./Recordings.ts";
+import type { RelayShape } from "./Relay.ts";
 import type { RendererShape } from "./Renderer.ts";
 
 export const API_PORT = 3000;
@@ -34,6 +35,8 @@ export const deploySite = Effect.fn(function* (
   media: Server | undefined,
   /** The clip renderer, while it exists. Without it the API renders clips itself. */
   renderer: RendererShape | undefined,
+  /** The relay, when the live room runs on it instead of LiveKit (D49). */
+  relay: RelayShape | undefined,
 ) {
   const authSecret = yield* Random("AuthSecret", { bytes: 32 });
   const adminPassword = yield* Random("BootstrapAdminPassword", { bytes: 16 });
@@ -77,6 +80,16 @@ export const deploySite = Effect.fn(function* (
             LIVEKIT_HOST: media.privateIp.pipe(Output.map((ip) => `http://${ip}:${PORTS.livekit}`)),
             LIVEKIT_URL: `wss://${media.hostname}`,
           }),
+      ...(relay === undefined
+        ? {}
+        : {
+            LIVE_BACKEND: "relay",
+            RELAY_PUBLIC_URL: relay.publicUrl,
+            RELAY_INTERNAL_URL: relay.internalUrl,
+            RELAY_SECRET: relay.secret,
+          }),
+      MATCH_WORKFLOW: hosts.settings.matchWorkflow ? "on" : "off",
+      ...(hosts.settings.nightModule ? { NIGHT_MODULE: hosts.settings.nightModule } : {}),
       ...(renderer === undefined
         ? {}
         : {
@@ -102,7 +115,9 @@ export const deploySite = Effect.fn(function* (
     image: webImage,
     command: CADDY_COMMAND,
     environment: {
-      CADDYFILE: appCaddyfile(hosts.app.hostname, `api:${API_PORT}`),
+      CADDYFILE: relay
+        ? relay.upstream.pipe(Output.map((upstream) => appCaddyfile(hosts.app.hostname, `api:${API_PORT}`, upstream)))
+        : appCaddyfile(hosts.app.hostname, `api:${API_PORT}`),
       // Ordered after the API service, which Caddy proxies to by name.
       API_SERVICE: api.name as unknown as string,
     },
