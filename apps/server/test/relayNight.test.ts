@@ -80,6 +80,7 @@ const users: Record<string, User> = {
 type Who = keyof typeof users;
 
 const authFake: AuthShape = {
+  signInOptions: { discord: false },
   handler: async () => new Response(null, { status: 204 }),
   // The test's "session cookie" is simply the user's id.
   userFromHeaders: (headers) =>

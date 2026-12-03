@@ -32,6 +32,10 @@
 .auth-card button { margin-top: 8px; }
 /* 16px stops iOS from zooming in when a field takes focus. */
 .auth-card input { font-size: 16px; }
+/* Discord's own colour, so the button is recognised at a glance. */
+button.discord { background: #5865f2; border-color: #5865f2; color: #fff; }
+button.discord:hover:not(:disabled) { background: #4752c4; border-color: #4752c4; }
+.auth-card .or { text-align: center; margin-top: 4px; }
 
 .notice { max-width: 480px; margin: 15vh auto 0; padding: 16px; }
 

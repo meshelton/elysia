@@ -57,6 +57,23 @@ export class AdminOnly extends HttpApiMiddleware.Service<AdminOnly, { provides: 
 export const INVITE_HEADER = "x-invite-token";
 
 /**
+ * Signing up with Discord leaves the site for Discord and comes back to
+ * BetterAuth's callback, which carries no header of ours. The page puts the
+ * invite's token in this cookie just before it leaves; the server reads it
+ * where it would read `INVITE_HEADER`, and clears it once the callback has
+ * been answered. Path `/api/auth`, `SameSite=Lax` (sent on the return from
+ * Discord, a top-level navigation), ten minutes.
+ */
+export const INVITE_COOKIE = "sc_invite";
+
+/** How people can sign in on this site. */
+export const SignInOptions = Schema.Struct({
+  /** "Continue with Discord" works here (the site has a Discord app configured). */
+  discord: Schema.Boolean,
+});
+export type SignInOptions = typeof SignInOptions.Type;
+
+/**
  * `NotFound`: the thing does not exist or was deleted. `BadRequest`: the
  * request is well-formed but makes no sense for the thing's current state
  * (a marker past the end of the session, a clip whose out point is before
@@ -111,10 +128,10 @@ export const ClipsApi = HttpApiGroup.make("clips")
   )
   .middleware(Authenticated);
 
-/** No sign-in: only clips whose share link was made public. Anything else is "not found". */
-export const PublicApi = HttpApiGroup.make("public").add(
-  HttpApiEndpoint.get("clip", "/api/public/clips/:clipId", { params: clipId, success: PublicClip, error: NotFound }),
-);
+/** No sign-in: clips whose share link was made public (anything else is "not found"), and how to sign in. */
+export const PublicApi = HttpApiGroup.make("public")
+  .add(HttpApiEndpoint.get("clip", "/api/public/clips/:clipId", { params: clipId, success: PublicClip, error: NotFound }))
+  .add(HttpApiEndpoint.get("signInOptions", "/api/public/sign-in-options", { success: SignInOptions }));
 
 const rename = Schema.Struct({ title: Title });
 

@@ -14,7 +14,7 @@ import pg from "pg";
 import { Auth, AuthError, InviteNotFound, LastAdmin, UserNotFound } from "../services/Auth.ts";
 import { makeBetterAuth } from "./betterAuth.ts";
 import { ensureInviteTable, insertInvite, inviteUrl, revokeInvite, selectInvites } from "./invites.ts";
-import { settleSignUp, type SignUpScope } from "./signUp.ts";
+import { CLEAR_INVITE_COOKIE, inviteTokenOf, settleSignUp, type SignUpScope } from "./signUp.ts";
 import { countUsers, selectUsers, toUser, updateRole } from "./users.ts";
 
 export interface AuthOptions {
@@ -23,6 +23,8 @@ export interface AuthOptions {
   readonly baseUrl: string;
   /** Signs session cookies. At least 32 random characters. */
   readonly secret: string;
+  /** The site's Discord app, if it has one. */
+  readonly discord?: { readonly clientId: string; readonly clientSecret: string } | undefined;
   /**
    * Called once for every account that was created (invited sign-ups and the
    * bootstrap admin), after it is committed. A failure is logged and does not
@@ -76,7 +78,7 @@ export const AuthLive = (options: AuthOptions): Layer.Layer<Auth, AuthError> =>
       );
 
       const scopes = new AsyncLocalStorage<SignUpScope>();
-      const auth = makeBetterAuth({ pool, baseUrl: options.baseUrl, secret: options.secret, scopes });
+      const auth = makeBetterAuth({ pool, baseUrl: options.baseUrl, secret: options.secret, scopes, discord: options.discord });
 
       yield* attempt("creating the auth tables", () =>
         withLock(pool, async () => {
@@ -103,14 +105,24 @@ export const AuthLive = (options: AuthOptions): Layer.Layer<Auth, AuthError> =>
       const handler = (request: Request): Promise<Response> => {
         const scope: SignUpScope = {
           kind: "request",
-          inviteToken: request.headers.get(INVITE_HEADER) ?? undefined,
+          inviteToken: inviteTokenOf(request.headers),
         };
+        // The cookie is for the return from Discord, and has its one try there.
+        // Not before: the request that leaves for Discord carries it too.
+        const returning = new URL(request.url).pathname.includes("/callback/");
+        const fromCookie = returning && scope.inviteToken !== undefined && !request.headers.get(INVITE_HEADER);
         return scopes.run(scope, async () => {
           let succeeded = false;
           try {
             const response = await auth.handler(request);
-            succeeded = response.ok;
-            return response;
+            // Whether an account was made, not whether the answer was 200:
+            // the return from Discord answers with a redirect either way.
+            succeeded = scope.createdUser !== undefined;
+            if (!fromCookie) return response;
+            // The cookie's token has had its one try.
+            const headers = new Headers(response.headers);
+            headers.append("set-cookie", CLEAR_INVITE_COOKIE);
+            return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
           } finally {
             await finish(scope, succeeded);
           }
@@ -119,6 +131,7 @@ export const AuthLive = (options: AuthOptions): Layer.Layer<Auth, AuthError> =>
 
       return {
         handler,
+        signInOptions: { discord: options.discord !== undefined },
 
         userFromHeaders: (headers) =>
           attempt("reading the session", async () => {

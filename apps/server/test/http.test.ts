@@ -206,6 +206,7 @@ const freshWorld = () => {
 let world = freshWorld();
 
 const authFake: AuthShape = {
+  signInOptions: { discord: false },
   handler: async (request) => {
     world.authRequests.push({
       method: request.method,

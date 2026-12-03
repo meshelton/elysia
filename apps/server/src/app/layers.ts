@@ -74,6 +74,7 @@ const accounts = (config: ServerConfig) =>
         databaseUrl: config.databaseUrl,
         baseUrl: config.baseUrl,
         secret: config.authSecret,
+        discord: config.discord,
         onUserCreated: (user) =>
           players.register(
             // The player's id comes from the user's id, so a second attempt

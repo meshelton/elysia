@@ -7,7 +7,7 @@
  * only `fetch` under it is faked, so these tests see the requests the server
  * will see: the address, the body and the invite header.
  */
-import { Id, INVITE_HEADER, type User } from "@smash-clips/core";
+import { Id, INVITE_COOKIE, INVITE_HEADER, type User } from "@smash-clips/core";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Forbidden, Unauthorized } from "effect/http-api/HttpApiError";
@@ -20,6 +20,7 @@ import { paths } from "../src/routes.ts";
 const api = vi.hoisted(() => ({
   account: { me: vi.fn() },
   sessions: { list: vi.fn() },
+  public: { signInOptions: vi.fn() },
 }));
 
 // BetterAuth's client takes hold of `fetch` when it is created, which is when
@@ -86,6 +87,7 @@ const where = (router: ReturnType<typeof open>) => router.state.location.pathnam
 
 beforeEach(() => {
   api.sessions.list.mockResolvedValue([]);
+  api.public.signInOptions.mockResolvedValue({ discord: false });
 });
 
 afterEach(() => {
@@ -314,4 +316,77 @@ test("an unknown address says so", async () => {
   signedOut();
   open("/nope");
   expect(await screen.findByRole("heading", { name: "Page not found" })).toBeTruthy();
+});
+
+test("without a Discord app there is no Discord button", async () => {
+  signedOut();
+  open(paths.login);
+  await screen.findByRole("button", { name: "Sign in" });
+  await waitFor(() => expect(api.public.signInOptions).toHaveBeenCalled());
+  expect(screen.queryByRole("button", { name: "Continue with Discord" })).toBeNull();
+});
+
+test("Continue with Discord on sign-in asks BetterAuth to leave for Discord, coming back where the person was headed", async () => {
+  signedOut();
+  api.public.signInOptions.mockResolvedValue({ discord: true });
+  const requests = fakeAuthServer(() => ({ status: 200, body: { url: "https://discord.com/api/oauth2/authorize?x=1", redirect: false } }));
+  open(`${paths.login}?next=${encodeURIComponent(paths.session(sessionId))}`);
+  await userEvent.setup().click(await screen.findByRole("button", { name: "Continue with Discord" }));
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0]).toMatchObject({
+    path: "/api/auth/sign-in/social",
+    method: "POST",
+    body: { provider: "discord", callbackURL: paths.session(sessionId), errorCallbackURL: paths.login },
+  });
+});
+
+test("Continue with Discord on an invite puts the invite in its cookie for the way back", async () => {
+  signedOut();
+  api.public.signInOptions.mockResolvedValue({ discord: true });
+  const cookies: string[] = [];
+  vi.spyOn(Document.prototype, "cookie", "set").mockImplementation((value: string) => void cookies.push(value));
+  const requests = fakeAuthServer(() => ({ status: 200, body: { url: "https://discord.com/api/oauth2/authorize?x=1", redirect: false } }));
+  open(paths.signup("tok/en 1"));
+  await userEvent.setup().click(await screen.findByRole("button", { name: "Continue with Discord" }));
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(cookies).toHaveLength(1);
+  expect(cookies[0]).toMatch(new RegExp(`^${INVITE_COOKIE}=tok%2Fen%201; Path=/api/auth; Max-Age=600; SameSite=Lax`));
+  expect(requests[0]).toMatchObject({
+    path: "/api/auth/sign-in/social",
+    body: { provider: "discord", callbackURL: paths.sessions, errorCallbackURL: paths.signup("tok/en 1") },
+  });
+});
+
+test("a return from Discord without an account says how to get one", async () => {
+  signedOut();
+  api.public.signInOptions.mockResolvedValue({ discord: true });
+  open(`${paths.login}?error=INVITE_REQUIRED&error_description=Signing+up+needs+an+invite`);
+  expect((await screen.findByRole("alert")).textContent).toContain("open an invite link from an admin");
+});
+
+test("a signed-in account without Discord is offered Link Discord, which leaves for Discord and comes back to the same page", async () => {
+  signedInAs(member);
+  api.public.signInOptions.mockResolvedValue({ discord: true });
+  const requests = fakeAuthServer((request) =>
+    request.path === "/api/auth/list-accounts"
+      ? { status: 200, body: [{ id: "a1", providerId: "credential", accountId: member.id }] }
+      : { status: 200, body: { url: "https://discord.com/api/oauth2/authorize?x=1", redirect: false } },
+  );
+  open(paths.sessions);
+  await userEvent.setup().click(await screen.findByRole("button", { name: "Link Discord" }));
+  await waitFor(() => expect(requests.some((r) => r.path === "/api/auth/link-social")).toBe(true));
+  expect(requests.find((r) => r.path === "/api/auth/link-social")).toMatchObject({
+    method: "POST",
+    body: { provider: "discord", callbackURL: paths.sessions, errorCallbackURL: paths.sessions },
+  });
+});
+
+test("an account that already has Discord is not offered Link Discord", async () => {
+  signedInAs(member);
+  api.public.signInOptions.mockResolvedValue({ discord: true });
+  const requests = fakeAuthServer(() => ({ status: 200, body: [{ id: "a2", providerId: "discord", accountId: "80351110224678912" }] }));
+  open(paths.sessions);
+  await screen.findByRole("heading", { name: "Sessions" });
+  await waitFor(() => expect(requests.some((r) => r.path === "/api/auth/list-accounts")).toBe(true));
+  expect(screen.queryByRole("button", { name: "Link Discord" })).toBeNull();
 });

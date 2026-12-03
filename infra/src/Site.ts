@@ -88,6 +88,12 @@ export const deploySite = Effect.fn(function* (
             RELAY_INTERNAL_URL: relay.internalUrl,
             RELAY_SECRET: relay.secret,
           }),
+      ...(hosts.settings.discord === undefined
+        ? {}
+        : {
+            DISCORD_CLIENT_ID: hosts.settings.discord.clientId,
+            DISCORD_CLIENT_SECRET: Redacted.make(hosts.settings.discord.clientSecret),
+          }),
       MATCH_WORKFLOW: hosts.settings.matchWorkflow ? "on" : "off",
       ...(hosts.settings.nightModule ? { NIGHT_MODULE: hosts.settings.nightModule } : {}),
       ...(renderer === undefined

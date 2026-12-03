@@ -9,7 +9,7 @@
  * invite, which also sets the new user's role. The first account, created
  * with `bootstrapAdmin`, is the exception.
  */
-import type { Invite, Role, User } from "@smash-clips/core";
+import type { Invite, Role, SignInOptions, User } from "@smash-clips/core";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -34,6 +34,8 @@ export class InviteNotFound extends Schema.TaggedError<InviteNotFound>()("Invite
 export interface AuthShape {
   /** BetterAuth's request handler, to mount at `/api/auth/*`. */
   readonly handler: (request: Request) => Promise<Response>;
+  /** How people can sign in here: email always, Discord when the site has a Discord app. */
+  readonly signInOptions: SignInOptions;
   /** The signed-in user for a request's headers (its session cookie), if any. */
   readonly userFromHeaders: (headers: Headers) => Effect.Effect<User | undefined, AuthError>;
   readonly listUsers: Effect.Effect<ReadonlyArray<User>, AuthError>;

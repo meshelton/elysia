@@ -2,15 +2,18 @@ import { useState, type FormEvent } from "react";
 import { Navigate, useSearchParams } from "react-router";
 import { paths } from "../routes.ts";
 import { useAuth } from "./auth.tsx";
-import { signIn } from "./authClient.ts";
+import { discordError, signIn, signInWithDiscord } from "./authClient.ts";
 import { safeNext } from "./format.ts";
+import { useSignInOptions } from "./signInOptions.ts";
 
 export function LoginPage() {
   const { state, refresh } = useAuth();
   const [params] = useSearchParams();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string>();
+  const options = useSignInOptions();
+  // A return from Discord that did not work lands here with the reason in the address.
+  const [error, setError] = useState<string | undefined>(() => discordError(params));
   const [busy, setBusy] = useState(false);
 
   // Already signed in (or just now): go where they were headed.
@@ -32,6 +35,17 @@ export function LoginPage() {
       else if (next.status === "signedOut") setError("Signed in, but the server did not keep the session. Check that cookies are allowed for this site.");
     }
     setBusy(false);
+  };
+
+  const onDiscord = async () => {
+    setBusy(true);
+    setError(undefined);
+    const result = await signInWithDiscord({ next: safeNext(params.get("next"), paths.sessions), errorPage: paths.login });
+    // On success the page has already left for Discord.
+    if (!result.ok) {
+      setError(result.message);
+      setBusy(false);
+    }
   };
 
   return (
@@ -60,6 +74,11 @@ export function LoginPage() {
         <button type="submit" className="primary" disabled={busy}>
           {busy ? "Signing in…" : "Sign in"}
         </button>
+        {options.discord && (
+          <button type="button" className="discord" disabled={busy} onClick={() => void onDiscord()}>
+            Continue with Discord
+          </button>
+        )}
         {error !== undefined && (
           <p role="alert" className="error">
             {error}

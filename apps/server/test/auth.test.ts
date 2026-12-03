@@ -2,13 +2,14 @@
  * Accounts against a real Postgres, driven the way a browser drives them:
  * `Request` objects into BetterAuth's handler, cookies carried by hand.
  */
-import { INVITE_HEADER, type Role, type User } from "@smash-clips/core";
+import { INVITE_COOKIE, INVITE_HEADER, type Role, type User } from "@smash-clips/core";
 import * as Effect from "effect/Effect";
 import * as ManagedRuntime from "effect/ManagedRuntime";
 import pg from "pg";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { AuthLive, type AuthOptions } from "../src/auth/index.ts";
 import { hashInviteToken } from "../src/auth/invites.ts";
+import { inviteTokenOf } from "../src/auth/signUp.ts";
 import { Auth, type AuthShape } from "../src/services/Auth.ts";
 import { freshDatabase } from "../src/testing/postgres.ts";
 
@@ -336,5 +337,111 @@ describe("bootstrapAdmin", () => {
     cleanups.push(() => again.dispose());
     await again.runPromise(Auth.use((service) => service.bootstrapAdmin(first)));
     expect(await again.runPromise(Auth.use((service) => service.listUsers))).toHaveLength(1);
+  });
+});
+
+describe("the invite token", () => {
+  it("comes from the header, or else from the invite cookie, decoded", () => {
+    expect(inviteTokenOf(new Headers({ [INVITE_HEADER]: "from-header", cookie: `${INVITE_COOKIE}=from-cookie` }))).toBe("from-header");
+    expect(inviteTokenOf(new Headers({ cookie: `a=1; ${INVITE_COOKIE}=to%2Fken; b=2` }))).toBe("to/ken");
+    expect(inviteTokenOf(new Headers({ cookie: `${INVITE_COOKIE}=` }))).toBeUndefined();
+    expect(inviteTokenOf(new Headers({ cookie: `x${INVITE_COOKIE}=nope` }))).toBeUndefined();
+    expect(inviteTokenOf(new Headers())).toBeUndefined();
+  });
+
+  it("signs up from the cookie as from the header", async () => {
+    const t = await start();
+    const { token } = await t.invite("member");
+    const response = await t.post("/sign-up/email", { name: "Cookie", email: "c@example.com", password: PASSWORD }, { cookie: `${INVITE_COOKIE}=${token}` });
+    expect(response.status).toBe(200);
+    expect(await t.emails()).toEqual(["c@example.com"]);
+  });
+});
+
+describe("Discord", () => {
+  const DISCORD = { clientId: "discord-client", clientSecret: "discord-secret" };
+  afterEach(() => vi.restoreAllMocks());
+
+  /** Discord's token and profile endpoints, answering for one Discord user; everything else is refused. */
+  const fakeDiscord = (profile: { id: string; email: string; verified: boolean; username: string }) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = input instanceof Request ? input.url : String(input);
+      const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+      if (url.startsWith("https://discord.com/api/oauth2/token")) {
+        return json({ access_token: "discord-access", token_type: "Bearer", expires_in: 600, scope: "identify email" });
+      }
+      if (decodeURIComponent(url).startsWith("https://discord.com/api/users/@me")) {
+        return json({ ...profile, avatar: null, discriminator: "0", global_name: profile.username });
+      }
+      throw new Error(`unexpected request in the test: ${url}`);
+    });
+  };
+
+  /** "Continue with Discord", then Discord sending the browser back: the callback's answer. */
+  const roundTrip = async (t: Awaited<ReturnType<typeof start>>, cookie = "") => {
+    const started = await t.post("/sign-in/social", { provider: "discord", callbackURL: "/sessions", errorCallbackURL: "/login" }, cookie ? { cookie } : {});
+    expect(started.status).toBe(200);
+    // Leaving for Discord keeps the invite cookie: it is for the way back.
+    expect(started.headers.getSetCookie().some((line) => line.startsWith(`${INVITE_COOKIE}=`))).toBe(false);
+    const leave = new URL(((await started.json()) as { url: string }).url);
+    expect(leave.origin + leave.pathname).toBe("https://discord.com/api/oauth2/authorize");
+    expect(leave.searchParams.get("redirect_uri")).toBe(`${BASE_URL}/api/auth/callback/discord`);
+    expect(leave.searchParams.get("scope")?.split(" ").sort()).toEqual(["email", "identify"]);
+    const cookies = [cookieOf(started), cookie].filter(Boolean).join("; ");
+    return t.auth.handler(
+      new Request(`${BASE_URL}/api/auth/callback/discord?code=the-code&state=${leave.searchParams.get("state")}`, {
+        headers: { cookie: cookies },
+      }),
+    );
+  };
+
+  it("is offered only when the site has a Discord app", async () => {
+    expect((await start()).auth.signInOptions).toEqual({ discord: false });
+    expect((await start({ discord: DISCORD })).auth.signInOptions).toEqual({ discord: true });
+  });
+
+  it("with an invite in the cookie, makes the account with the invite's role, signs it in, and uses the invite", async () => {
+    const t = await start({ discord: DISCORD });
+    const { token, invite } = await t.invite("member");
+    fakeDiscord({ id: "80351110224678912", email: "nel@example.com", verified: true, username: "Nel" });
+    const back = await roundTrip(t, `${INVITE_COOKIE}=${token}`);
+    expect(back.status).toBe(302);
+    expect(new URL(back.headers.get("location")!, BASE_URL).pathname).toBe("/sessions");
+    expect(back.headers.getSetCookie().some((line) => line.startsWith(`${INVITE_COOKIE}=;`) && line.includes("Max-Age=0"))).toBe(true);
+    const user = await t.currentUser(cookieOf(back));
+    expect(user).toMatchObject({ name: "Nel", email: "nel@example.com", role: "member" });
+    const used = await t.db.query<{ used_by_user_id: string | null }>("select used_by_user_id from invite where id = $1", [invite.id]);
+    expect(used.rows[0]?.used_by_user_id).toBe(user?.id);
+  });
+
+  it("without an invite, makes no account and says so on the sign-in page", async () => {
+    const t = await start({ discord: DISCORD });
+    fakeDiscord({ id: "1", email: "stranger@example.com", verified: true, username: "Stranger" });
+    const back = await roundTrip(t);
+    expect(back.status).toBe(302);
+    const to = new URL(back.headers.get("location")!, BASE_URL);
+    expect(to.pathname).toBe("/login");
+    expect(to.searchParams.get("error")).toBe("INVITE_REQUIRED");
+    expect(await t.emails()).toEqual([]);
+  });
+
+  it("an account already linked signs in with Discord, no invite needed; an unlinked email account is not taken over", async () => {
+    const t = await start({ discord: DISCORD });
+    const { token } = await t.invite("member");
+    fakeDiscord({ id: "2", email: "mel@example.com", verified: true, username: "Mel" });
+    await roundTrip(t, `${INVITE_COOKIE}=${token}`);
+    const again = await roundTrip(t);
+    expect(new URL(again.headers.get("location")!, BASE_URL).pathname).toBe("/sessions");
+    expect((await t.currentUser(cookieOf(again)))?.email).toBe("mel@example.com");
+
+    // Someone signed up by email with an address whose Discord account then signs in: no link by itself.
+    const second = await t.invite("member");
+    await t.signUp("pat@example.com", second.token);
+    vi.restoreAllMocks();
+    fakeDiscord({ id: "3", email: "pat@example.com", verified: true, username: "Pat" });
+    const refused = await roundTrip(t);
+    const to = new URL(refused.headers.get("location")!, BASE_URL);
+    expect(to.pathname).toBe("/login");
+    expect(to.searchParams.get("error")).toBe("account_not_linked");
   });
 });

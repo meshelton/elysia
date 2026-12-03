@@ -2,7 +2,8 @@ import { useState, type FormEvent } from "react";
 import { Link, Navigate, useNavigate, useSearchParams } from "react-router";
 import { paths } from "../routes.ts";
 import { useAuth } from "./auth.tsx";
-import { signUp } from "./authClient.ts";
+import { discordError, signInWithDiscord, signUp } from "./authClient.ts";
+import { useSignInOptions } from "./signInOptions.ts";
 
 /** Must match the server's BetterAuth setting; BetterAuth's default minimum is 8. The server has the last word. */
 const MIN_PASSWORD = 8;
@@ -16,7 +17,9 @@ export function SignupPage() {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string>();
+  const options = useSignInOptions();
+  // A Discord sign-up that did not work comes back here with the reason in the address.
+  const [error, setError] = useState<string | undefined>(() => discordError(params));
   const [busy, setBusy] = useState(false);
 
   if (state.status === "signedIn" || state.status === "noAccess") return <Navigate to={paths.sessions} replace />;
@@ -53,10 +56,28 @@ export function SignupPage() {
     setBusy(false);
   };
 
+  const onDiscord = async () => {
+    setBusy(true);
+    setError(undefined);
+    const result = await signInWithDiscord({ next: paths.sessions, errorPage: paths.signup(inviteToken), inviteToken });
+    if (!result.ok) {
+      setError(result.message);
+      setBusy(false);
+    }
+  };
+
   return (
     <main className="auth-page">
       <form className="card auth-card" onSubmit={(event) => void onSubmit(event)} aria-labelledby="signup-title">
         <h1 id="signup-title">Create your account</h1>
+        {options.discord && (
+          <>
+            <button type="button" className="discord" disabled={busy} onClick={() => void onDiscord()}>
+              Continue with Discord
+            </button>
+            <p className="muted small or">or with an email and password:</p>
+          </>
+        )}
         <label htmlFor="signup-name">Name</label>
         <input
           id="signup-name"

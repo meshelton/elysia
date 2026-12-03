@@ -14,7 +14,7 @@
  *      the invite or, if the sign-up failed after the claim, releases it.
  */
 import type { AsyncLocalStorage } from "node:async_hooks";
-import type { Role, User } from "@smash-clips/core";
+import { INVITE_COOKIE, INVITE_HEADER, type Role, type User } from "@smash-clips/core";
 import type pg from "pg";
 import { claimInvite, markInviteUsed, releaseInvite } from "./invites.ts";
 
@@ -84,3 +84,28 @@ export const settleSignUp = async (
 };
 
 export type SignUpScopeStorage = AsyncLocalStorage<SignUpScope>;
+
+/**
+ * The invite token a request carries: `INVITE_HEADER` from the sign-up form,
+ * or `INVITE_COOKIE` on the return from Discord (see `INVITE_COOKIE`). The
+ * header wins when both are there.
+ */
+export const inviteTokenOf = (headers: Headers): string | undefined => {
+  const header = headers.get(INVITE_HEADER);
+  if (header) return header;
+  for (const part of (headers.get("cookie") ?? "").split(";")) {
+    const at = part.indexOf("=");
+    if (at > 0 && part.slice(0, at).trim() === INVITE_COOKIE) {
+      const value = part.slice(at + 1).trim();
+      try {
+        return value === "" ? undefined : decodeURIComponent(value);
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+};
+
+/** Removes the invite cookie: a token is good for one try, worked or not. */
+export const CLEAR_INVITE_COOKIE = `${INVITE_COOKIE}=; Path=/api/auth; Max-Age=0; SameSite=Lax; Secure; HttpOnly`;

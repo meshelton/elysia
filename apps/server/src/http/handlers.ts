@@ -168,8 +168,9 @@ export const PublicLive = HttpApiBuilder.group(Api, "public", (handlers) =>
   Effect.gen(function* () {
     const readModels = yield* ReadModels;
     const media = yield* MediaStore;
+    const auth = yield* Auth;
 
-    return handlers.handle("clip", ({ params }) =>
+    return handlers.handle("signInOptions", () => Effect.succeed(auth.signInOptions)).handle("clip", ({ params }) =>
       readModels.getClip(params.clipId).pipe(
         // A private clip answers exactly as a missing one does, so a stranger
         // with an id cannot even learn that the clip exists.

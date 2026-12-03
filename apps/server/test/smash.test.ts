@@ -56,6 +56,7 @@ type Who = keyof typeof users | "nobody";
 
 const unused = Effect.die("not used by these tests");
 const authFake: AuthShape = {
+  signInOptions: { discord: false },
   handler: async () => new Response(null, { status: 404 }),
   userFromHeaders: (headers) =>
     Effect.sync(() => Object.values(users).find((user) => headers.get("cookie") === `session=${user.id}`)),
